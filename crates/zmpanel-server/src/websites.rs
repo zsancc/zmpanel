@@ -1,17 +1,28 @@
+use chrono::Utc;
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use zmpanel_core::{AppError, SslCertificate, WebsiteKind, WebsiteRecord};
 
 use crate::docker::split_command_args;
 use crate::files;
+use crate::state::AppState;
 
 struct ManagedProc {
-    child: Child,
-    pid: u32,
+    child: OptionalChild,
+    pid: Option<u32>,
     restart_count: u32,
+    recent_crashes: Vec<i64>,
+    cooldown_until: i64,
+}
+
+enum OptionalChild {
+    Running(Child),
+    Exited,
 }
 
 /// Built-in cross-platform lightweight process supervisor for Rust / Go / Python web apps.
@@ -42,25 +53,33 @@ impl ProcessSupervisor {
             };
         }
         let mut guard = self.procs.lock().expect("supervisor poisoned");
+        let now = Utc::now().timestamp();
         if let Some(proc_info) = guard.get_mut(site_id) {
-            match proc_info.child.try_wait() {
-                Ok(None) => {
-                    return RuntimeStatus {
-                        status: "running".to_string(),
-                        pid: Some(proc_info.pid),
-                        restart_count: proc_info.restart_count,
-                    };
-                }
-                Ok(Some(_)) | Err(_) => {
-                    let rc = proc_info.restart_count;
-                    guard.remove(site_id);
-                    return RuntimeStatus {
-                        status: "exited".to_string(),
-                        pid: None,
-                        restart_count: rc,
-                    };
+            if let OptionalChild::Running(ref mut ch) = proc_info.child {
+                match ch.try_wait() {
+                    Ok(None) => {
+                        return RuntimeStatus {
+                            status: "running".to_string(),
+                            pid: proc_info.pid,
+                            restart_count: proc_info.restart_count,
+                        };
+                    }
+                    Ok(Some(_)) | Err(_) => {
+                        proc_info.child = OptionalChild::Exited;
+                        proc_info.pid = None;
+                    }
                 }
             }
+            let status = if proc_info.cooldown_until > now {
+                "backoff".to_string()
+            } else {
+                "exited".to_string()
+            };
+            return RuntimeStatus {
+                status,
+                pid: None,
+                restart_count: proc_info.restart_count,
+            };
         }
         RuntimeStatus {
             status: "stopped".to_string(),
@@ -70,13 +89,32 @@ impl ProcessSupervisor {
     }
 
     pub fn start_site(&self, site: &WebsiteRecord, logs_dir: &Path) -> Result<u32, AppError> {
+        self.start_site_internal(site, logs_dir, false)
+    }
+
+    fn start_site_internal(
+        &self,
+        site: &WebsiteRecord,
+        logs_dir: &Path,
+        is_auto_heal: bool,
+    ) -> Result<u32, AppError> {
         if matches!(site.kind, WebsiteKind::Proxy | WebsiteKind::Static) {
             return Err(AppError::BadRequest(
                 "静态站点和纯反向代理站点由 Nginx 托管，无需启动独立后端进程".to_string(),
             ));
         }
 
-        let _ = self.stop_site(&site.id);
+        let prev_restarts = {
+            let mut guard = self.procs.lock().expect("supervisor poisoned");
+            let prev = guard.get(&site.id).map(|p| p.restart_count).unwrap_or(0);
+            if let Some(mut old) = guard.remove(&site.id)
+                && let OptionalChild::Running(ref mut ch) = old.child
+            {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+            prev
+        };
 
         let tokens = split_command_args(&site.start_cmd)?;
         if tokens.is_empty() {
@@ -177,9 +215,11 @@ impl ProcessSupervisor {
         guard.insert(
             site.id.clone(),
             ManagedProc {
-                child,
-                pid,
-                restart_count: 0,
+                child: OptionalChild::Running(child),
+                pid: Some(pid),
+                restart_count: if is_auto_heal { prev_restarts + 1 } else { 0 },
+                recent_crashes: Vec::new(),
+                cooldown_until: 0,
             },
         );
         Ok(pid)
@@ -187,12 +227,112 @@ impl ProcessSupervisor {
 
     pub fn stop_site(&self, site_id: &str) -> Result<(), AppError> {
         let mut guard = self.procs.lock().expect("supervisor poisoned");
-        if let Some(mut proc_info) = guard.remove(site_id) {
-            let _ = proc_info.child.kill();
-            let _ = proc_info.child.wait();
+        if let Some(mut proc_info) = guard.remove(site_id)
+            && let OptionalChild::Running(ref mut ch) = proc_info.child
+        {
+            let _ = ch.kill();
+            let _ = ch.wait();
         }
         Ok(())
     }
+
+    /// Reconcile running children against desired DB state:
+    /// - Bootstraps sites with `desired_running == true` on panel startup;
+    /// - Automatically restarts crashed processes when `auto_restart == true`, with crash-loop backoff.
+    pub fn reconcile(&self, sites: &[WebsiteRecord], logs_dir: &Path) {
+        let now = Utc::now().timestamp();
+        for site in sites {
+            if matches!(site.kind, WebsiteKind::Proxy | WebsiteKind::Static) {
+                continue;
+            }
+            if !site.desired_running || site.start_cmd.trim().is_empty() {
+                continue;
+            }
+
+            let mut should_spawn = false;
+            let mut is_heal = false;
+            let mut entered_backoff = false;
+
+            {
+                let mut guard = self.procs.lock().expect("supervisor poisoned");
+                match guard.get_mut(&site.id) {
+                    None => {
+                        // Initial boot recovery
+                        should_spawn = true;
+                        is_heal = false;
+                    }
+                    Some(info) => {
+                        let exited = match info.child {
+                            OptionalChild::Running(ref mut ch) => match ch.try_wait() {
+                                Ok(None) => false,
+                                Ok(Some(_)) | Err(_) => {
+                                    info.child = OptionalChild::Exited;
+                                    info.pid = None;
+                                    info.recent_crashes.retain(|&ts| now - ts <= 30);
+                                    info.recent_crashes.push(now);
+                                    if info.recent_crashes.len() >= 5 {
+                                        info.cooldown_until = now + 60;
+                                        info.recent_crashes.clear();
+                                        entered_backoff = true;
+                                    }
+                                    true
+                                }
+                            },
+                            OptionalChild::Exited => true,
+                        };
+                        if exited && site.auto_restart && now >= info.cooldown_until {
+                            should_spawn = true;
+                            is_heal = true;
+                        }
+                    }
+                }
+            }
+
+            if entered_backoff {
+                let log_path = logs_dir.join("sites").join(format!("{}.log", site.id));
+                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
+                    let _ = writeln!(
+                        f,
+                        "[zmpanel supervisor] 进程在 30 秒内连续异常退出 5 次，进入 60 秒冷却退避保护..."
+                    );
+                }
+            }
+
+            if should_spawn {
+                let prev_crashes = {
+                    let guard = self.procs.lock().expect("supervisor poisoned");
+                    guard
+                        .get(&site.id)
+                        .map(|p| p.recent_crashes.clone())
+                        .unwrap_or_default()
+                };
+                if self.start_site_internal(site, logs_dir, is_heal).is_ok() && !prev_crashes.is_empty() {
+                    let mut guard = self.procs.lock().expect("supervisor poisoned");
+                    if let Some(p) = guard.get_mut(&site.id) {
+                        p.recent_crashes = prev_crashes;
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn spawn_website_supervisor(state: AppState) {
+    tokio::spawn(async move {
+        // Bootstrap desired running websites shortly after startup, then monitor every 5s
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        loop {
+            let st = state.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(sites) = st.db.list_websites() {
+                    let logs_dir = st.config_snapshot().logs_dir();
+                    st.supervisor.reconcile(&sites, &logs_dir);
+                }
+            })
+            .await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
 }
 
 pub fn read_site_logs(logs_dir: &Path, site_id: &str, max_lines: usize) -> Result<String, AppError> {
@@ -200,14 +340,23 @@ pub fn read_site_logs(logs_dir: &Path, site_id: &str, max_lines: usize) -> Resul
     if !log_path.exists() {
         return Ok("暂无运行日志输出".to_string());
     }
-    let content = fs::read_to_string(&log_path)
-        .map_err(|e| AppError::Internal(format!("读取站点日志失败: {}", e)))?;
-    let lines: Vec<&str> = content.lines().collect();
-    let start = lines.len().saturating_sub(max_lines.clamp(20, 2000));
-    Ok(lines[start..].join("\n"))
+    let lines = files::read_file_tail_lines(&log_path, 512 * 1024, max_lines.clamp(20, 2000));
+    if lines.is_empty() {
+        Ok("暂无运行日志输出".to_string())
+    } else {
+        Ok(lines.join("\n"))
+    }
 }
 
 pub fn generate_nginx_config(site: &WebsiteRecord, ssl_cert: Option<&SslCertificate>) -> String {
+    generate_nginx_config_with_dirs(site, ssl_cert, None)
+}
+
+pub fn generate_nginx_config_with_dirs(
+    site: &WebsiteRecord,
+    ssl_cert: Option<&SslCertificate>,
+    data_dir: Option<&Path>,
+) -> String {
     if let Some(ref custom) = site.custom_nginx
         && !custom.trim().is_empty()
     {
@@ -220,6 +369,22 @@ pub fn generate_nginx_config(site: &WebsiteRecord, ssl_cert: Option<&SslCertific
         site.domains.join(" ")
     };
 
+    let mut common_snippets = String::new();
+    if let Some(dd) = data_dir {
+        let acme_root = files::normalize_display_path(&dd.join("acme-webroot"));
+        common_snippets.push_str(&format!(
+            "    location ^~ /.well-known/acme-challenge/ {{\n        root {};\n        default_type \"text/plain\";\n        allow all;\n    }}\n\n",
+            acme_root
+        ));
+        let waf_file = dd.join("nginx").join("server_waf.conf");
+        if waf_file.is_file() {
+            common_snippets.push_str(&format!(
+                "    include {};\n\n",
+                files::normalize_display_path(&waf_file)
+            ));
+        }
+    }
+
     let location_block = match site.kind {
         WebsiteKind::Static => {
             let try_line = if site.spa_fallback {
@@ -228,8 +393,8 @@ pub fn generate_nginx_config(site: &WebsiteRecord, ssl_cert: Option<&SslCertific
                 "        try_files $uri $uri/ =404;"
             };
             format!(
-                "    root {};\n    index index.html index.htm;\n\n    location / {{\n{}\n    }}",
-                site.root_dir, try_line
+                "    root {};\n    index index.html index.htm;\n\n{}    location / {{\n{}\n    }}",
+                site.root_dir, common_snippets, try_line
             )
         }
         WebsiteKind::Proxy | WebsiteKind::Rust | WebsiteKind::Go | WebsiteKind::Python => {
@@ -247,7 +412,8 @@ pub fn generate_nginx_config(site: &WebsiteRecord, ssl_cert: Option<&SslCertific
                 ""
             };
             format!(
-                "    location / {{\n        proxy_pass {upstream};{ws}\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_read_timeout 120s;\n    }}",
+                "{}    location / {{\n        proxy_pass {upstream};{ws}\n        proxy_set_header Host $host;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto $scheme;\n        proxy_read_timeout 120s;\n    }}",
+                common_snippets,
                 upstream = upstream,
                 ws = ws_lines
             )
@@ -257,8 +423,17 @@ pub fn generate_nginx_config(site: &WebsiteRecord, ssl_cert: Option<&SslCertific
     if let Some(cert) = ssl_cert {
         let mut out = String::new();
         if site.force_https {
+            let acme_http_loc = if let Some(dd) = data_dir {
+                let acme_root = files::normalize_display_path(&dd.join("acme-webroot"));
+                format!(
+                    "    location ^~ /.well-known/acme-challenge/ {{\n        root {};\n        default_type \"text/plain\";\n        allow all;\n    }}\n    location / {{\n        return 301 https://$host$request_uri;\n    }}",
+                    acme_root
+                )
+            } else {
+                "    return 301 https://$host$request_uri;".to_string()
+            };
             out.push_str(&format!(
-                "server {{\n    listen 80;\n    listen [::]:80;\n    server_name {server_names};\n    return 301 https://$host$request_uri;\n}}\n\n"
+                "server {{\n    listen 80;\n    listen [::]:80;\n    server_name {server_names};\n{acme_http_loc}\n}}\n\n"
             ));
         }
         out.push_str(&format!(
@@ -278,6 +453,80 @@ pub fn generate_nginx_config(site: &WebsiteRecord, ssl_cert: Option<&SslCertific
     }
 }
 
+/// Ensure `/etc/nginx/conf.d/00-zmpanel.conf` (Debian/Ubuntu) or `/etc/nginx/http.d/00-zmpanel.conf` (Alpine)
+/// includes our managed `http_security.conf` and `sites/*.conf`, validate via `nginx -t`, and reload Nginx.
+pub fn sync_and_reload_system_nginx(nginx_dir: &Path) -> Result<(), AppError> {
+    let sites_dir = nginx_dir.join("sites");
+    let _ = fs::create_dir_all(&sites_dir);
+    if let Some(data_dir) = nginx_dir.parent() {
+        let _ = fs::create_dir_all(data_dir.join("acme-webroot").join(".well-known").join("acme-challenge"));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let has_nginx = Command::new("nginx")
+            .arg("-v")
+            .output()
+            .is_ok();
+        if !has_nginx {
+            return Ok(());
+        }
+
+        // Locate system http-level drop-in directory (Alpine uses /etc/nginx/http.d, Debian/Ubuntu uses /etc/nginx/conf.d)
+        let sys_dropin_dir = if Path::new("/etc/nginx/http.d").is_dir() {
+            Some(Path::new("/etc/nginx/http.d"))
+        } else if Path::new("/etc/nginx/conf.d").is_dir() {
+            Some(Path::new("/etc/nginx/conf.d"))
+        } else {
+            None
+        };
+
+        if let Some(dropin) = sys_dropin_dir {
+            let bridge_file = dropin.join("00-zmpanel.conf");
+            let http_sec = nginx_dir.join("http_security.conf");
+            let mut bridge_content = String::from("# Managed by zmpanel - DO NOT EDIT MANUALLY\n");
+            if http_sec.is_file() {
+                bridge_content.push_str(&format!(
+                    "include {};\n",
+                    files::normalize_display_path(&http_sec)
+                ));
+            }
+            bridge_content.push_str(&format!(
+                "include {}/*.conf;\n",
+                files::normalize_display_path(&sites_dir)
+            ));
+            let _ = fs::write(&bridge_file, bridge_content);
+        }
+
+        let test_out = Command::new("nginx")
+            .arg("-t")
+            .output()
+            .map_err(|e| AppError::Internal(format!("执行 nginx -t 失败: {}", e)))?;
+        if !test_out.status.success() {
+            let err_txt = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&test_out.stdout),
+                String::from_utf8_lossy(&test_out.stderr)
+            )
+            .trim()
+            .to_string();
+            return Err(AppError::BadRequest(format!(
+                "Nginx 配置语法校验失败（已自动回滚变更）：\n{}",
+                err_txt
+            )));
+        }
+
+        // Reload running Nginx or start it if currently inactive
+        let reload = Command::new("nginx").args(["-s", "reload"]).output();
+        if !matches!(reload, Ok(ref o) if o.status.success()) {
+            let _ = Command::new("systemctl").args(["start", "nginx"]).status();
+            let _ = Command::new("rc-service").args(["nginx", "start"]).status();
+        }
+    }
+
+    Ok(())
+}
+
 pub fn write_site_nginx_conf(
     nginx_sites_dir: &Path,
     site: &WebsiteRecord,
@@ -285,9 +534,34 @@ pub fn write_site_nginx_conf(
 ) -> Result<PathBuf, AppError> {
     fs::create_dir_all(nginx_sites_dir)
         .map_err(|e| AppError::Internal(format!("创建 Nginx 站点目录失败: {}", e)))?;
+    let nginx_dir = nginx_sites_dir.parent().unwrap_or(nginx_sites_dir);
+    let data_dir = nginx_dir.parent();
     let path = nginx_sites_dir.join(format!("{}.conf", site.id));
-    let content = generate_nginx_config(site, ssl_cert);
+    let prev = fs::read_to_string(&path).ok();
+    let content = generate_nginx_config_with_dirs(site, ssl_cert, data_dir);
     fs::write(&path, content)
         .map_err(|e| AppError::Forbidden(format!("写入 Nginx 站点配置失败: {}", e)))?;
+
+    if let Err(err) = sync_and_reload_system_nginx(nginx_dir) {
+        match prev {
+            Some(old) => {
+                let _ = fs::write(&path, old);
+            }
+            None => {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        return Err(err);
+    }
     Ok(path)
+}
+
+pub fn remove_site_nginx_conf(nginx_sites_dir: &Path, site_id: &str) {
+    let conf = nginx_sites_dir.join(format!("{}.conf", site_id));
+    if conf.exists() {
+        let _ = fs::remove_file(&conf);
+    }
+    if let Some(nginx_dir) = nginx_sites_dir.parent() {
+        let _ = sync_and_reload_system_nginx(nginx_dir);
+    }
 }

@@ -275,8 +275,10 @@ pub async fn update_ssh_hardening(
     auth: AuthUser,
     Json(payload): Json<SshHardeningRequest>,
 ) -> ServerResult<Json<ApiResponse<String>>> {
+    let st = state.clone();
     let msg = tokio::task::spawn_blocking(move || {
         security::apply_ssh_hardening(
+            &st,
             payload.port,
             payload.password_auth,
             &payload.permit_root_login,

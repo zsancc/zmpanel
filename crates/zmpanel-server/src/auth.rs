@@ -3,7 +3,7 @@ use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng},
 };
 use axum::{
-    extract::{FromRequestParts, Request},
+    extract::{ConnectInfo, FromRequestParts, Request},
     http::{HeaderMap, header, request::Parts},
     middleware::Next,
     response::Response,
@@ -12,6 +12,7 @@ use chrono::Utc;
 use rand::Rng;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Mutex;
 use totp_rs::{Algorithm, Secret, TOTP};
 use zmpanel_core::AppError;
@@ -28,6 +29,8 @@ pub struct AuthUser {
     pub token_hash: String,
     pub client_ip: String,
 }
+
+const MAX_TRACKED_IPS: usize = 4096;
 
 #[derive(Debug, Default)]
 pub struct LoginRateLimiter {
@@ -55,6 +58,17 @@ impl LoginRateLimiter {
     pub fn record_failure(&self, ip: &str, lock_minutes: i64) {
         let mut guard = self.attempts.lock().expect("limiter poisoned");
         let now = Utc::now().timestamp();
+        if !guard.contains_key(ip) && guard.len() >= MAX_TRACKED_IPS {
+            guard.retain(|_, (_, unlock_at)| *unlock_at > now);
+            if guard.len() >= MAX_TRACKED_IPS
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, (_, unlock_at))| *unlock_at)
+                    .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
         let entry = guard.entry(ip.to_string()).or_insert((0, now + lock_minutes * 60));
         if now >= entry.1 {
             *entry = (1, now + lock_minutes * 60);
@@ -67,6 +81,11 @@ impl LoginRateLimiter {
     pub fn clear(&self, ip: &str) {
         let mut guard = self.attempts.lock().expect("limiter poisoned");
         guard.remove(ip);
+    }
+
+    #[cfg(test)]
+    pub fn tracked_len(&self) -> usize {
+        self.attempts.lock().expect("limiter poisoned").len()
     }
 }
 
@@ -155,22 +174,36 @@ pub fn verify_totp_code(secret_base32: &str, username: &str, code: &str) -> bool
     totp.check_current(code.trim()).unwrap_or(false)
 }
 
-pub fn extract_client_ip(headers: &HeaderMap) -> String {
+fn extract_forwarded_ip(headers: &HeaderMap) -> Option<String> {
     if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
         && let Some(first) = xff.split(',').next()
+        && let Ok(parsed) = first.trim().parse::<IpAddr>()
     {
-        let ip = first.trim();
-        if !ip.is_empty() {
-            return ip.to_string();
-        }
+        return Some(parsed.to_string());
     }
-    if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-        let ip = xri.trim();
-        if !ip.is_empty() {
-            return ip.to_string();
-        }
+    if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
+        && let Ok(parsed) = xri.trim().parse::<IpAddr>()
+    {
+        return Some(parsed.to_string());
     }
-    "127.0.0.1".to_string()
+    None
+}
+
+/// Extract authentic client IP:
+/// - Only trust `X-Forwarded-For` / `X-Real-IP` when the TCP peer is loopback (`127.0.0.1` / `::1`),
+///   preventing public-network brute-forcers from spoofing `X-Forwarded-For` to bypass rate limiting.
+pub fn extract_real_client_ip(peer: Option<SocketAddr>, headers: &HeaderMap) -> String {
+    match peer {
+        Some(addr) => {
+            let peer_ip = addr.ip();
+            if peer_ip.is_loopback() {
+                extract_forwarded_ip(headers).unwrap_or_else(|| peer_ip.to_string())
+            } else {
+                peer_ip.to_string()
+            }
+        }
+        None => extract_forwarded_ip(headers).unwrap_or_else(|| "127.0.0.1".to_string()),
+    }
 }
 
 pub fn extract_token_from_headers(headers: &HeaderMap) -> Option<String> {
@@ -212,6 +245,20 @@ pub fn authenticate_token(state: &AppState, raw_token: &str, client_ip: String) 
     })
 }
 
+pub struct ClientIp(pub String);
+
+impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0);
+        Ok(Self(extract_real_client_ip(peer, &parts.headers)))
+    }
+}
+
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = ServerError;
 
@@ -219,7 +266,11 @@ impl FromRequestParts<AppState> for AuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let client_ip = extract_client_ip(&parts.headers);
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0);
+        let client_ip = extract_real_client_ip(peer, &parts.headers);
         let raw_token = extract_token_from_headers(&parts.headers)
             .ok_or(ServerError(AppError::Unauthorized))?;
         authenticate_token(state, &raw_token, client_ip).map_err(ServerError)
@@ -251,3 +302,43 @@ pub async fn security_entry_guard(
 }
 
 use axum::response::IntoResponse;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    #[test]
+    fn public_peer_cannot_spoof_x_forwarded_for() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("8.8.8.8"));
+        headers.insert("x-real-ip", HeaderValue::from_static("1.1.1.1"));
+
+        let public_peer: SocketAddr = "203.0.113.42:54321".parse().unwrap();
+        assert_eq!(
+            extract_real_client_ip(Some(public_peer), &headers),
+            "203.0.113.42"
+        );
+
+        let local_proxy_peer: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+        assert_eq!(
+            extract_real_client_ip(Some(local_proxy_peer), &headers),
+            "8.8.8.8"
+        );
+    }
+
+    #[test]
+    fn login_rate_limiter_enforces_lock_and_bounded_capacity() {
+        let limiter = LoginRateLimiter::default();
+        for i in 0..(MAX_TRACKED_IPS + 25) {
+            limiter.record_failure(&format!("198.51.100.{}", i), 15);
+        }
+        assert!(limiter.tracked_len() <= MAX_TRACKED_IPS);
+
+        let attacker = "203.0.113.99";
+        for _ in 0..5 {
+            limiter.record_failure(attacker, 15);
+        }
+        assert!(limiter.check(attacker, 5).is_err());
+    }
+}

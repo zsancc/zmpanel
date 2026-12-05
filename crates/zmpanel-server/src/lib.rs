@@ -1,3 +1,4 @@
+pub mod acme;
 pub mod assets;
 pub mod auth;
 pub mod backup;

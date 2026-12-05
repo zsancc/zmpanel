@@ -28,7 +28,7 @@ const feedback = ref('')
 const feedbackErr = ref('')
 
 // Self-update & Notifications (Stage 4)
-const manifestUrl = ref('')
+const manifestUrl = ref('https://github.com/zsancc/zmpanel/releases/latest/download/release-manifest-x86_64-unknown-linux-musl.json')
 const updateManifest = ref<{ version: string; changelog: string; download_url: string; sha256: string } | null>(null)
 const updating = ref(false)
 const notifyCfg = ref({
@@ -161,7 +161,6 @@ async function testNotify() {
 }
 
 async function checkUpdate() {
-  if (!manifestUrl.value.trim()) return
   setMsg('')
   try {
     updateManifest.value = await apiRequest('/update/check', {

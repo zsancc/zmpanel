@@ -183,11 +183,42 @@ pub fn sync_system_firewall(rules: &[FirewallRule], banned_ips: &[String]) -> St
         let (backend, _, _) = detect_backend();
         match backend.as_str() {
             "nftables" => sync_nftables(rules, banned_ips),
-            "iptables" => sync_iptables_bans(banned_ips),
-            "ufw" => sync_ufw_rules(rules),
+            "iptables" => sync_iptables_all(rules, banned_ips),
+            "ufw" => sync_ufw_and_bans(rules, banned_ips),
             _ => "规则已保存到本地数据库（未检测到系统防火墙命令）".to_string(),
         }
     }
+}
+
+pub fn format_iptables_port_spec(port: &str) -> String {
+    port.trim().replace('-', ":")
+}
+
+pub fn format_ufw_rule_args(r: &FirewallRule) -> Vec<String> {
+    let verb = if r.action == "deny" { "deny" } else { "allow" };
+    let port_spec = r.port.trim().replace('-', ":");
+    let mut args = vec![verb.to_string()];
+    if r.source.trim().is_empty() || r.source.eq_ignore_ascii_case("any") {
+        if r.protocol == "both" {
+            args.push(port_spec);
+        } else {
+            args.push(format!("{}/{}", port_spec, r.protocol));
+        }
+    } else {
+        args.extend([
+            "from".to_string(),
+            r.source.trim().to_string(),
+            "to".to_string(),
+            "any".to_string(),
+            "port".to_string(),
+            port_spec,
+        ]);
+        if r.protocol != "both" {
+            args.push("proto".to_string());
+            args.push(r.protocol.clone());
+        }
+    }
+    args
 }
 
 #[cfg(target_os = "linux")]
@@ -265,38 +296,159 @@ fn sync_nftables(rules: &[FirewallRule], banned_ips: &[String]) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn sync_iptables_bans(banned_ips: &[String]) -> String {
-    // Dedicated chain ZMPANEL_BAN
-    let _ = Command::new("iptables").args(["-N", "ZMPANEL_BAN"]).status();
-    let _ = Command::new("iptables").args(["-F", "ZMPANEL_BAN"]).status();
-    let check = Command::new("iptables")
-        .args(["-C", "INPUT", "-j", "ZMPANEL_BAN"])
+fn ensure_netfilter_chain(bin: &str, chain: &str, pos: &str) -> bool {
+    let _ = Command::new(bin).args(["-N", chain]).output();
+    if Command::new(bin).args(["-F", chain]).status().is_err() {
+        return false;
+    }
+    let check = Command::new(bin)
+        .args(["-C", "INPUT", "-j", chain])
         .status();
     if !matches!(check, Ok(s) if s.success()) {
-        let _ = Command::new("iptables")
-            .args(["-I", "INPUT", "1", "-j", "ZMPANEL_BAN"])
+        let _ = Command::new(bin)
+            .args(["-I", "INPUT", pos, "-j", chain])
             .status();
     }
-    for ip in banned_ips {
-        if let Ok(IpAddr::V4(v4)) = ip.parse::<IpAddr>() {
-            let _ = Command::new("iptables")
-                .args(["-A", "ZMPANEL_BAN", "-s", &v4.to_string(), "-j", "DROP"])
-                .status();
-        }
-    }
-    "已同步至 iptables (chain ZMPANEL_BAN)".to_string()
+    true
 }
 
 #[cfg(target_os = "linux")]
-fn sync_ufw_rules(rules: &[FirewallRule]) -> String {
-    for r in rules.iter().filter(|r| r.enabled) {
-        let verb = if r.action == "deny" { "deny" } else { "allow" };
-        let spec = if r.protocol == "both" {
-            r.port.replace('-', ":")
-        } else {
-            format!("{}/{}", r.port.replace('-', ":"), r.protocol)
-        };
-        let _ = Command::new("ufw").args([verb, &spec]).status();
+fn sync_netfilter_ban_chains(banned_ips: &[String]) {
+    for (bin, want_v6) in [("iptables", false), ("ip6tables", true)] {
+        if !ensure_netfilter_chain(bin, "ZMPANEL_BAN", "1") {
+            continue;
+        }
+        for ip_str in banned_ips {
+            if let Ok(ip) = ip_str.parse::<IpAddr>()
+                && ip.is_ipv6() == want_v6
+            {
+                let _ = Command::new(bin)
+                    .args(["-A", "ZMPANEL_BAN", "-s", &ip.to_string(), "-j", "DROP"])
+                    .status();
+            }
+        }
     }
-    "已同步至 UFW".to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn sync_iptables_all(rules: &[FirewallRule], banned_ips: &[String]) -> String {
+    sync_netfilter_ban_chains(banned_ips);
+
+    for (bin, want_v6) in [("iptables", false), ("ip6tables", true)] {
+        if !ensure_netfilter_chain(bin, "ZMPANEL_RULES", "2") {
+            continue;
+        }
+        for r in rules.iter().filter(|r| r.enabled) {
+            let src_trim = r.source.trim();
+            let has_src = !src_trim.is_empty() && !src_trim.eq_ignore_ascii_case("any");
+            if has_src && src_trim.contains(':') != want_v6 {
+                continue;
+            }
+            let target = if r.action == "deny" { "DROP" } else { "ACCEPT" };
+            let protos: Vec<&str> = match r.protocol.as_str() {
+                "udp" => vec!["udp"],
+                "both" => vec!["tcp", "udp"],
+                _ => vec!["tcp"],
+            };
+            let port_spec = format_iptables_port_spec(&r.port);
+            for proto in protos {
+                let mut args = vec![
+                    "-A".to_string(),
+                    "ZMPANEL_RULES".to_string(),
+                    "-p".to_string(),
+                    proto.to_string(),
+                ];
+                if has_src {
+                    args.push("-s".to_string());
+                    args.push(src_trim.to_string());
+                }
+                args.push("--dport".to_string());
+                args.push(port_spec.clone());
+                args.push("-j".to_string());
+                args.push(target.to_string());
+                let _ = Command::new(bin).args(&args).status();
+            }
+        }
+    }
+    "已同步至 iptables / ip6tables (ZMPANEL_BAN + ZMPANEL_RULES)".to_string()
+}
+
+#[cfg(target_os = "linux")]
+fn sync_ufw_and_bans(rules: &[FirewallRule], banned_ips: &[String]) -> String {
+    use std::collections::HashSet;
+
+    // Enforce dynamic security bans via dedicated netfilter ZMPANEL_BAN chain (v4 + v6)
+    sync_netfilter_ban_chains(banned_ips);
+
+    let state_file = if fs::create_dir_all("/etc/zmpanel").is_ok() {
+        "/etc/zmpanel/ufw_managed.json"
+    } else {
+        "/tmp/zmpanel_ufw_managed.json"
+    };
+
+    let prev_specs: Vec<Vec<String>> = fs::read_to_string(state_file)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let desired_specs: Vec<Vec<String>> = rules
+        .iter()
+        .filter(|r| r.enabled)
+        .map(format_ufw_rule_args)
+        .collect();
+
+    let desired_set: HashSet<Vec<String>> = desired_specs.iter().cloned().collect();
+    for old_args in &prev_specs {
+        if !desired_set.contains(old_args) {
+            let mut del_args = vec!["--force".to_string(), "delete".to_string()];
+            del_args.extend(old_args.clone());
+            let _ = Command::new("ufw").args(&del_args).status();
+        }
+    }
+
+    for args in &desired_specs {
+        let _ = Command::new("ufw").args(args).status();
+    }
+
+    if let Ok(serialized) = serde_json::to_string(&desired_specs) {
+        let _ = fs::write(state_file, serialized);
+    }
+
+    "已同步端口规则与封禁列表至 UFW + Netfilter".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_iptables_and_ufw_specs_accurately() {
+        assert_eq!(format_iptables_port_spec("8000-8010"), "8000:8010");
+        let r1 = FirewallRule {
+            id: "1".into(),
+            port: "8080-8090".into(),
+            protocol: "tcp".into(),
+            action: "allow".into(),
+            source: "any".into(),
+            remark: String::new(),
+            enabled: true,
+            created_at: 0,
+        };
+        assert_eq!(format_ufw_rule_args(&r1), vec!["allow", "8080:8090/tcp"]);
+
+        let r2 = FirewallRule {
+            id: "2".into(),
+            port: "5432".into(),
+            protocol: "tcp".into(),
+            action: "allow".into(),
+            source: "10.0.0.0/8".into(),
+            remark: String::new(),
+            enabled: true,
+            created_at: 0,
+        };
+        assert_eq!(
+            format_ufw_rule_args(&r2),
+            vec!["allow", "from", "10.0.0.0/8", "to", "any", "port", "5432", "proto", "tcp"]
+        );
+    }
 }

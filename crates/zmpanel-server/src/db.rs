@@ -44,6 +44,16 @@ impl Database {
         Ok(db)
     }
 
+    /// Create an atomic, WAL-consistent SQLite snapshot at `dest` using `VACUUM INTO`.
+    pub fn snapshot_to_file(&self, dest: &Path) -> rusqlite::Result<()> {
+        if dest.exists() {
+            let _ = std::fs::remove_file(dest);
+        }
+        let conn = self.conn.lock().expect("db lock poisoned");
+        conn.execute("VACUUM INTO ?1", params![dest.to_string_lossy().as_ref()])?;
+        Ok(())
+    }
+
     fn migrate(&self) -> Result<()> {
         let conn = self.conn.lock().expect("db lock poisoned");
         conn.execute_batch(
@@ -136,6 +146,7 @@ impl Database {
                 ssl_cert_id TEXT,
                 force_https INTEGER NOT NULL DEFAULT 0,
                 auto_restart INTEGER NOT NULL DEFAULT 1,
+                desired_running INTEGER NOT NULL DEFAULT 1,
                 custom_nginx TEXT,
                 remark TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL,
@@ -794,11 +805,13 @@ impl Database {
     // ---------- Websites CRUD ----------
 
     pub fn list_websites(&self) -> rusqlite::Result<Vec<WebsiteRecord>> {
+        let _ = self.ensure_websites_desired_running_col();
         let conn = self.conn.lock().expect("db lock poisoned");
         let mut stmt = conn.prepare(
             "SELECT id, name, kind, domains_json, listen_port, root_dir, start_cmd, env_vars,
                     python_venv, proxy_target, websocket_enabled, spa_fallback, ssl_cert_id,
-                    force_https, auto_restart, custom_nginx, remark, created_at, updated_at
+                    force_https, auto_restart, custom_nginx, remark, created_at, updated_at,
+                    desired_running
              FROM websites ORDER BY updated_at DESC",
         )?;
         let rows = stmt
@@ -808,11 +821,13 @@ impl Database {
     }
 
     pub fn get_website(&self, id: &str) -> rusqlite::Result<Option<WebsiteRecord>> {
+        let _ = self.ensure_websites_desired_running_col();
         let conn = self.conn.lock().expect("db lock poisoned");
         conn.query_row(
             "SELECT id, name, kind, domains_json, listen_port, root_dir, start_cmd, env_vars,
                     python_venv, proxy_target, websocket_enabled, spa_fallback, ssl_cert_id,
-                    force_https, auto_restart, custom_nginx, remark, created_at, updated_at
+                    force_https, auto_restart, custom_nginx, remark, created_at, updated_at,
+                    desired_running
              FROM websites WHERE id = ?1",
             params![id],
             map_website_row,
@@ -820,15 +835,36 @@ impl Database {
         .optional()
     }
 
+    fn ensure_websites_desired_running_col(&self) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        let _ = conn.execute(
+            "ALTER TABLE websites ADD COLUMN desired_running INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        Ok(())
+    }
+
+    pub fn set_website_desired_running(&self, id: &str, desired_running: bool) -> rusqlite::Result<()> {
+        let _ = self.ensure_websites_desired_running_col();
+        let conn = self.conn.lock().expect("db lock poisoned");
+        conn.execute(
+            "UPDATE websites SET desired_running = ?1 WHERE id = ?2",
+            params![if desired_running { 1 } else { 0 }, id],
+        )?;
+        Ok(())
+    }
+
     pub fn upsert_website(&self, site: &WebsiteRecord) -> rusqlite::Result<()> {
+        let _ = self.ensure_websites_desired_running_col();
         let conn = self.conn.lock().expect("db lock poisoned");
         let domains_json = serde_json::to_string(&site.domains).unwrap_or_else(|_| "[]".to_string());
         conn.execute(
             "INSERT INTO websites (
                 id, name, kind, domains_json, listen_port, root_dir, start_cmd, env_vars,
                 python_venv, proxy_target, websocket_enabled, spa_fallback, ssl_cert_id,
-                force_https, auto_restart, custom_nginx, remark, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                force_https, auto_restart, custom_nginx, remark, created_at, updated_at,
+                desired_running
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 kind = excluded.kind,
@@ -846,7 +882,8 @@ impl Database {
                 auto_restart = excluded.auto_restart,
                 custom_nginx = excluded.custom_nginx,
                 remark = excluded.remark,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at,
+                desired_running = excluded.desired_running",
             params![
                 site.id,
                 site.name,
@@ -867,6 +904,7 @@ impl Database {
                 site.remark,
                 site.created_at,
                 site.updated_at,
+                if site.desired_running { 1 } else { 0 },
             ],
         )?;
         Ok(())
@@ -984,6 +1022,17 @@ impl Database {
             map_ssl_row,
         )
         .optional()
+    }
+
+    pub fn get_ssl_cert_credentials(&self, id: &str) -> rusqlite::Result<Option<String>> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        conn.query_row(
+            "SELECT dns_credentials_json FROM ssl_certs WHERE id = ?1",
+            params![id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map(|opt| opt.flatten())
     }
 
     pub fn upsert_ssl_cert(
@@ -1836,6 +1885,7 @@ fn map_website_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WebsiteRecord> {
         ssl_cert_id: r.get(12)?,
         force_https: r.get::<_, i64>(13)? != 0,
         auto_restart: r.get::<_, i64>(14)? != 0,
+        desired_running: r.get::<_, i64>(19).unwrap_or(1) != 0,
         custom_nginx: r.get(15)?,
         remark: r.get(16)?,
         created_at: r.get(17)?,

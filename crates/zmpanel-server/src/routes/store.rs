@@ -97,7 +97,7 @@ pub async fn get_nginx_security(
         .unwrap_or_default();
     let nginx_dir = state.config_snapshot().nginx_dir();
     let rendered = store::render_nginx_security_conf(&cfg);
-    let conf_path = files::normalize_display_path(&nginx_dir.join("security.conf"));
+    let conf_path = files::normalize_display_path(&nginx_dir.join("http_security.conf"));
     Ok(Json(ApiResponse::success(NginxOverviewResponse {
         config: cfg,
         rendered_conf: rendered,

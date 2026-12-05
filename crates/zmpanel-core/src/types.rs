@@ -89,6 +89,15 @@ pub struct ProcessItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortListenItem {
+    pub protocol: String, // tcp / tcp6 / udp / udp6
+    pub local_addr: String,
+    pub port: u16,
+    pub pid: Option<u32>,
+    pub process_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FileEntry {
     pub name: String,
     pub path: String,
@@ -189,6 +198,10 @@ impl WebsiteKind {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebsiteRecord {
     pub id: String,
@@ -206,6 +219,8 @@ pub struct WebsiteRecord {
     pub ssl_cert_id: Option<String>,
     pub force_https: bool,
     pub auto_restart: bool,
+    #[serde(default = "default_true")]
+    pub desired_running: bool,
     pub custom_nginx: Option<String>,
     pub remark: String,
     pub created_at: i64,
@@ -691,11 +706,17 @@ pub enum AgentToMasterMsg {
         net_rx_month: u64,
         net_tx_month: u64,
     },
+    /// Streamed chunk for large backup archives so 256MB NAT VPS never buffers entire archive in RAM
+    BackupChunk {
+        request_id: String,
+        seq: u32,
+        data_b64: String,
+    },
     TaskResult {
         request_id: String,
         success: bool,
         output: String,
-        /// Optional base64-encoded backup archive payload when answering PullBackup
+        /// Optional base64-encoded backup archive payload (empty when streamed via BackupChunk)
         archive_b64: Option<String>,
         archive_sha256: Option<String>,
         archive_name: Option<String>,
@@ -724,10 +745,16 @@ pub enum MasterToAgentMsg {
         include_panel_db: bool,
         custom_dirs: Vec<String>,
     },
+    PushRestoreChunk {
+        request_id: String,
+        seq: u32,
+        data_b64: String,
+    },
     PushRestore {
         request_id: String,
         archive_name: String,
         archive_sha256: String,
+        /// Empty when chunks were already streamed via PushRestoreChunk
         archive_b64: String,
         restore_dir: Option<String>,
     },

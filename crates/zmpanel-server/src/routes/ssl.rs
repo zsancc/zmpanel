@@ -5,6 +5,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use zmpanel_core::{ApiResponse, AppError, SslCertificate};
 
+use crate::acme;
 use crate::auth::AuthUser;
 use crate::error::ServerResult;
 use crate::ssl;
@@ -30,12 +31,13 @@ pub struct SelfSignedRequest {
 pub struct AcmeCreateRequest {
     pub name: Option<String>,
     pub domains: Vec<String>,
-    pub provider: Option<String>,       // letsencrypt / zerossl
+    pub provider: Option<String>,       // letsencrypt / letsencrypt_staging / zerossl
     pub challenge_type: Option<String>, // http01 / dns01
     pub dns_provider: Option<String>,
     pub dns_credentials_json: Option<String>,
     pub auto_renew: Option<bool>,
     pub renew_hook: Option<String>,
+    pub issue_now: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -108,7 +110,9 @@ pub async fn create_acme_cert(
     auth: AuthUser,
     Json(payload): Json<AcmeCreateRequest>,
 ) -> ServerResult<Json<ApiResponse<SslCertificate>>> {
-    let ssl_dir = state.config_snapshot().ssl_dir();
+    let cfg_snap = state.config_snapshot();
+    let ssl_dir = cfg_snap.ssl_dir();
+    let data_dir = cfg_snap.data_dir;
     let name = payload.name.unwrap_or_default();
     let provider = payload
         .provider
@@ -119,9 +123,11 @@ pub async fn create_acme_cert(
     let auto_renew = payload.auto_renew.unwrap_or(true);
     let hook = payload.renew_hook.unwrap_or_default();
     let dns_provider = payload.dns_provider.clone();
+    let issue_now = payload.issue_now.unwrap_or(false);
+    let creds_clone = payload.dns_credentials_json.clone();
 
-    let cert = tokio::task::spawn_blocking(move || {
-        ssl::create_acme_certificate_record(
+    let cert = tokio::task::spawn_blocking(move || -> Result<SslCertificate, AppError> {
+        let mut c = ssl::create_acme_certificate_record(
             &ssl_dir,
             &name,
             &payload.domains,
@@ -130,7 +136,16 @@ pub async fn create_acme_cert(
             dns_provider,
             auto_renew,
             &hook,
-        )
+        )?;
+        if issue_now {
+            match acme::issue_or_renew_acme_cert(&data_dir, &mut c, creds_clone.as_deref()) {
+                Ok(msg) => c.last_renew_status = msg,
+                Err(err) => {
+                    c.last_renew_status = format!("首次签发未通过（配置已保存，可点「立即签发」重试）: {}", err);
+                }
+            }
+        }
+        Ok(c)
     })
     .await
     .map_err(|e| AppError::Internal(e.to_string()))??;
@@ -143,9 +158,56 @@ pub async fn create_acme_cert(
         &auth.client_ip,
         "ssl.acme_create",
         &cert.name,
-        &format!("{} / {}", cert.provider, cert.challenge_type),
+        &format!("{} / {} ({})", cert.provider, cert.challenge_type, cert.last_renew_status),
     );
     Ok(Json(ApiResponse::success(cert)))
+}
+
+pub async fn renew_cert(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+) -> ServerResult<Json<ApiResponse<SslCertificate>>> {
+    let mut cert = state
+        .db
+        .get_ssl_cert(&id)?
+        .ok_or_else(|| AppError::NotFound("证书不存在".to_string()))?;
+    if cert.provider == "manual" || cert.provider == "self_signed" {
+        return Err(AppError::BadRequest(
+            "手动导入证书或自签名证书不支持 ACME 在线续期".to_string(),
+        )
+        .into());
+    }
+    let creds = state.db.get_ssl_cert_credentials(&id)?;
+    let data_dir = state.config_snapshot().data_dir;
+
+    let res = tokio::task::spawn_blocking(move || {
+        let outcome = acme::issue_or_renew_acme_cert(&data_dir, &mut cert, creds.as_deref());
+        (cert, outcome)
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))?;
+
+    let (mut updated_cert, outcome) = res;
+    match outcome {
+        Ok(msg) => {
+            state.db.upsert_ssl_cert(&updated_cert, None)?;
+            let _ = state.db.write_audit(
+                &auth.user.username,
+                &auth.client_ip,
+                "ssl.acme_renew",
+                &updated_cert.name,
+                &msg,
+            );
+            Ok(Json(ApiResponse::success(updated_cert)))
+        }
+        Err(err) => {
+            updated_cert.last_renew_status = format!("签发/续期失败: {}", err);
+            updated_cert.updated_at = chrono::Utc::now().timestamp();
+            let _ = state.db.upsert_ssl_cert(&updated_cert, None);
+            Err(err.into())
+        }
+    }
 }
 
 pub async fn export_cert(

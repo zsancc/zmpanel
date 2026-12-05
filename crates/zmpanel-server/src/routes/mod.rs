@@ -51,6 +51,7 @@ fn build_inner_router(state: AppState) -> Router {
         .route("/system/snapshot", get(system::get_snapshot))
         .route("/system/metrics", get(system::get_metrics))
         .route("/system/processes", get(system::get_processes))
+        .route("/system/ports", get(system::get_listening_ports))
         .route("/system/processes/{pid}", delete(system::kill_process))
         .route("/system/swap", post(system::configure_swap))
         .route("/system/power", post(system::power_action))
@@ -119,6 +120,7 @@ fn build_inner_router(state: AppState) -> Router {
         .route("/ssl/certs/import", post(ssl::import_cert))
         .route("/ssl/certs/self-signed", post(ssl::generate_self_signed))
         .route("/ssl/certs/acme", post(ssl::create_acme_cert))
+        .route("/ssl/certs/{id}/renew", post(ssl::renew_cert))
         .route("/ssl/certs/{id}/export", get(ssl::export_cert))
         .route("/ssl/certs/{id}", delete(ssl::delete_cert))
         // Stage 2: Software Store (Nginx Security + Python uv)
@@ -242,8 +244,12 @@ async fn entry_dispatcher(
     mut req: Request,
 ) -> Response {
     let entry = state.current_entry();
-    if !entry.is_empty() {
-        let orig_path = req.uri().path().to_string();
+    let orig_path = req.uri().path().to_string();
+
+    // Allow outbound NAT Agents to connect via `/api/agent/ws` independently of Web UI `security_entry`
+    // changes so rotating the admin security entry never disconnects deployed Agent nodes.
+    // (`agent_ws` itself enforces 256-bit `node_token` verification and returns stealth 404 on mismatch.)
+    if !entry.is_empty() && orig_path != "/api/agent/ws" {
         let entry_slash = format!("{}/", entry);
 
         let stripped = if orig_path == entry {

@@ -252,6 +252,10 @@ pub fn read_cert_files(cert: &SslCertificate) -> Result<(String, String), AppErr
     Ok((c, k))
 }
 
+pub fn restrict_key_permissions_pub(path: &Path) {
+    restrict_key_permissions(path);
+}
+
 #[cfg(unix)]
 fn restrict_key_permissions(path: &Path) {
     use std::os::unix::fs::PermissionsExt;

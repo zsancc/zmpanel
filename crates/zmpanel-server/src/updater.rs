@@ -5,9 +5,26 @@ use std::path::Path;
 use std::process::Command;
 use zmpanel_core::{AppError, UpdateManifest};
 
-/// Fetch user-configured self-update manifest JSON (zero hardcoded telemetry; only called on explicit user action).
+pub fn default_official_manifest_url() -> String {
+    let target = match std::env::consts::ARCH {
+        "aarch64" => "aarch64-unknown-linux-musl",
+        _ => "x86_64-unknown-linux-musl",
+    };
+    format!(
+        "https://github.com/zsancc/zmpanel/releases/latest/download/release-manifest-{}.json",
+        target
+    )
+}
+
+/// Fetch user-configured (or official default) self-update manifest JSON (zero background telemetry; only called on explicit user click).
 pub fn fetch_manifest(manifest_url: &str) -> Result<UpdateManifest, AppError> {
-    let trimmed = manifest_url.trim();
+    let owned_default;
+    let trimmed = if manifest_url.trim().is_empty() || manifest_url.trim().eq_ignore_ascii_case("official") {
+        owned_default = default_official_manifest_url();
+        owned_default.as_str()
+    } else {
+        manifest_url.trim()
+    };
     if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
         return Err(AppError::BadRequest(
             "更新清单 URL 必须以 http:// 或 https:// 开头".to_string(),
@@ -117,7 +134,7 @@ pub fn perform_self_update(
             let _ = fs::remove_file(&staging);
         }
         Ok(format!(
-            "自更新替换完成 ({} / 目标 {})，旧版本已备份至 {}。请重启服务或由 systemd/OpenRC 自动拉起新版。",
+            "自更新替换完成 ({} / 目标 {})，旧版本已备份至 {}，正在自动重启服务使新版本生效...",
             new_ver_str,
             target_version,
             backup_exe.display()
@@ -148,4 +165,42 @@ pub fn sha256_file(path: &Path) -> Result<String, AppError> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Asynchronously restart the running `zmpanel` service/process after a short delay
+/// so the HTTP/WS response finishes flushing cleanly first.
+pub fn schedule_service_restart(delay_ms: u64) {
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        #[cfg(target_os = "linux")]
+        {
+            let is_systemd = Command::new("systemctl")
+                .args(["is-active", "--quiet", "zmpanel"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if is_systemd {
+                let _ = Command::new("systemctl")
+                    .args(["restart", "zmpanel"])
+                    .status();
+                return;
+            }
+            let is_openrc = Command::new("rc-service")
+                .args(["zmpanel", "status"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if is_openrc {
+                let _ = Command::new("rc-service")
+                    .args(["zmpanel", "restart"])
+                    .status();
+                return;
+            }
+            std::process::exit(0);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::process::exit(0);
+        }
+    });
 }

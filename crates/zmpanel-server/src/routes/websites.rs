@@ -122,20 +122,25 @@ pub async fn upsert_website(
         ssl_cert_id: payload.ssl_cert_id.filter(|s| !s.trim().is_empty()),
         force_https: payload.force_https.unwrap_or(false),
         auto_restart: payload.auto_restart.unwrap_or(true),
+        desired_running: existing.as_ref().map(|e| e.desired_running).unwrap_or(true),
         custom_nginx: payload.custom_nginx.filter(|s| !s.trim().is_empty()),
         remark: payload.remark.unwrap_or_default(),
         created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
         updated_at: now,
     };
 
-    state.db.upsert_website(&site)?;
-
     let ssl_cert = site
         .ssl_cert_id
         .as_deref()
         .and_then(|cid| state.db.get_ssl_cert(cid).ok().flatten());
     let nginx_dir = state.config_snapshot().nginx_sites_dir();
-    let conf_path = websites::write_site_nginx_conf(&nginx_dir, &site, ssl_cert.as_ref())?;
+    let site_for_conf = site.clone();
+    let conf_path = tokio::task::spawn_blocking(move || {
+        websites::write_site_nginx_conf(&nginx_dir, &site_for_conf, ssl_cert.as_ref())
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
+    state.db.upsert_website(&site)?;
 
     let _ = state.db.write_audit(
         &auth.user.username,
@@ -161,13 +166,12 @@ pub async fn delete_website(
     Path(id): Path<String>,
 ) -> ServerResult<Json<ApiResponse<bool>>> {
     let _ = state.supervisor.stop_site(&id);
-    let conf = state
-        .config_snapshot()
-        .nginx_sites_dir()
-        .join(format!("{}.conf", id));
-    if conf.exists() {
-        let _ = std::fs::remove_file(conf);
-    }
+    let nginx_sites_dir = state.config_snapshot().nginx_sites_dir();
+    let id_for_nginx = id.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        websites::remove_site_nginx_conf(&nginx_sites_dir, &id_for_nginx);
+    })
+    .await;
     state.db.delete_website(&id)?;
     let _ = state.db.write_audit(
         &auth.user.username,
@@ -192,14 +196,17 @@ pub async fn site_action(
     let logs_dir = state.config_snapshot().logs_dir();
     let msg = match payload.action.as_str() {
         "start" => {
+            let _ = state.db.set_website_desired_running(&site.id, true);
             let pid = state.supervisor.start_site(&site, &logs_dir)?;
             format!("进程已启动 (PID {})", pid)
         }
         "stop" => {
+            let _ = state.db.set_website_desired_running(&site.id, false);
             state.supervisor.stop_site(&site.id)?;
             "进程已停止".to_string()
         }
         "restart" => {
+            let _ = state.db.set_website_desired_running(&site.id, true);
             let pid = state.supervisor.start_site(&site, &logs_dir)?;
             format!("进程已重启 (PID {})", pid)
         }
@@ -242,7 +249,8 @@ pub async fn get_site_nginx(
         .ssl_cert_id
         .as_deref()
         .and_then(|cid| state.db.get_ssl_cert(cid).ok().flatten());
-    let conf = websites::generate_nginx_config(&site, ssl_cert.as_ref());
+    let data_dir = state.config_snapshot().data_dir;
+    let conf = websites::generate_nginx_config_with_dirs(&site, ssl_cert.as_ref(), Some(&data_dir));
     Ok(Json(ApiResponse::success(conf)))
 }
 
@@ -258,9 +266,14 @@ pub async fn save_site_nginx(
         .ok_or_else(|| AppError::NotFound("网站不存在".to_string()))?;
     site.custom_nginx = Some(payload.content);
     site.updated_at = Utc::now().timestamp();
-    state.db.upsert_website(&site)?;
     let nginx_dir = state.config_snapshot().nginx_sites_dir();
-    websites::write_site_nginx_conf(&nginx_dir, &site, None)?;
+    let site_for_conf = site.clone();
+    tokio::task::spawn_blocking(move || {
+        websites::write_site_nginx_conf(&nginx_dir, &site_for_conf, None)
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
+    state.db.upsert_website(&site)?;
     let _ = state.db.write_audit(
         &auth.user.username,
         &auth.client_ip,
