@@ -3,11 +3,13 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use sysinfo::{Pid, ProcessesToUpdate, System};
+use sysinfo::{Networks, Pid, ProcessesToUpdate, System};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -32,11 +34,14 @@ pub struct PendingResult {
     pub archive_summary: Option<String>,
 }
 
+const STREAM_CHUNK_BYTES: usize = 256 * 1024; // 256 KiB per WS frame (<1MB peak RAM)
+
 /// Master-side connection hub for outbound-connected NAT Agent nodes.
 #[derive(Default)]
 pub struct ClusterHub {
     agents: Mutex<HashMap<String, mpsc::Sender<MasterToAgentMsg>>>,
     pending: Mutex<HashMap<String, oneshot::Sender<PendingResult>>>,
+    chunk_sinks: Mutex<HashMap<String, PathBuf>>,
 }
 
 impl ClusterHub {
@@ -63,6 +68,48 @@ impl ClusterHub {
             .lock()
             .expect("hub lock poisoned")
             .contains_key(node_id)
+    }
+
+    pub fn register_chunk_sink(&self, req_id: &str, part_path: PathBuf) {
+        self.chunk_sinks
+            .lock()
+            .expect("chunk_sinks poisoned")
+            .insert(req_id.to_string(), part_path);
+    }
+
+    pub fn take_chunk_sink(&self, req_id: &str) -> Option<PathBuf> {
+        self.chunk_sinks
+            .lock()
+            .expect("chunk_sinks poisoned")
+            .remove(req_id)
+    }
+
+    pub fn append_backup_chunk(&self, req_id: &str, data_b64: &str) {
+        let target = self
+            .chunk_sinks
+            .lock()
+            .expect("chunk_sinks poisoned")
+            .get(req_id)
+            .cloned();
+        if let Some(path) = target
+            && let Ok(bytes) = B64.decode(data_b64.as_bytes())
+            && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path)
+        {
+            let _ = f.write_all(&bytes);
+        }
+    }
+
+    pub async fn send_msg(&self, node_id: &str, msg: MasterToAgentMsg) -> Result<(), AppError> {
+        let tx = self
+            .agents
+            .lock()
+            .expect("hub lock poisoned")
+            .get(node_id)
+            .cloned()
+            .ok_or_else(|| AppError::NotFound(format!("节点 {} 当前离线", node_id)))?;
+        tx.send(msg)
+            .await
+            .map_err(|_| AppError::Internal(format!("向节点 {} 发送数据帧失败", node_id)))
     }
 
     pub fn complete_pending(&self, req_id: &str, res: PendingResult) {
@@ -181,6 +228,17 @@ pub async fn handle_agent_socket(state: AppState, node_id: String, socket: WebSo
                                 net_tx_month,
                             );
                         }
+                        AgentToMasterMsg::BackupChunk {
+                            request_id,
+                            data_b64,
+                            ..
+                        } => {
+                            let cluster = state.cluster.clone();
+                            let _ = tokio::task::spawn_blocking(move || {
+                                cluster.append_backup_chunk(&request_id, &data_b64);
+                            })
+                            .await;
+                        }
                         AgentToMasterMsg::TaskResult {
                             request_id,
                             success,
@@ -285,14 +343,25 @@ pub async fn pull_backup_from_agent_rpc(
         .map_err(|e| AppError::Internal(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("节点不存在".to_string()))?;
 
+    let repo_dir = state
+        .config_snapshot()
+        .master_backups_dir()
+        .join(node_id);
+    fs::create_dir_all(&repo_dir)
+        .map_err(|e| AppError::Internal(format!("创建主控备份仓库目录失败: {}", e)))?;
+
     let req_id = Uuid::new_v4().to_string();
-    let res = state
+    let part_path = repo_dir.join(format!("part-{}.tmp", &req_id[..8]));
+    let _ = fs::remove_file(&part_path);
+    state.cluster.register_chunk_sink(&req_id, part_path.clone());
+
+    let rpc_res = state
         .cluster
         .dispatch_rpc(
             node_id,
             req_id.clone(),
             MasterToAgentMsg::PullBackup {
-                request_id: req_id,
+                request_id: req_id.clone(),
                 name,
                 include_websites,
                 include_docker,
@@ -302,36 +371,47 @@ pub async fn pull_backup_from_agent_rpc(
             },
             180,
         )
-        .await?;
+        .await;
+
+    let _ = state.cluster.take_chunk_sink(&req_id);
+    let res = match rpc_res {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = fs::remove_file(&part_path);
+            return Err(e);
+        }
+    };
 
     if !res.success {
+        let _ = fs::remove_file(&part_path);
         return Err(AppError::BadRequest(format!(
             "节点打包备份失败: {}",
             res.output
         )));
     }
-    let b64 = res
-        .archive_b64
-        .ok_or_else(|| AppError::Internal("节点未回传备份归档数据".to_string()))?;
-    let bytes = B64
-        .decode(b64.as_bytes())
-        .map_err(|e| AppError::Internal(format!("解码节点备份数据失败: {}", e)))?;
-
-    let repo_dir = state
-        .config_snapshot()
-        .master_backups_dir()
-        .join(node_id);
-    fs::create_dir_all(&repo_dir)
-        .map_err(|e| AppError::Internal(format!("创建主控备份仓库目录失败: {}", e)))?;
 
     let bk_id = Uuid::new_v4().to_string();
     let bk_name = res
         .archive_name
         .unwrap_or_else(|| format!("{}-{}", node.name, Utc::now().format("%Y%m%d-%H%M%S")));
     let file_path = repo_dir.join(format!("{}-{}.tar.gz", &bk_id[..8], Utc::now().format("%Y%m%d%H%M%S")));
-    fs::write(&file_path, &bytes)
-        .map_err(|e| AppError::Forbidden(format!("写入主控备份仓库失败: {}", e)))?;
 
+    // Support both streamed BackupChunk file and legacy inline archive_b64 fallback
+    if let Some(b64) = res.archive_b64.filter(|s| !s.is_empty()) {
+        let bytes = B64
+            .decode(b64.as_bytes())
+            .map_err(|e| AppError::Internal(format!("解码节点备份数据失败: {}", e)))?;
+        fs::write(&file_path, &bytes)
+            .map_err(|e| AppError::Forbidden(format!("写入主控备份仓库失败: {}", e)))?;
+        let _ = fs::remove_file(&part_path);
+    } else if part_path.is_file() {
+        fs::rename(&part_path, &file_path)
+            .map_err(|e| AppError::Forbidden(format!("保存流式备份文件失败: {}", e)))?;
+    } else {
+        return Err(AppError::Internal("节点未回传备份归档数据".to_string()));
+    }
+
+    let size_bytes = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
     let actual_sha = updater::sha256_file(&file_path)?;
     if let Some(expected_sha) = res.archive_sha256
         && !expected_sha.is_empty()
@@ -349,7 +429,7 @@ pub async fn pull_backup_from_agent_rpc(
         node_name: node.name,
         name: bk_name,
         file_path: files::normalize_display_path(&file_path),
-        size_bytes: bytes.len() as u64,
+        size_bytes,
         sha256: actual_sha,
         summary: res.archive_summary.unwrap_or_else(|| res.output),
         created_at: Utc::now().timestamp(),
@@ -361,7 +441,7 @@ pub async fn pull_backup_from_agent_rpc(
     Ok(record)
 }
 
-/// Push a stored central backup from Master to any target Agent node (cross-machine migration!).
+/// Push a stored central backup from Master to any target Agent node via bounded 256KiB streaming chunks!
 pub async fn push_restore_to_agent(
     state: &AppState,
     backup_id: &str,
@@ -374,11 +454,32 @@ pub async fn push_restore_to_agent(
         .map_err(|e| AppError::Internal(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("主控仓库中未找到该备份".to_string()))?;
 
-    let bytes = fs::read(&bk.file_path)
-        .map_err(|e| AppError::NotFound(format!("读取主控备份文件失败: {}", e)))?;
-    let archive_b64 = B64.encode(&bytes);
-
     let req_id = Uuid::new_v4().to_string();
+    let mut file = File::open(&bk.file_path)
+        .map_err(|e| AppError::NotFound(format!("读取主控备份文件失败: {}", e)))?;
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut seq = 0u32;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| AppError::Internal(format!("读取备份分块失败: {}", e)))?;
+        if n == 0 {
+            break;
+        }
+        state
+            .cluster
+            .send_msg(
+                target_node_id,
+                MasterToAgentMsg::PushRestoreChunk {
+                    request_id: req_id.clone(),
+                    seq,
+                    data_b64: B64.encode(&buf[..n]),
+                },
+            )
+            .await?;
+        seq += 1;
+    }
+
     let res = state
         .cluster
         .dispatch_rpc(
@@ -388,7 +489,7 @@ pub async fn push_restore_to_agent(
                 request_id: req_id,
                 archive_name: bk.name,
                 archive_sha256: bk.sha256,
-                archive_b64,
+                archive_b64: String::new(),
                 restore_dir,
             },
             180,
@@ -500,17 +601,30 @@ async fn run_agent_session<S>(
     };
     let _ = out_tx.send(hello).await;
 
-    // Lightweight heartbeat task (every 10s, uses System::new() to stay under ~10MB RAM)
+    // Lightweight heartbeat + monthly traffic counter task (every 10s, <10MB RAM)
     let hb_tx = out_tx.clone();
     let hb_node = node_id.to_string();
     let hb_db = db.clone();
     let hb_task = tokio::spawn(async move {
         let mut s = System::new();
+        let mut networks = Networks::new_with_refreshed_list();
+        let mut prev_rx = agent_net_total(&networks, true);
+        let mut prev_tx = agent_net_total(&networks, false);
         let self_pid = Pid::from_u32(std::process::id());
+        s.refresh_cpu_usage();
+        tokio::time::sleep(Duration::from_millis(200)).await;
         loop {
             s.refresh_cpu_usage();
             s.refresh_memory();
             s.refresh_processes(ProcessesToUpdate::Some(&[self_pid]), true);
+            networks.refresh(true);
+            let cur_rx = agent_net_total(&networks, true);
+            let cur_tx = agent_net_total(&networks, false);
+            let rx_delta = cur_rx.saturating_sub(prev_rx);
+            let tx_delta = cur_tx.saturating_sub(prev_tx);
+            prev_rx = cur_rx;
+            prev_tx = cur_tx;
+
             let total = s.total_memory();
             let used = s.used_memory();
             let mem_pct = if total > 0 {
@@ -520,7 +634,13 @@ async fn run_agent_session<S>(
             };
             let rss = s.process(self_pid).map(|p| p.memory()).unwrap_or(0);
             let month_key = Utc::now().format("%Y-%m").to_string();
-            let (rx_m, tx_m) = hb_db.get_monthly_traffic(&month_key).unwrap_or((0, 0));
+            let (rx_m, tx_m) = if rx_delta > 0 || tx_delta > 0 {
+                hb_db
+                    .add_monthly_traffic(&month_key, rx_delta, tx_delta)
+                    .unwrap_or((0, 0))
+            } else {
+                hb_db.get_monthly_traffic(&month_key).unwrap_or((0, 0))
+            };
 
             let hb = AgentToMasterMsg::Heartbeat {
                 node_id: hb_node.clone(),
@@ -555,11 +675,32 @@ async fn run_agent_session<S>(
         if let tokio_tungstenite::tungstenite::Message::Text(txt) = frame
             && let Ok(cmd) = serde_json::from_str::<MasterToAgentMsg>(&txt)
         {
+            // Write streamed restore chunks strictly in arrival order before spawning PushRestore!
+            if let MasterToAgentMsg::PushRestoreChunk {
+                request_id,
+                data_b64,
+                ..
+            } = cmd
+            {
+                let recv_dir = config.data_dir.join("backups");
+                let _ = fs::create_dir_all(&recv_dir);
+                let part_file = recv_dir.join(format!("pushed-part-{}.tmp", request_id));
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(bytes) = B64.decode(data_b64.as_bytes())
+                        && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(part_file)
+                    {
+                        let _ = f.write_all(&bytes);
+                    }
+                })
+                .await;
+                continue;
+            }
+
             let cfg_c = config.clone();
             let db_c = db.clone();
             let tx_c = out_tx.clone();
             tokio::spawn(async move {
-                if let Some(reply) = handle_master_command(&cfg_c, &db_c, cmd).await {
+                if let Some(reply) = handle_master_command(&cfg_c, &db_c, &tx_c, cmd).await {
                     let _ = tx_c.send(reply).await;
                 }
             });
@@ -570,13 +711,31 @@ async fn run_agent_session<S>(
     write_task.abort();
 }
 
+fn agent_net_total(networks: &Networks, rx: bool) -> u64 {
+    networks
+        .iter()
+        .filter(|(name, _)| {
+            let l = name.to_lowercase();
+            l != "lo" && !l.starts_with("loopback")
+        })
+        .map(|(_, data)| {
+            if rx {
+                data.total_received()
+            } else {
+                data.total_transmitted()
+            }
+        })
+        .sum()
+}
+
 async fn handle_master_command(
     config: &PanelConfig,
     db: &Arc<Database>,
+    out_tx: &mpsc::Sender<AgentToMasterMsg>,
     cmd: MasterToAgentMsg,
 ) -> Option<AgentToMasterMsg> {
     match cmd {
-        MasterToAgentMsg::Ping => None,
+        MasterToAgentMsg::Ping | MasterToAgentMsg::PushRestoreChunk { .. } => None,
         MasterToAgentMsg::ExecCommand {
             request_id,
             command,
@@ -628,8 +787,7 @@ async fn handle_master_command(
         } => {
             let data_dir = config.data_dir.clone();
             let db_c = db.clone();
-            let req_id_inner = request_id.clone();
-            let res = tokio::task::spawn_blocking(move || -> Result<AgentToMasterMsg, AppError> {
+            let create_res = tokio::task::spawn_blocking(move || -> Result<BackupItem, AppError> {
                 let website_ids = if include_websites {
                     db_c.list_websites()
                         .unwrap_or_default()
@@ -666,41 +824,93 @@ async fn handle_master_command(
                     include_panel_db,
                     target_repo: Some("master".to_string()),
                 };
-                let item = backup::create_backup_archive(&data_dir, &db_c, &req)?;
-                let bytes = fs::read(&item.file_path)
-                    .map_err(|e| AppError::Internal(format!("读取打包备份失败: {}", e)))?;
-                Ok(AgentToMasterMsg::TaskResult {
-                    request_id: req_id_inner,
+                backup::create_backup_archive(&data_dir, &db_c, &req)
+            })
+            .await;
+
+            let item = match create_res {
+                Ok(Ok(it)) => it,
+                Ok(Err(e)) => {
+                    return Some(AgentToMasterMsg::TaskResult {
+                        request_id,
+                        success: false,
+                        output: e.to_string(),
+                        archive_b64: None,
+                        archive_sha256: None,
+                        archive_name: None,
+                        archive_summary: None,
+                    });
+                }
+                Err(e) => {
+                    return Some(AgentToMasterMsg::TaskResult {
+                        request_id,
+                        success: false,
+                        output: e.to_string(),
+                        archive_b64: None,
+                        archive_sha256: None,
+                        archive_name: None,
+                        archive_summary: None,
+                    });
+                }
+            };
+
+            // Stream archive file in 256KiB chunks over WS without loading whole archive into RAM!
+            let mut stream_err = None;
+            match File::open(&item.file_path) {
+                Ok(mut f) => {
+                    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+                    let mut seq = 0u32;
+                    loop {
+                        match f.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                let chunk_msg = AgentToMasterMsg::BackupChunk {
+                                    request_id: request_id.clone(),
+                                    seq,
+                                    data_b64: B64.encode(&buf[..n]),
+                                };
+                                if out_tx.send(chunk_msg).await.is_err() {
+                                    stream_err = Some("回传备份分块时连接中断".to_string());
+                                    break;
+                                }
+                                seq += 1;
+                            }
+                            Err(e) => {
+                                stream_err = Some(format!("读取备份分块失败: {}", e));
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    stream_err = Some(format!("打开打包文件失败: {}", e));
+                }
+            }
+
+            // Clean up temporary staging archive on low-disk NAT VPS after streaming to Master
+            let _ = fs::remove_file(&item.file_path);
+            let _ = db.delete_backup(&item.id);
+
+            if let Some(err) = stream_err {
+                Some(AgentToMasterMsg::TaskResult {
+                    request_id,
+                    success: false,
+                    output: err,
+                    archive_b64: None,
+                    archive_sha256: None,
+                    archive_name: None,
+                    archive_summary: None,
+                })
+            } else {
+                Some(AgentToMasterMsg::TaskResult {
+                    request_id,
                     success: true,
-                    output: format!("已打包 {} ({} bytes)", item.name, item.size_bytes),
-                    archive_b64: Some(B64.encode(&bytes)),
+                    output: format!("已流式传输 {} ({} bytes)", item.name, item.size_bytes),
+                    archive_b64: None,
                     archive_sha256: Some(item.sha256),
                     archive_name: Some(item.name),
                     archive_summary: Some(item.summary),
                 })
-            })
-            .await;
-
-            match res {
-                Ok(Ok(msg)) => Some(msg),
-                Ok(Err(e)) => Some(AgentToMasterMsg::TaskResult {
-                    request_id,
-                    success: false,
-                    output: e.to_string(),
-                    archive_b64: None,
-                    archive_sha256: None,
-                    archive_name: None,
-                    archive_summary: None,
-                }),
-                Err(e) => Some(AgentToMasterMsg::TaskResult {
-                    request_id,
-                    success: false,
-                    output: e.to_string(),
-                    archive_b64: None,
-                    archive_sha256: None,
-                    archive_name: None,
-                    archive_summary: None,
-                }),
             }
         }
         MasterToAgentMsg::PushRestore {
@@ -712,30 +922,45 @@ async fn handle_master_command(
         } => {
             let data_dir = config.data_dir.clone();
             let db_c = db.clone();
+            let req_id_for_part = request_id.clone();
             let res = tokio::task::spawn_blocking(move || -> Result<String, AppError> {
-                let bytes = B64
-                    .decode(archive_b64.as_bytes())
-                    .map_err(|e| AppError::BadRequest(format!("解码推送备份失败: {}", e)))?;
                 let recv_dir = data_dir.join("backups");
                 fs::create_dir_all(&recv_dir)
                     .map_err(|e| AppError::Internal(e.to_string()))?;
                 let id = Uuid::new_v4().to_string();
                 let archive_path = recv_dir.join(format!("pushed-{}.tar.gz", &id[..8]));
-                fs::write(&archive_path, &bytes)
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                let part_file = recv_dir.join(format!("pushed-part-{}.tmp", req_id_for_part));
 
+                if !archive_b64.is_empty() {
+                    let bytes = B64
+                        .decode(archive_b64.as_bytes())
+                        .map_err(|e| AppError::BadRequest(format!("解码推送备份失败: {}", e)))?;
+                    fs::write(&archive_path, &bytes)
+                        .map_err(|e| AppError::Internal(e.to_string()))?;
+                    let _ = fs::remove_file(&part_file);
+                } else if part_file.is_file() {
+                    fs::rename(&part_file, &archive_path)
+                        .map_err(|e| AppError::Internal(format!("落地流式备份失败: {}", e)))?;
+                } else {
+                    return Err(AppError::BadRequest("未接收到备份分块数据".to_string()));
+                }
+
+                let size_bytes = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
                 let bk = BackupItem {
                     id,
                     name: archive_name,
                     file_path: files::normalize_display_path(&archive_path),
-                    size_bytes: bytes.len() as u64,
+                    size_bytes,
                     sha256: archive_sha256,
                     target_repo: "master-push".to_string(),
                     scopes: vec!["主控下发恢复".to_string()],
                     summary: "主控跨机恢复".to_string(),
                     created_at: Utc::now().timestamp(),
                 };
-                backup::restore_backup_archive(&bk, &data_dir, &db_c, restore_dir.as_deref())
+                let restore_res =
+                    backup::restore_backup_archive(&bk, &data_dir, &db_c, restore_dir.as_deref());
+                let _ = fs::remove_file(&archive_path);
+                restore_res
             })
             .await;
 
@@ -770,6 +995,12 @@ async fn handle_master_command(
                 Ok(Err(e)) => (false, e.to_string()),
                 Err(e) => (false, e.to_string()),
             };
+            if success {
+                #[cfg(unix)]
+                {
+                    updater::schedule_service_restart(900);
+                }
+            }
             Some(AgentToMasterMsg::TaskResult {
                 request_id,
                 success,

@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import {
   ArrowDownUp,
   Cpu,
+  Download,
   FolderOpen,
   HardDrive,
   MemoryStick,
@@ -13,6 +14,7 @@ import {
   Zap,
 } from 'lucide-vue-next'
 import { apiRequest, formatBytes, formatDuration } from '@/api/client'
+import { useAuthStore } from '@/stores/auth'
 
 interface DiskInfo {
   name: string
@@ -59,8 +61,13 @@ interface SystemSnapshot {
 }
 
 const router = useRouter()
+const auth = useAuthStore()
 const snapshot = ref<SystemSnapshot | null>(null)
 const errorMsg = ref('')
+const updateNotice = ref('')
+const checkingUpdate = ref(false)
+const applyingUpdate = ref(false)
+const updateManifest = ref<{ version: string; changelog: string; download_url: string; sha256: string } | null>(null)
 const swapModalOpen = ref(false)
 const swapSizeMb = ref(512)
 const swapBusy = ref(false)
@@ -103,6 +110,67 @@ async function applySwap() {
   }
 }
 
+async function checkPanelUpdate() {
+  checkingUpdate.value = true
+  errorMsg.value = ''
+  updateNotice.value = ''
+  try {
+    const m = await apiRequest<{ version: string; changelog: string; download_url: string; sha256: string }>(
+      '/update/check',
+      { method: 'POST', body: JSON.stringify({ manifest_url: '' }) },
+    )
+    const curVer = auth.profile?.version || ''
+    if (m.version && m.version !== curVer) {
+      updateManifest.value = m
+    } else {
+      updateManifest.value = null
+      updateNotice.value = `当前已是最新版本 (v${curVer || m.version})`
+      setTimeout(() => {
+        if (updateNotice.value.startsWith('当前已是最新')) updateNotice.value = ''
+      }, 3500)
+    }
+  } catch (err: any) {
+    errorMsg.value = err?.message || '检查更新失败'
+  } finally {
+    checkingUpdate.value = false
+  }
+}
+
+async function applyPanelUpdateNow() {
+  if (!updateManifest.value) return
+  if (!window.confirm(`确定一键升级面板至 v${updateManifest.value.version} 并自动重启服务吗？`)) return
+  applyingUpdate.value = true
+  errorMsg.value = ''
+  try {
+    const msg = await apiRequest<string>('/update/apply', {
+      method: 'POST',
+      body: JSON.stringify({
+        download_url: updateManifest.value.download_url,
+        sha256: updateManifest.value.sha256,
+        target_version: updateManifest.value.version,
+      }),
+    })
+    updateNotice.value = `${msg}`
+    updateManifest.value = null
+    // Poll until restarted new binary comes back online, then reload page cleanly
+    setTimeout(() => {
+      const poll = window.setInterval(async () => {
+        try {
+          await apiRequest('/auth/status')
+          clearInterval(poll)
+          window.location.reload()
+        } catch {
+          // still restarting
+        }
+      }, 1200)
+    }, 1200)
+  } catch (err: any) {
+    errorMsg.value = err?.message || '升级失败'
+  } finally {
+    applyingUpdate.value = false
+  }
+}
+
 onMounted(() => {
   fetchSnapshot()
   timer = window.setInterval(fetchSnapshot, 2500)
@@ -123,7 +191,11 @@ onBeforeUnmount(() => {
           {{ snapshot ? `${snapshot.hostname} · ${snapshot.os_name} ${snapshot.os_version} (${snapshot.arch})` : '正在采集节点实时指标...' }}
         </p>
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <button class="zm-btn text-xs" :disabled="checkingUpdate" @click="checkPanelUpdate">
+          <Download class="h-3.5 w-3.5" :class="{ 'animate-bounce': checkingUpdate }" />
+          {{ checkingUpdate ? '检查中...' : `v${auth.profile?.version || '0.1.5'} · 检查更新` }}
+        </button>
         <button class="zm-btn text-xs" @click="router.push('/files')">
           <FolderOpen class="h-3.5 w-3.5" /> 文件管理
         </button>
@@ -132,6 +204,35 @@ onBeforeUnmount(() => {
         </button>
         <button class="zm-btn text-xs" @click="fetchSnapshot">
           <RefreshCw class="h-3.5 w-3.5" /> 刷新
+        </button>
+      </div>
+    </div>
+
+    <div
+      v-if="updateNotice"
+      class="zm-card px-4 py-2.5 text-xs"
+      style="border-color: var(--zm-accent); color: var(--zm-accent)"
+    >
+      {{ updateNotice }}
+    </div>
+
+    <div
+      v-if="updateManifest"
+      class="zm-card p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
+      style="border-color: var(--zm-accent)"
+    >
+      <div class="space-y-1">
+        <div class="font-semibold text-sm" style="color: var(--zm-accent)">
+          发现新版本 v{{ updateManifest.version }}（当前 v{{ auth.profile?.version }}）
+        </div>
+        <div class="opacity-80">{{ updateManifest.changelog }}</div>
+        <div class="font-mono text-[10px] opacity-60">SHA256: {{ updateManifest.sha256 }}</div>
+      </div>
+      <div class="flex items-center gap-2">
+        <button class="zm-btn text-xs" :disabled="applyingUpdate" @click="updateManifest = null">稍后</button>
+        <button class="zm-btn zm-btn-primary text-xs" :disabled="applyingUpdate" @click="applyPanelUpdateNow">
+          <Download class="h-3.5 w-3.5" />
+          {{ applyingUpdate ? '正在下载校验并升级...' : `立即升级至 v${updateManifest.version}` }}
         </button>
       </div>
     </div>

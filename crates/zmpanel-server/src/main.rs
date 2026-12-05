@@ -4,7 +4,10 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 use zmpanel_core::{PanelConfig, RunMode};
-use zmpanel_server::{auth, cluster, cron_jobs, db::Database, monitor, routes, security, state::AppState, vuln};
+use zmpanel_server::{
+    acme, auth, cluster, cron_jobs, db::Database, monitor, routes, security, state::AppState, vuln,
+    websites,
+};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliMode {
@@ -203,6 +206,8 @@ async fn async_main(cli: Cli, run_mode: RunMode, db: Database) -> Result<()> {
     security::spawn_security_engine(state.clone());
     vuln::spawn_vuln_watcher(state.clone());
     cron_jobs::spawn_cron_scheduler(state.clone());
+    websites::spawn_website_supervisor(state.clone());
+    acme::spawn_acme_renewer(state.clone());
 
     let app = routes::build_app(state);
     let addr: SocketAddr = format!("{}:{}", cli.host, cli.port).parse()?;
@@ -224,7 +229,11 @@ async fn async_main(cli: Cli, run_mode: RunMode, db: Database) -> Result<()> {
     println!("  安全提示 : 访问非安全入口路径将直接返回 404 伪装响应");
     println!("============================================================");
 
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
     Ok(())
 }
 

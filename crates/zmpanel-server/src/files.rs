@@ -1,7 +1,7 @@
 use chrono::Utc;
 use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use tar::{Archive as TarArchive, Builder as TarBuilder};
 use uuid::Uuid;
@@ -577,4 +577,65 @@ pub fn extract_archive(archive_raw: &str, dest_dir_raw: &str) -> Result<String, 
     }
 
     Ok(normalize_display_path(&dest_dir))
+}
+
+/// Read at most `max_bytes` from the end of `path` using `SeekFrom::End`, keeping RAM strictly bounded
+/// even when log files grow to hundreds of megabytes on 256MB NAT VPS.
+/// Automatically skips any truncated partial first line when seeking into the middle of the file.
+pub fn read_file_tail_string(path: &Path, max_bytes: u64) -> std::io::Result<(String, u64)> {
+    let mut f = File::open(path)?;
+    let total_len = f.metadata()?.len();
+    if total_len == 0 || max_bytes == 0 {
+        return Ok((String::new(), total_len));
+    }
+    let seeked = if total_len > max_bytes {
+        f.seek(SeekFrom::End(-(max_bytes as i64)))?;
+        true
+    } else {
+        false
+    };
+    let cap = total_len.min(max_bytes) as usize;
+    let mut buf = Vec::with_capacity(cap);
+    f.read_to_end(&mut buf)?;
+
+    let slice = if seeked {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(pos) if pos + 1 < buf.len() => &buf[pos + 1..],
+            _ => &buf[..],
+        }
+    } else {
+        &buf[..]
+    };
+    Ok((String::from_utf8_lossy(slice).into_owned(), total_len))
+}
+
+/// Read up to the last `max_lines` complete lines from the tail `max_bytes` window of `path`.
+pub fn read_file_tail_lines(path: &Path, max_bytes: u64, max_lines: usize) -> Vec<String> {
+    let Ok((text, _)) = read_file_tail_string(path, max_bytes) else {
+        return vec![];
+    };
+    let all: Vec<&str> = text.lines().collect();
+    let start = all.len().saturating_sub(max_lines);
+    all[start..].iter().map(|s| (*s).to_string()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_reader_seeks_without_loading_whole_file_or_breaking_lines() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("huge.log");
+        let mut f = File::create(&log_path).expect("create");
+        for i in 0..5000 {
+            writeln!(f, "2026-12-05T12:00:00Z line-number-{:05} payload=abcdefghij", i).unwrap();
+        }
+        f.flush().unwrap();
+
+        let lines = read_file_tail_lines(&log_path, 16 * 1024, 25);
+        assert_eq!(lines.len(), 25);
+        assert!(lines.first().unwrap().starts_with("2026-12-05T12:00:00Z line-number-04975"));
+        assert!(lines.last().unwrap().starts_with("2026-12-05T12:00:00Z line-number-04999"));
+    }
 }

@@ -9,7 +9,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 use zmpanel_core::{ApiResponse, AppError, CommandSnippet};
 
-use crate::auth::{AuthUser, authenticate_token, extract_client_ip, extract_token_from_headers};
+use crate::auth::{AuthUser, ClientIp, authenticate_token, extract_token_from_headers};
 use crate::error::ServerResult;
 use crate::state::AppState;
 use crate::terminal;
@@ -33,11 +33,11 @@ pub struct UpsertSnippetRequest {
 
 pub async fn ws_terminal(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Query(query): Query<TerminalWsQuery>,
     ws: WebSocketUpgrade,
 ) -> ServerResult<Response> {
-    let ip = extract_client_ip(&headers);
     let raw_token = extract_token_from_headers(&headers)
         .or(query.token)
         .ok_or(AppError::Unauthorized)?;

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use zmpanel_core::{ApiResponse, AppError, UserProfile};
 
 use crate::auth::{
-    AuthUser, SESSION_COOKIE_NAME, build_totp, extract_client_ip, generate_random_token,
+    AuthUser, ClientIp, SESSION_COOKIE_NAME, build_totp, generate_random_token,
     generate_totp_secret, hash_password, sha256_hex, verify_password, verify_totp_code,
 };
 use crate::error::ServerResult;
@@ -68,11 +68,11 @@ pub async fn auth_status(State(state): State<AppState>) -> ServerResult<Json<Api
 
 pub async fn login(
     State(state): State<AppState>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Json(payload): Json<LoginRequest>,
 ) -> ServerResult<impl IntoResponse> {
     let cfg = state.config_snapshot();
-    let ip = extract_client_ip(&headers);
     state.limiter.check(&ip, cfg.max_login_attempts)?;
 
     let user = match state.db.find_user_by_username(payload.username.trim())? {

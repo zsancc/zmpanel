@@ -1,7 +1,11 @@
 use chrono::Utc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use sysinfo::{Disks, Networks, Pid, ProcessesToUpdate, System};
-use zmpanel_core::{AppError, DiskInfo, MetricPoint, ProcessItem, SystemSnapshot};
+use zmpanel_core::{
+    AppError, DiskInfo, MetricPoint, PortListenItem, ProcessItem, SystemSnapshot,
+};
 
 use crate::runtime_env;
 use crate::state::AppState;
@@ -177,11 +181,35 @@ fn is_loopback_iface(name: &str) -> bool {
     lower == "lo" || lower.starts_with("loopback")
 }
 
-pub fn list_processes(sort_by: &str, keyword: Option<&str>, limit: usize) -> Vec<ProcessItem> {
-    let mut sys = System::new();
-    sys.refresh_processes(ProcessesToUpdate::All, true);
-    let kw = keyword.map(|k| k.to_lowercase());
+static PROC_SAMPLER: OnceLock<Mutex<Option<(Instant, System)>>> = OnceLock::new();
 
+pub fn list_processes(sort_by: &str, keyword: Option<&str>, limit: usize) -> Vec<ProcessItem> {
+    let kw = keyword.map(|k| k.to_lowercase());
+    let mutex = PROC_SAMPLER.get_or_init(|| Mutex::new(None));
+    let mut guard = mutex.lock().expect("proc sampler poisoned");
+
+    let now = Instant::now();
+    let need_double_sample = match guard.as_ref() {
+        Some((last_ts, _)) => now.duration_since(*last_ts) > Duration::from_secs(30),
+        None => true,
+    };
+
+    if need_double_sample {
+        let mut sys = System::new();
+        sys.refresh_processes(ProcessesToUpdate::All, true);
+        std::thread::sleep(Duration::from_millis(160));
+        sys.refresh_processes(ProcessesToUpdate::All, true);
+        *guard = Some((Instant::now(), sys));
+    } else if let Some((last_ts, sys)) = guard.as_mut() {
+        let elapsed = now.duration_since(*last_ts);
+        if elapsed < Duration::from_millis(160) {
+            std::thread::sleep(Duration::from_millis(160) - elapsed);
+        }
+        sys.refresh_processes(ProcessesToUpdate::All, true);
+        *last_ts = Instant::now();
+    }
+
+    let sys = &guard.as_ref().expect("initialized").1;
     let mut items: Vec<ProcessItem> = sys
         .processes()
         .iter()
@@ -225,6 +253,211 @@ pub fn list_processes(sort_by: &str, keyword: Option<&str>, limit: usize) -> Vec
 
     items.truncate(limit.clamp(10, 500));
     items
+}
+
+pub fn list_listening_ports(keyword: Option<&str>) -> Vec<PortListenItem> {
+    let mut raw_list = collect_platform_listening_ports();
+    raw_list.sort_by(|a, b| {
+        a.port
+            .cmp(&b.port)
+            .then_with(|| a.protocol.cmp(&b.protocol))
+            .then_with(|| a.local_addr.cmp(&b.local_addr))
+    });
+    raw_list.dedup_by(|a, b| {
+        a.port == b.port && a.protocol == b.protocol && a.local_addr == b.local_addr && a.pid == b.pid
+    });
+
+    if let Some(kw) = keyword.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
+        raw_list.retain(|item| {
+            item.port.to_string().contains(&kw)
+                || item.protocol.to_lowercase().contains(&kw)
+                || item.local_addr.to_lowercase().contains(&kw)
+                || item.process_name.to_lowercase().contains(&kw)
+                || item
+                    .pid
+                    .map(|p| p.to_string().contains(&kw))
+                    .unwrap_or(false)
+        });
+    }
+    raw_list
+}
+
+pub fn parse_proc_net_hex_endpoint(hex_ep: &str, is_v6: bool) -> Option<(String, u16)> {
+    let (addr_hex, port_hex) = hex_ep.split_once(':')?;
+    let port = u16::from_str_radix(port_hex, 16).ok()?;
+    if !is_v6 {
+        if addr_hex.len() != 8 {
+            return None;
+        }
+        let raw = u32::from_str_radix(addr_hex, 16).ok()?;
+        let octets = raw.to_le_bytes();
+        let ip = std::net::Ipv4Addr::from(octets);
+        Some((ip.to_string(), port))
+    } else {
+        if addr_hex.len() != 32 {
+            return None;
+        }
+        let mut bytes = [0u8; 16];
+        for i in 0..4 {
+            let word = u32::from_str_radix(&addr_hex[i * 8..(i + 1) * 8], 16).ok()?;
+            bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let ip = std::net::Ipv6Addr::from(bytes);
+        Some((ip.to_string(), port))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn collect_platform_listening_ports() -> Vec<PortListenItem> {
+    use std::fs;
+
+    // Map socket inode -> (pid, process_name) from /proc/<pid>/fd/*
+    let mut inode_map: HashMap<u64, (u32, String)> = HashMap::new();
+    if let Ok(proc_rd) = fs::read_dir("/proc") {
+        for entry in proc_rd.flatten() {
+            let fname = entry.file_name();
+            let Ok(pid) = fname.to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let fd_dir = entry.path().join("fd");
+            let Ok(fd_rd) = fs::read_dir(&fd_dir) else {
+                continue;
+            };
+            let mut comm_cached: Option<String> = None;
+            for fd in fd_rd.flatten() {
+                if let Ok(link) = fs::read_link(fd.path()) {
+                    let s = link.to_string_lossy();
+                    if let Some(rest) = s.strip_prefix("socket:[")
+                        && let Some(num_str) = rest.strip_suffix(']')
+                        && let Ok(inode) = num_str.parse::<u64>()
+                    {
+                        let name = comm_cached
+                            .get_or_insert_with(|| {
+                                fs::read_to_string(entry.path().join("comm"))
+                                    .unwrap_or_default()
+                                    .trim()
+                                    .to_string()
+                            })
+                            .clone();
+                        inode_map.entry(inode).or_insert((pid, name));
+                    }
+                }
+            }
+        }
+    }
+
+    let sources = [
+        ("tcp", "/proc/net/tcp", false, true),
+        ("tcp6", "/proc/net/tcp6", true, true),
+        ("udp", "/proc/net/udp", false, false),
+        ("udp6", "/proc/net/udp6", true, false),
+    ];
+
+    let mut out = Vec::new();
+    for (proto, path, is_v6, is_tcp) in sources {
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        for line in content.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 10 {
+                continue;
+            }
+            let local_ep = cols[1];
+            let rem_ep = cols[2];
+            let st_hex = cols[3];
+            // TCP: 0A = TCP_LISTEN; UDP: unconnected bound socket (remote port :0000 and state 07)
+            if is_tcp {
+                if st_hex != "0A" {
+                    continue;
+                }
+            } else if !rem_ep.ends_with(":0000") {
+                continue;
+            }
+            let Some((local_addr, port)) = parse_proc_net_hex_endpoint(local_ep, is_v6) else {
+                continue;
+            };
+            if port == 0 {
+                continue;
+            }
+            let inode = cols[9].parse::<u64>().unwrap_or(0);
+            let (pid, process_name) = match inode_map.get(&inode) {
+                Some((p, n)) => (Some(*p), n.clone()),
+                None => (None, "-".to_string()),
+            };
+            out.push(PortListenItem {
+                protocol: proto.to_string(),
+                local_addr,
+                port,
+                pid,
+                process_name,
+            });
+        }
+    }
+    out
+}
+
+#[cfg(not(target_os = "linux"))]
+fn collect_platform_listening_ports() -> Vec<PortListenItem> {
+    let mut pid_names: HashMap<u32, String> = HashMap::new();
+    let mut sys = System::new();
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    for (pid, proc_) in sys.processes() {
+        pid_names.insert(pid.as_u32(), proc_.name().to_string_lossy().to_string());
+    }
+
+    let Ok(out_cmd) = std::process::Command::new("netstat")
+        .args(["-ano"])
+        .output()
+    else {
+        return vec![];
+    };
+    let text = String::from_utf8_lossy(&out_cmd.stdout);
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let proto_upper = cols[0].to_uppercase();
+        if proto_upper != "TCP" && proto_upper != "UDP" {
+            continue;
+        }
+        if proto_upper == "TCP" && (cols.len() < 5 || !cols[3].eq_ignore_ascii_case("LISTENING")) {
+            continue;
+        }
+        let local_spec = cols[1];
+        let Some((addr_part, port_part)) = local_spec.rsplit_once(':') else {
+            continue;
+        };
+        let Ok(port) = port_part.parse::<u16>() else {
+            continue;
+        };
+        if port == 0 {
+            continue;
+        }
+        let pid_col = if proto_upper == "TCP" { cols[4] } else { cols[cols.len() - 1] };
+        let pid = pid_col.parse::<u32>().ok();
+        let process_name = pid
+            .and_then(|p| pid_names.get(&p).cloned())
+            .unwrap_or_else(|| "-".to_string());
+        let is_v6 = addr_part.contains('[');
+        let protocol = match (proto_upper.as_str(), is_v6) {
+            ("TCP", true) => "tcp6",
+            ("TCP", false) => "tcp",
+            ("UDP", true) => "udp6",
+            _ => "udp",
+        }
+        .to_string();
+        out.push(PortListenItem {
+            protocol,
+            local_addr: addr_part.trim_matches(&['[', ']'][..]).to_string(),
+            port,
+            pid,
+            process_name,
+        });
+    }
+    out
 }
 
 pub fn kill_process(pid: u32) -> Result<(), AppError> {
@@ -286,6 +519,39 @@ fn write_zero_filled_file(path: &std::path::Path, size_mb: u64) -> Result<(), Ap
     Ok(())
 }
 
+/// Idempotently add or remove `/swapfile.zmpanel` in `/etc/fstab` content so Swap survives reboots.
+pub fn update_fstab_swap_content(orig: &str, swap_path: &str, enable: bool) -> String {
+    let mut kept: Vec<&str> = orig
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') || trimmed.is_empty() {
+                return true;
+            }
+            let first_col = trimmed.split_whitespace().next().unwrap_or("");
+            first_col != swap_path
+        })
+        .collect();
+
+    let entry_line = format!("{} none swap sw 0 0", swap_path);
+    if enable {
+        kept.push(&entry_line);
+    }
+    let mut out = kept.join("\n");
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn sync_fstab_swap(swap_path: &str, enable: bool) {
+    let fstab_path = "/etc/fstab";
+    let orig = std::fs::read_to_string(fstab_path).unwrap_or_default();
+    let updated = update_fstab_swap_content(&orig, swap_path, enable);
+    let _ = std::fs::write(fstab_path, updated);
+}
+
 #[cfg(target_os = "linux")]
 pub fn configure_swap_file(size_mb: u64) -> Result<String, AppError> {
     use std::os::unix::fs::PermissionsExt;
@@ -300,7 +566,8 @@ pub fn configure_swap_file(size_mb: u64) -> Result<String, AppError> {
 
     if size_mb == 0 {
         let _ = std::fs::remove_file(swap_path);
-        return Ok("已关闭并清理 zmpanel Swap 文件".to_string());
+        sync_fstab_swap(swap_path, false);
+        return Ok("已关闭并清理 zmpanel Swap 文件及 /etc/fstab 开机挂载项".to_string());
     }
 
     if size_mb > 16384 {
@@ -342,7 +609,11 @@ pub fn configure_swap_file(size_mb: u64) -> Result<String, AppError> {
         )));
     }
 
-    Ok(format!("已启用 {} MB Swap 文件 ({})", size_mb, swap_path))
+    sync_fstab_swap(swap_path, true);
+    Ok(format!(
+        "已启用 {} MB Swap 文件 ({}) 并写入 /etc/fstab 开机自动挂载",
+        size_mb, swap_path
+    ))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -371,5 +642,36 @@ mod tests {
                 "swapfile must have real allocated blocks without sparse holes"
             );
         }
+    }
+
+    #[test]
+    fn fstab_swap_entry_is_idempotent_and_cleanly_removed() {
+        let orig = "# /etc/fstab\nUUID=1234-5678 / ext4 defaults 0 1\n";
+        let added = update_fstab_swap_content(orig, "/swapfile.zmpanel", true);
+        assert!(added.contains("UUID=1234-5678 / ext4 defaults 0 1"));
+        assert_eq!(added.matches("/swapfile.zmpanel").count(), 1);
+
+        // Calling again must not duplicate the entry
+        let twice = update_fstab_swap_content(&added, "/swapfile.zmpanel", true);
+        assert_eq!(twice.matches("/swapfile.zmpanel").count(), 1);
+
+        // Disabling must remove only our swap entry and preserve root mount
+        let removed = update_fstab_swap_content(&twice, "/swapfile.zmpanel", false);
+        assert!(!removed.contains("/swapfile.zmpanel"));
+        assert!(removed.contains("UUID=1234-5678 / ext4 defaults 0 1"));
+    }
+
+    #[test]
+    fn parses_linux_proc_net_hex_endpoints() {
+        // 0100007F:46A0 -> 127.0.0.1:18080
+        assert_eq!(
+            parse_proc_net_hex_endpoint("0100007F:46A0", false),
+            Some(("127.0.0.1".to_string(), 18080))
+        );
+        // 00000000:0016 -> 0.0.0.0:22
+        assert_eq!(
+            parse_proc_net_hex_endpoint("00000000:0016", false),
+            Some(("0.0.0.0".to_string(), 22))
+        );
     }
 }

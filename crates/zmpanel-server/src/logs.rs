@@ -67,18 +67,8 @@ pub fn tail_log_file(
             files::normalize_display_path(&path)
         )));
     }
-    let meta = fs::metadata(&path)
-        .map_err(|e| AppError::Forbidden(format!("无法读取日志元信息: {}", e)))?;
-    let bytes = fs::read(&path)
+    let (text, total_len) = files::read_file_tail_string(&path, 2 * 1024 * 1024)
         .map_err(|e| AppError::Forbidden(format!("无法读取日志内容: {}", e)))?;
-
-    // Read only tail 2 MiB if file is huge, keeping RAM safe on 256MB VPS
-    let slice = if bytes.len() > 2 * 1024 * 1024 {
-        &bytes[bytes.len() - 2 * 1024 * 1024..]
-    } else {
-        &bytes[..]
-    };
-    let text = String::from_utf8_lossy(slice);
     let kw = keyword.map(|k| k.trim().to_lowercase()).unwrap_or_default();
 
     let mut matched: Vec<&str> = text
@@ -91,7 +81,7 @@ pub fn tail_log_file(
         matched = matched[matched.len() - cap..].to_vec();
     }
 
-    Ok((matched.join("\n"), meta.len(), total_matched))
+    Ok((matched.join("\n"), total_len, total_matched))
 }
 
 /// Safely truncate a log file in-place without unlinking its inode (keeps open handles in nginx/apps valid).
