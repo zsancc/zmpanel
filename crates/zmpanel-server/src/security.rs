@@ -6,8 +6,11 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::process::Command;
 use std::time::Duration;
-use zmpanel_core::{AppError, SecurityBanItem, SecurityConfig, SshHardeningStatus};
+use zmpanel_core::{
+    AppError, FirewallRule, SecurityBanItem, SecurityConfig, SshHardeningStatus,
+};
 
+use crate::files;
 use crate::firewall;
 use crate::state::AppState;
 
@@ -328,12 +331,7 @@ fn read_kernel_log_tail(max_lines: usize) -> Vec<String> {
 }
 
 fn read_tail_lines(path: &Path, max_lines: usize) -> Vec<String> {
-    let Ok(content) = fs::read_to_string(path) else {
-        return vec![];
-    };
-    let all: Vec<&str> = content.lines().collect();
-    let start = all.len().saturating_sub(max_lines);
-    all[start..].iter().map(|s| (*s).to_string()).collect()
+    files::read_file_tail_lines(path, 512 * 1024, max_lines)
 }
 
 fn extract_ip_after_keyword(line: &str, kw: &str) -> Option<String> {
@@ -423,7 +421,42 @@ pub fn read_ssh_hardening() -> SshHardeningStatus {
     }
 }
 
+/// Ensure the target SSH port has an explicit enabled `allow` rule in panel DB and system firewall
+/// BEFORE reloading `sshd`, eliminating the risk of locking out remote admins when changing SSH port.
+pub fn ensure_ssh_port_allowed_in_firewall(state: &AppState, port: u16) {
+    let port_str = port.to_string();
+    let existing = state.db.list_firewall_rules().unwrap_or_default();
+    let already_allowed = existing.iter().any(|r| {
+        r.enabled
+            && r.action == "allow"
+            && (r.protocol == "tcp" || r.protocol == "both")
+            && (r.source == "any" || r.source.is_empty())
+            && r.port == port_str
+    });
+    if !already_allowed {
+        let rule = FirewallRule {
+            id: uuid::Uuid::new_v4().to_string(),
+            port: port_str.clone(),
+            protocol: "tcp".to_string(),
+            action: "allow".to_string(),
+            source: "any".to_string(),
+            remark: format!("SSH 端口 ({}) 防自锁自动放行", port),
+            enabled: true,
+            created_at: Utc::now().timestamp(),
+        };
+        let _ = state.db.upsert_firewall_rule(&rule);
+    }
+    let _ = resync_firewall(state);
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("ufw")
+            .args(["allow", &format!("{}/tcp", port)])
+            .output();
+    }
+}
+
 pub fn apply_ssh_hardening(
+    state: &AppState,
     port: u16,
     password_auth: bool,
     permit_root_login: &str,
@@ -442,11 +475,14 @@ pub fn apply_ssh_hardening(
         ));
     }
 
+    // Pre-allow new SSH port in firewall before touching sshd!
+    ensure_ssh_port_allowed_in_firewall(state, port);
+
     #[cfg(not(target_os = "linux"))]
     {
         let _ = root_val;
         return Err(AppError::BadRequest(
-            "SSH 服务加固仅支持 Linux 服务器环境".to_string(),
+            "SSH 服务加固仅支持 Linux 服务器环境（已同步防火墙防自锁放行规则）".to_string(),
         ));
     }
 
@@ -494,7 +530,7 @@ pub fn apply_ssh_hardening(
         let _ = Command::new("rc-service").args(["sshd", "reload"]).status();
 
         Ok(format!(
-            "SSH 加固配置已校验并生效（端口 {}，密码登录 {}，Root 登录 {}）",
+            "SSH 加固配置已生效并自动放行防火墙端口 {}（密码登录 {}，Root 登录 {}）",
             port,
             if password_auth { "允许" } else { "禁用" },
             root_val

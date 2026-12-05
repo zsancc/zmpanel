@@ -29,7 +29,6 @@ const router = createRouter({
         { path: 'cron', name: 'cron', component: () => import('@/views/CronView.vue') },
         { path: 'nodes', name: 'nodes', component: () => import('@/views/NodesView.vue') },
         { path: 'settings', name: 'settings', component: () => import('@/views/SettingsView.vue') },
-        { path: 'module/:slug', name: 'roadmap', component: () => import('@/views/RoadmapView.vue') },
       ],
     },
   ],

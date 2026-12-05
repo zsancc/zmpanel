@@ -5,7 +5,8 @@ use axum::{
 use chrono::Utc;
 use serde::Deserialize;
 use zmpanel_core::{
-    ApiResponse, AppError, AuditLogItem, MetricPoint, NodeSummary, ProcessItem, SystemSnapshot,
+    ApiResponse, AppError, AuditLogItem, MetricPoint, NodeSummary, PortListenItem, ProcessItem,
+    SystemSnapshot,
 };
 
 use crate::auth::AuthUser;
@@ -82,6 +83,22 @@ pub async fn get_processes(
     Ok(Json(ApiResponse::success(list)))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct PortsQuery {
+    pub q: Option<String>,
+}
+
+pub async fn get_listening_ports(
+    _auth: AuthUser,
+    Query(query): Query<PortsQuery>,
+) -> ServerResult<Json<ApiResponse<Vec<PortListenItem>>>> {
+    let q = query.q;
+    let ports = tokio::task::spawn_blocking(move || monitor::list_listening_ports(q.as_deref()))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    Ok(Json(ApiResponse::success(ports)))
+}
+
 pub async fn kill_process(
     State(state): State<AppState>,
     auth: AuthUser,
@@ -134,41 +151,7 @@ pub async fn power_action(
                 "zmpanel",
                 "触发重启面板服务",
             );
-            tokio::spawn(async {
-                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-                #[cfg(target_os = "linux")]
-                {
-                    use std::process::Command;
-                    let is_systemd = Command::new("systemctl")
-                        .args(["is-active", "--quiet", "zmpanel"])
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false);
-                    if is_systemd {
-                        let _ = Command::new("systemctl")
-                            .args(["restart", "zmpanel"])
-                            .status();
-                        return;
-                    }
-                    let is_openrc = Command::new("rc-service")
-                        .args(["zmpanel", "status"])
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false);
-                    if is_openrc {
-                        let _ = Command::new("rc-service")
-                            .args(["zmpanel", "restart"])
-                            .status();
-                        return;
-                    }
-                    // Fallback: exit cleanly so supervisor (systemd Restart=always / container) restarts it
-                    std::process::exit(0);
-                }
-                #[cfg(not(target_os = "linux"))]
-                {
-                    std::process::exit(0);
-                }
-            });
+            crate::updater::schedule_service_restart(600);
             Ok(Json(ApiResponse::success(
                 "已下发重启面板指令，约 2~3 秒后自动恢复连接".to_string(),
             )))

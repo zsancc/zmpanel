@@ -33,8 +33,11 @@ const acmeForm = ref({
   dns_provider: 'cloudflare',
   dns_token: '',
   auto_renew: true,
+  issue_now: true,
   renew_hook: 'nginx -s reload',
 })
+const renewingId = ref('')
+const submittingAcme = ref(false)
 const importForm = ref({
   name: '',
   cert_pem: '',
@@ -80,8 +83,9 @@ async function submitAcme() {
     .split(/[\n,\s]+/)
     .map((s) => s.trim())
     .filter(Boolean)
+  submittingAcme.value = true
   try {
-    await apiRequest('/ssl/certs/acme', {
+    const created = await apiRequest<SslCertificate>('/ssl/certs/acme', {
       method: 'POST',
       body: JSON.stringify({
         name: acmeForm.value.name,
@@ -94,13 +98,33 @@ async function submitAcme() {
           : null,
         auto_renew: acmeForm.value.auto_renew,
         renew_hook: acmeForm.value.renew_hook,
+        issue_now: acmeForm.value.issue_now,
       }),
     })
     modalMode.value = 'none'
-    showMsg('ACME 证书配置已保存')
+    showMsg(created.last_renew_status || 'ACME 证书配置已保存')
     await loadCerts()
   } catch (err: any) {
     errorMsg.value = err?.message || '保存 ACME 证书失败'
+  } finally {
+    submittingAcme.value = false
+  }
+}
+
+async function renewAcmeCert(c: SslCertificate) {
+  renewingId.value = c.id
+  errorMsg.value = ''
+  try {
+    const updated = await apiRequest<SslCertificate>(`/ssl/certs/${c.id}/renew`, {
+      method: 'POST',
+    })
+    showMsg(updated.last_renew_status || 'ACME 证书签发/续期成功')
+    await loadCerts()
+  } catch (err: any) {
+    errorMsg.value = err?.message || 'ACME 签发/续期失败'
+    await loadCerts()
+  } finally {
+    renewingId.value = ''
   }
 }
 
@@ -225,6 +249,9 @@ onMounted(loadCerts)
               <td class="py-2.5 px-2">
                 <div>{{ c.issuer }}</div>
                 <div class="text-[11px] opacity-60">{{ c.provider }} {{ c.auto_renew ? '· 自动续期' : '' }}</div>
+                <div v-if="c.last_renew_status" class="text-[10px] opacity-70 truncate max-w-[220px]" :title="c.last_renew_status">
+                  {{ c.last_renew_status }}
+                </div>
               </td>
               <td class="py-2.5 px-2">
                 <span
@@ -248,6 +275,15 @@ onMounted(loadCerts)
                 </button>
               </td>
               <td class="py-2.5 px-3 text-right space-x-1 whitespace-nowrap">
+                <button
+                  v-if="c.provider !== 'manual' && c.provider !== 'self_signed'"
+                  class="zm-btn zm-btn-primary !py-1 !px-2 text-[11px]"
+                  :disabled="renewingId === c.id"
+                  @click="renewAcmeCert(c)"
+                >
+                  <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': renewingId === c.id }" />
+                  {{ renewingId === c.id ? '签发中...' : '立即签发/续期' }}
+                </button>
                 <button class="zm-btn !py-1 !px-2 text-[11px]" @click="openExport(c)">
                   <Download class="h-3 w-3" /> 查看/导出
                 </button>
@@ -272,29 +308,37 @@ onMounted(loadCerts)
         <textarea v-model="acmeForm.domainsText" rows="2" class="zm-input font-mono" placeholder="域名列表，支持通配符，如：&#10;example.com&#10;*.example.com" />
         <div class="grid grid-cols-2 gap-2">
           <select v-model="acmeForm.provider" class="zm-input">
-            <option value="letsencrypt">Let's Encrypt</option>
-            <option value="zerossl">ZeroSSL</option>
+            <option value="letsencrypt">Let's Encrypt（正式环境 · 纯 Rust 直签）</option>
+            <option value="letsencrypt_staging">Let's Encrypt（Staging 测试环境）</option>
+            <option value="zerossl">ZeroSSL（需本机 acme.sh）</option>
           </select>
           <select v-model="acmeForm.challenge_type" class="zm-input">
             <option value="dns01">DNS-01（支持通配符）</option>
-            <option value="http01">HTTP-01（80 端口验证）</option>
+            <option value="http01">HTTP-01（80 端口免 Token 自动验证）</option>
           </select>
         </div>
         <div v-if="acmeForm.challenge_type === 'dns01'" class="grid grid-cols-2 gap-2">
           <select v-model="acmeForm.dns_provider" class="zm-input">
             <option value="cloudflare">Cloudflare API Token</option>
-            <option value="aliyun">阿里云 DNS</option>
-            <option value="dnspod">腾讯云 DNSPod</option>
+            <option value="dnspod">腾讯云 DNSPod (ID,Token)</option>
+            <option value="aliyun">阿里云 DNS (AK,Secret)</option>
           </select>
-          <input v-model="acmeForm.dns_token" type="password" class="zm-input" placeholder="DNS API Token / Secret" />
+          <input v-model="acmeForm.dns_token" type="password" class="zm-input" placeholder="Token 或 ID,Secret" />
         </div>
         <input v-model="acmeForm.renew_hook" class="zm-input font-mono" placeholder="续期后 Hook 命令（如 nginx -s reload）" />
-        <label class="flex items-center gap-2 cursor-pointer">
-          <input v-model="acmeForm.auto_renew" type="checkbox" /> 到期前 30 天自动续期
-        </label>
+        <div class="flex flex-wrap items-center gap-4">
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input v-model="acmeForm.issue_now" type="checkbox" /> 创建后立即向 CA 发起签发
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input v-model="acmeForm.auto_renew" type="checkbox" /> 到期前 30 天后台自动续期
+          </label>
+        </div>
         <div class="flex justify-end gap-2 pt-2">
-          <button class="zm-btn" @click="modalMode = 'none'">取消</button>
-          <button class="zm-btn zm-btn-primary" @click="submitAcme">保存配置</button>
+          <button class="zm-btn" :disabled="submittingAcme" @click="modalMode = 'none'">取消</button>
+          <button class="zm-btn zm-btn-primary" :disabled="submittingAcme" @click="submitAcme">
+            {{ submittingAcme ? '正在申请签发...' : (acmeForm.issue_now ? '保存并立即签发' : '仅保存配置') }}
+          </button>
         </div>
       </div>
     </div>

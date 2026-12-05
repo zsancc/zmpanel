@@ -17,10 +17,16 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        manualChunks: {
-          echarts: ['echarts'],
-          codemirror: ['@codemirror/view', '@codemirror/state', '@codemirror/language', '@codemirror/commands'],
-          xterm: ['@xterm/xterm', '@xterm/addon-fit', '@xterm/addon-web-links'],
+        manualChunks(id) {
+          if (id.includes('node_modules/echarts') || id.includes('node_modules/zrender')) {
+            return 'echarts'
+          }
+          if (id.includes('node_modules/@codemirror') || id.includes('node_modules/@lezer')) {
+            return 'codemirror'
+          }
+          if (id.includes('node_modules/@xterm')) {
+            return 'xterm'
+          }
         },
       },
     },

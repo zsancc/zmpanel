@@ -24,7 +24,9 @@ use crate::updater;
 
 #[derive(Debug, Deserialize)]
 pub struct AgentWsQuery {
+    #[serde(default)]
     pub node_id: String,
+    #[serde(default)]
     pub token: String,
 }
 
@@ -79,6 +81,7 @@ pub struct PushRestoreRequest {
 
 #[derive(Debug, Deserialize)]
 pub struct CheckUpdateRequest {
+    #[serde(default)]
     pub manifest_url: String,
 }
 
@@ -90,19 +93,40 @@ pub struct ApplySelfUpdateRequest {
 }
 
 /// Outbound Agent reverse WebSocket endpoint (authenticated by node_id + node_token hash).
+/// Returns stealth 404 on invalid/missing token or non-WS probe so scanners cannot fingerprint `/api/agent/ws`.
 pub async fn agent_ws(
     State(state): State<AppState>,
-    Query(query): Query<AgentWsQuery>,
-    ws: WebSocketUpgrade,
+    query_res: Result<Query<AgentWsQuery>, axum::extract::rejection::QueryRejection>,
+    ws_res: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> ServerResult<Response> {
-    let token_hash = sha256_hex(query.token.trim());
-    let verified = state
-        .db
-        .verify_cluster_node_token(query.node_id.trim(), &token_hash)?;
-    if verified.is_none() {
-        return Err(AppError::Unauthorized.into());
+    use axum::response::IntoResponse;
+
+    let stealth_404 = || {
+        (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "404 Not Found",
+        )
+            .into_response()
+    };
+
+    let Ok(Query(query)) = query_res else {
+        return Ok(stealth_404());
+    };
+    let nid = query.node_id.trim();
+    let tok = query.token.trim();
+    if nid.is_empty() || tok.is_empty() {
+        return Ok(stealth_404());
     }
-    let node_id = query.node_id.trim().to_string();
+    let token_hash = sha256_hex(tok);
+    let verified = state.db.verify_cluster_node_token(nid, &token_hash)?;
+    if verified.is_none() {
+        return Ok(stealth_404());
+    }
+    let Ok(ws) = ws_res else {
+        return Ok(stealth_404());
+    };
+    let node_id = nid.to_string();
     Ok(ws.on_upgrade(move |socket| cluster::handle_agent_socket(state, node_id, socket)))
 }
 
@@ -141,8 +165,8 @@ pub async fn create_node(
     let node = state
         .db
         .create_cluster_node(&id, &name, &group_name, &token_hash)?;
-    let entry = state.current_entry();
-    let agent_ws_path = format!("{}/api/agent/ws", entry);
+    // Entry-independent WS path so rotating Web UI security_entry never breaks existing NAT Agents
+    let agent_ws_path = "/api/agent/ws".to_string();
 
     let _ = state.db.write_audit(
         &auth.user.username,
@@ -454,6 +478,10 @@ pub async fn apply_self_update(
         &ver,
         &msg,
     );
+    #[cfg(unix)]
+    {
+        updater::schedule_service_restart(800);
+    }
     Ok(Json(ApiResponse::success(msg)))
 }
 

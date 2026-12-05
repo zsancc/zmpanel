@@ -1,9 +1,14 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import * as echarts from 'echarts'
-import { Activity, RefreshCw, Search, Skull } from 'lucide-vue-next'
+import * as echarts from 'echarts/core'
+import { LineChart } from 'echarts/charts'
+import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
+import { Activity, Network, RefreshCw, Search, Skull } from 'lucide-vue-next'
 import { apiRequest, formatBytes } from '@/api/client'
 import { useThemeStore } from '@/stores/theme'
+
+echarts.use([LineChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer])
 
 interface MetricPoint {
   timestamp: number
@@ -24,12 +29,23 @@ interface ProcessItem {
   cmd: string
 }
 
+interface PortListenItem {
+  protocol: string
+  local_addr: string
+  port: number
+  pid?: number | null
+  process_name: string
+}
+
 const theme = useThemeStore()
 const hours = ref(6)
+const activeTab = ref<'processes' | 'ports'>('processes')
 const metrics = ref<MetricPoint[]>([])
 const processes = ref<ProcessItem[]>([])
-const sortBy = ref<'mem' | 'cpu' | 'pid'>('mem')
+const ports = ref<PortListenItem[]>([])
+const sortBy = ref<'mem' | 'cpu' | 'pid'>('cpu')
 const searchKw = ref('')
+const portKw = ref('')
 const statusMsg = ref('')
 
 const cpuChartEl = ref<HTMLDivElement | null>(null)
@@ -57,12 +73,21 @@ async function loadProcesses() {
   }
 }
 
-async function killProc(p: ProcessItem) {
-  if (!window.confirm(`确定强制结束进程 ${p.name} (PID: ${p.pid}) 吗？`)) return
+async function loadPorts() {
   try {
-    await apiRequest(`/system/processes/${p.pid}`, { method: 'DELETE' })
-    statusMsg.value = `已结束进程 ${p.name} (PID: ${p.pid})`
-    await loadProcesses()
+    const q = encodeURIComponent(portKw.value.trim())
+    ports.value = await apiRequest<PortListenItem[]>(`/system/ports${q ? `?q=${q}` : ''}`)
+  } catch (err: any) {
+    statusMsg.value = err?.message || '拉取监听端口失败'
+  }
+}
+
+async function killByPid(pid: number, label: string) {
+  if (!window.confirm(`确定强制结束进程 ${label} (PID: ${pid}) 吗？`)) return
+  try {
+    await apiRequest(`/system/processes/${pid}`, { method: 'DELETE' })
+    statusMsg.value = `已结束进程 ${label} (PID: ${pid})`
+    await Promise.all([loadProcesses(), loadPorts()])
   } catch (err: any) {
     statusMsg.value = err?.message || '结束进程失败'
   }
@@ -108,6 +133,15 @@ function renderCharts() {
   }
 }
 
+function refreshAll() {
+  loadMetrics()
+  if (activeTab.value === 'processes') {
+    loadProcesses()
+  } else {
+    loadPorts()
+  }
+}
+
 function handleResize() {
   cpuChart?.resize()
   netChart?.resize()
@@ -116,10 +150,14 @@ function handleResize() {
 watch(() => theme.themeId, () => nextTick(renderCharts))
 watch(hours, loadMetrics)
 watch(sortBy, loadProcesses)
+watch(activeTab, (tab) => {
+  if (tab === 'ports' && ports.value.length === 0) loadPorts()
+})
 
 onMounted(() => {
   loadMetrics()
   loadProcesses()
+  loadPorts()
   window.addEventListener('resize', handleResize)
 })
 
@@ -136,10 +174,10 @@ onBeforeUnmount(() => {
       <div>
         <h1 class="text-lg font-bold flex items-center gap-2">
           <Activity class="h-5 w-5" style="color: var(--zm-accent)" />
-          系统监控与进程管理
+          系统监控与进程 / 端口管理
         </h1>
         <p class="text-xs mt-0.5" style="color: var(--zm-text-muted)">
-          SQLite 轻量降采样历史趋势（每 30 秒记录，自动保留 7 天）
+          SQLite 轻量降采样历史趋势（每 30 秒记录，自动保留 7 天）与实时进程 CPU / 监听端口排查
         </p>
       </div>
       <div class="flex items-center gap-2">
@@ -152,7 +190,7 @@ onBeforeUnmount(() => {
         >
           {{ h === 168 ? '7 天' : `${h} 小时` }}
         </button>
-        <button class="zm-btn !py-1 !px-2.5 text-xs" @click="loadMetrics(); loadProcesses()">
+        <button class="zm-btn !py-1 !px-2.5 text-xs" @click="refreshAll">
           <RefreshCw class="h-3.5 w-3.5" /> 刷新
         </button>
       </div>
@@ -171,11 +209,27 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Process table -->
+    <!-- Process & Listening Ports card -->
     <div class="zm-card p-4 space-y-3">
       <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="text-sm font-semibold">进程列表 (TOP 80)</div>
-        <div class="flex flex-wrap items-center gap-2">
+        <div class="flex items-center gap-2">
+          <button
+            class="zm-btn !py-1.5 !px-3 text-xs"
+            :class="{ 'zm-btn-primary': activeTab === 'processes' }"
+            @click="activeTab = 'processes'"
+          >
+            <Activity class="h-3.5 w-3.5" /> 进程列表 (TOP 80)
+          </button>
+          <button
+            class="zm-btn !py-1.5 !px-3 text-xs"
+            :class="{ 'zm-btn-primary': activeTab === 'ports' }"
+            @click="activeTab = 'ports'"
+          >
+            <Network class="h-3.5 w-3.5" /> 监听端口占用 ({{ ports.length }})
+          </button>
+        </div>
+
+        <div v-if="activeTab === 'processes'" class="flex flex-wrap items-center gap-2">
           <div class="relative w-56">
             <Search class="h-3.5 w-3.5 absolute left-2.5 top-2.5 opacity-50" />
             <input
@@ -186,15 +240,29 @@ onBeforeUnmount(() => {
             />
           </div>
           <select v-model="sortBy" class="zm-input !w-auto !py-1.5 text-xs">
-            <option value="mem">按内存排序</option>
             <option value="cpu">按 CPU 排序</option>
+            <option value="mem">按内存排序</option>
             <option value="pid">按 PID 排序</option>
           </select>
           <button class="zm-btn !py-1.5 text-xs" @click="loadProcesses">查询</button>
         </div>
+
+        <div v-else class="flex flex-wrap items-center gap-2">
+          <div class="relative w-60">
+            <Search class="h-3.5 w-3.5 absolute left-2.5 top-2.5 opacity-50" />
+            <input
+              v-model="portKw"
+              class="zm-input !pl-8 !py-1.5 text-xs"
+              placeholder="搜索端口号 / 协议 / 进程名 / PID"
+              @keyup.enter="loadPorts"
+            />
+          </div>
+          <button class="zm-btn !py-1.5 text-xs" @click="loadPorts">筛选</button>
+        </div>
       </div>
 
-      <div class="overflow-x-auto">
+      <!-- Processes Table -->
+      <div v-if="activeTab === 'processes'" class="overflow-x-auto">
         <table class="w-full text-xs text-left border-collapse">
           <thead>
             <tr class="border-b" style="border-color: var(--zm-border); color: var(--zm-text-muted)">
@@ -223,8 +291,56 @@ onBeforeUnmount(() => {
                 {{ p.cmd || '-' }}
               </td>
               <td class="py-2 px-2 text-right">
-                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[11px]" @click="killProc(p)">
+                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[11px]" @click="killByPid(p.pid, p.name)">
                   <Skull class="h-3 w-3" /> 结束
+                </button>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <!-- Listening Ports Table -->
+      <div v-else class="overflow-x-auto">
+        <table class="w-full text-xs text-left border-collapse">
+          <thead>
+            <tr class="border-b" style="border-color: var(--zm-border); color: var(--zm-text-muted)">
+              <th class="py-2 px-2">端口</th>
+              <th class="py-2 px-2">协议</th>
+              <th class="py-2 px-2">监听地址</th>
+              <th class="py-2 px-2">PID</th>
+              <th class="py-2 px-2">所属进程</th>
+              <th class="py-2 px-2 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="ports.length === 0">
+              <td colspan="6" class="py-8 text-center opacity-60">未匹配到监听端口记录</td>
+            </tr>
+            <tr
+              v-for="(item, idx) in ports"
+              :key="`${item.protocol}-${item.local_addr}-${item.port}-${idx}`"
+              class="border-b hover:bg-white/5"
+              style="border-color: var(--zm-border)"
+            >
+              <td class="py-2 px-2 font-mono font-semibold" style="color: var(--zm-accent)">
+                {{ item.port }}
+              </td>
+              <td class="py-2 px-2 uppercase font-mono">{{ item.protocol }}</td>
+              <td class="py-2 px-2 font-mono">
+                <span :class="{ 'text-amber-400': item.local_addr === '0.0.0.0' || item.local_addr === '::' }">
+                  {{ item.local_addr }}
+                </span>
+              </td>
+              <td class="py-2 px-2 font-mono">{{ item.pid ?? '-' }}</td>
+              <td class="py-2 px-2 font-medium">{{ item.process_name }}</td>
+              <td class="py-2 px-2 text-right">
+                <button
+                  v-if="item.pid"
+                  class="zm-btn zm-btn-danger !py-1 !px-2 text-[11px]"
+                  @click="killByPid(item.pid, item.process_name)"
+                >
+                  <Skull class="h-3 w-3" /> 结束进程
                 </button>
               </td>
             </tr>

@@ -1113,7 +1113,12 @@ async fn test_stage4_master_agent_reverse_ws_batch_and_cross_backup() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server_handle = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
 
     // Login on Master via in-process router
@@ -1185,6 +1190,7 @@ async fn test_stage4_master_agent_reverse_ws_batch_and_cross_backup() {
             ssl_cert_id: None,
             force_https: false,
             auto_restart: false,
+            desired_running: true,
             custom_nginx: None,
             remark: String::new(),
             created_at: now,
@@ -1204,8 +1210,22 @@ async fn test_stage4_master_agent_reverse_ws_batch_and_cross_backup() {
         max_login_attempts: 5,
         lock_minutes: 10,
     };
+    // Verify unauthenticated access to `/api/agent/ws` returns stealth 404 (no fingerprinting)
+    let bad_agent_probe = app_rpc
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/agent/ws")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_agent_probe.status(), StatusCode::NOT_FOUND);
+
+    // Connect Agent via entry-independent `/api/agent/ws` so rotating Web UI security_entry never drops Agents!
     let ws_url = format!(
-        "ws://{}/zm_secret/api/agent/ws?node_id={}&token={}",
+        "ws://{}/api/agent/ws?node_id={}&token={}",
         addr, node_id, node_token
     );
     let nid_c = node_id.clone();
@@ -1310,8 +1330,112 @@ async fn test_stage4_master_agent_reverse_ws_batch_and_cross_backup() {
             .unwrap();
     assert_eq!(restored_html, "<h1>NAT VPS DATA</h1>");
 
+    // 6. Verify listening ports endpoint works
+    let ports_resp = app_rpc
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/zm_secret/api/system/ports")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ports_resp.status(), StatusCode::OK);
+    assert!(ports_resp.headers().get(header::CONTENT_TYPE).is_some());
+
     agent_handle.abort();
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn test_spoofed_xff_cannot_bypass_login_rate_limit_and_ssh_firewall_guard() {
+    let (state, _dir) = make_test_state();
+    let app = routes::build_app(state.clone());
+
+    let public_attacker: std::net::SocketAddr = "198.51.100.250:51234".parse().unwrap();
+    // make_test_state sets max_login_attempts = 5; send 5 failed attempts with 5 different spoofed XFF headers
+    for i in 0..5 {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/zm_secret/api/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-forwarded-for", format!("10.20.30.{}", i + 1))
+            .body(Body::from(
+                json!({"username": "admin", "password": "wrong-password"}).to_string(),
+            ))
+            .unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(public_attacker));
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // 6th attempt with yet another spoofed X-Forwarded-For MUST still be blocked with 429!
+    let mut blocked_req = Request::builder()
+        .method(Method::POST)
+        .uri("/zm_secret/api/auth/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("x-forwarded-for", "8.8.4.4")
+        .body(Body::from(
+            json!({"username": "admin", "password": "TestPass123!"}).to_string(),
+        ))
+        .unwrap();
+    blocked_req
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(public_attacker));
+    let blocked_resp = app.clone().oneshot(blocked_req).await.unwrap();
+    assert_eq!(blocked_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Audit log must record the real peer IP (198.51.100.250), never the spoofed 10.20.30.x
+    let audits = state.db.list_audit_logs(10).unwrap();
+    assert!(audits.iter().all(|a| a.ip == "198.51.100.250"));
+
+    // Login from clean local IP and verify SSH port change pre-allows target port in firewall DB
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username": "admin", "password": "TestPass123!"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let token = read_json(login_resp).await["data"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/zm_secret/api/security/ssh")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", token))
+                .body(Body::from(
+                    json!({
+                        "port": 22022,
+                        "password_auth": true,
+                        "permit_root_login": "prohibit-password",
+                        "pubkey_auth": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let fw_rules = state.db.list_firewall_rules().unwrap();
+    assert!(fw_rules.iter().any(|r| r.port == "22022" && r.action == "allow" && r.enabled));
 }
 
 
