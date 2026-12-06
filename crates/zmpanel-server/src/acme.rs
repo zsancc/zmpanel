@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
@@ -359,11 +359,88 @@ impl AcmeSession {
     }
 }
 
+struct AcmeLogger {
+    global_log: std::path::PathBuf,
+    cert_log: std::path::PathBuf,
+    label: String,
+}
+
+impl AcmeLogger {
+    fn new(data_dir: &Path, cert_id: &str, label: &str) -> Self {
+        let logs_dir = data_dir.join("logs");
+        let acme_dir = logs_dir.join("acme");
+        let _ = fs::create_dir_all(&acme_dir);
+        Self {
+            global_log: logs_dir.join("acme.log"),
+            cert_log: acme_dir.join(format!("{}.log", cert_id)),
+            label: label.to_string(),
+        }
+    }
+
+    fn log(&self, msg: &str) {
+        let ts = Utc::now().format("%Y-%m-%d %H:%M:%S");
+        let line = format!("[{}] [{}] {}\n", ts, self.label, msg);
+        for p in [&self.global_log, &self.cert_log] {
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+    }
+}
+
+pub fn read_acme_logs(
+    data_dir: &Path,
+    cert_id: Option<&str>,
+    max_lines: usize,
+) -> String {
+    let logs_dir = data_dir.join("logs");
+    let path = match cert_id.filter(|s| !s.trim().is_empty()) {
+        Some(id) => logs_dir.join("acme").join(format!("{}.log", id)),
+        None => logs_dir.join("acme.log"),
+    };
+    if !path.is_file() {
+        return "暂无 ACME 证书签发/续期日志记录".to_string();
+    }
+    let lines = crate::files::read_file_tail_lines(&path, 512 * 1024, max_lines.clamp(20, 2000));
+    if lines.is_empty() {
+        "暂无 ACME 证书签发/续期日志记录".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
 /// Issue or renew an ACME certificate in-place, updating PEM files on disk and metadata.
 pub fn issue_or_renew_acme_cert(
     data_dir: &Path,
     cert: &mut SslCertificate,
     dns_credentials_json: Option<&str>,
+) -> Result<String, AppError> {
+    let label = if cert.name.trim().is_empty() {
+        cert.domains.first().cloned().unwrap_or_else(|| cert.id.clone())
+    } else {
+        cert.name.clone()
+    };
+    let logger = AcmeLogger::new(data_dir, &cert.id, &label);
+    logger.log(&format!(
+        "========== 开始签发/续期: 域名=[{}] 验证=[{}] CA=[{}] ==========",
+        cert.domains.join(", "),
+        cert.challenge_type,
+        cert.provider
+    ));
+
+    let res = issue_or_renew_inner(data_dir, cert, dns_credentials_json, &logger);
+    match &res {
+        Ok(msg) => logger.log(&format!("[成功] {}", msg)),
+        Err(err) => logger.log(&format!("[失败] {}", err)),
+    }
+    res
+}
+
+fn issue_or_renew_inner(
+    data_dir: &Path,
+    cert: &mut SslCertificate,
+    dns_credentials_json: Option<&str>,
+    logger: &AcmeLogger,
 ) -> Result<String, AppError> {
     if cert.domains.is_empty() {
         return Err(AppError::BadRequest("证书未配置任何域名".to_string()));
@@ -379,6 +456,7 @@ pub fn issue_or_renew_acme_cert(
     let dir_url = match cert.provider.as_str() {
         "letsencrypt_staging" => LETSENCRYPT_STAGING_DIR,
         "zerossl" => {
+            logger.log("[1/6] 检查本机 acme.sh (ZeroSSL) 环境...");
             if let Some(msg) = try_local_acme_sh_fallback(data_dir, cert)? {
                 return Ok(msg);
             }
@@ -390,7 +468,9 @@ pub fn issue_or_renew_acme_cert(
     };
 
     let ssl_dir = data_dir.join("ssl");
+    logger.log(&format!("[1/6] 连接 ACME Directory ({}) 并初始化账户...", dir_url));
     let mut sess = AcmeSession::init(&ssl_dir, dir_url)?;
+    logger.log(&format!("[2/6] ACME 账户就绪 ({})，正在创建证书订单...", sess.account_url));
 
     // 1. Create ACME Order
     let identifiers: Vec<Value> = cert
@@ -454,6 +534,7 @@ pub fn issue_or_renew_acme_cert(
             let authz: Value = serde_json::from_str(&authz_resp.body)
                 .map_err(|e| AppError::Internal(e.to_string()))?;
             if authz["status"].as_str() == Some("valid") {
+                logger.log("[3/6] 域名授权已处于 valid 状态，跳过重复验证");
                 continue;
             }
             let domain = authz["identifier"]["value"]
@@ -465,6 +546,7 @@ pub fn issue_or_renew_acme_cert(
             } else {
                 "http-01"
             };
+            logger.log(&format!("[3/6] 准备验证域名 {} (方式: {})...", domain, want_type));
             let chall = authz["challenges"]
                 .as_array()
                 .and_then(|arr| arr.iter().find(|c| c["type"].as_str() == Some(want_type)))
@@ -486,15 +568,24 @@ pub fn issue_or_renew_acme_cert(
                 let txt_val = sess.acct_key.dns01_txt_value(token);
                 let provider_name = cert.dns_provider.as_deref().unwrap_or("cloudflare");
                 let creds = extract_dns_token(dns_credentials_json)?;
+                let fqdn = normalize_acme_fqdn(&domain);
+                logger.log(&format!(
+                    "[4/6] 调用 DNS 服务商 [{}] 添加 TXT 记录 {} ...",
+                    provider_name, fqdn
+                ));
                 let handle = create_dns_txt_record(provider_name, &creds, &domain, &txt_val)?;
                 cleanup_dns.push(handle);
-                // Wait briefly for authoritative DNS propagation
+                logger.log("[4/6] DNS TXT 记录写入成功，等待 8 秒让权威 DNS 节点同步...");
                 thread::sleep(Duration::from_secs(8));
             } else {
                 let key_auth = sess.acct_key.key_authorization(token);
                 let token_file = acme_challenge_dir.join(token);
                 fs::write(&token_file, &key_auth)
                     .map_err(|e| AppError::Internal(format!("写入验证文件失败: {}", e)))?;
+                logger.log(&format!(
+                    "[4/6] 已写入 HTTP-01 验证文件 /.well-known/acme-challenge/{}",
+                    token
+                ));
                 cleanup_files.push(token_file);
                 if let Ok(mut guard) = standalone_tokens.lock() {
                     guard.insert(token.to_string(), key_auth);
@@ -502,16 +593,18 @@ pub fn issue_or_renew_acme_cert(
             }
 
             // Trigger CA validation
+            logger.log(&format!("[5/6] 已通知 CA 开始核验域名 {}，轮询验证结果...", domain));
             sess.signed_post(chall_url, false, Some(&json!({})))?;
 
             // Poll authorization status
             let mut verified = false;
-            for _ in 0..20 {
+            for round in 1..=20 {
                 thread::sleep(Duration::from_secs(2));
                 let poll = sess.signed_post(authz_url, false, None)?;
                 let pjson: Value = serde_json::from_str(&poll.body).unwrap_or_default();
                 match pjson["status"].as_str() {
                     Some("valid") => {
+                        logger.log(&format!("[5/6] 域名 {} 验证通过 (第 {} 次查询)", domain, round));
                         verified = true;
                         break;
                     }
@@ -521,7 +614,14 @@ pub fn issue_or_renew_acme_cert(
                             domain, pjson
                         )));
                     }
-                    _ => {}
+                    st => {
+                        logger.log(&format!(
+                            "[5/6] 等待 CA 验证 {} 中 (第 {}/20 次, 状态: {})...",
+                            domain,
+                            round,
+                            st.unwrap_or("pending")
+                        ));
+                    }
                 }
             }
             if !verified {
@@ -533,6 +633,7 @@ pub fn issue_or_renew_acme_cert(
         }
 
         // 3. Generate domain private key & CSR via `rcgen` and finalize order
+        logger.log("[6/6] 生成域名私钥与 CSR，向 CA 请求签发正式证书链...");
         let mut params = CertificateParams::default();
         params
             .distinguished_name
@@ -760,6 +861,12 @@ enum DnsCleanupHandle {
         root_domain: String,
         record_id: String,
     },
+    TencentCloud {
+        secret_id: String,
+        secret_key: String,
+        root_domain: String,
+        record_id: u64,
+    },
     Aliyun {
         ak_id: String,
         ak_secret: String,
@@ -875,38 +982,84 @@ fn create_dns_txt_record(
                 record_id,
             })
         }
-        "dnspod" => {
-            // Expect `ID,Token` format for DNSPod API Token
+        "dnspod" | "tencent" => {
+            let (id_part, key_part) = creds
+                .trim()
+                .split_once(',')
+                .or_else(|| creds.trim().split_once(':'))
+                .ok_or_else(|| {
+                    AppError::BadRequest(
+                        "腾讯云 / DNSPod 密钥请按 ID,Token 或 SecretId,SecretKey 格式填写".to_string(),
+                    )
+                })?;
+            let id_trim = id_part.trim();
+            let key_trim = key_part.trim();
             let (sub, root) = split_root_domain(&fqdn);
-            let form = format!(
-                "login_token={}&format=json&domain={}&sub_domain={}&record_type=TXT&record_line=%E9%BB%98%E8%AE%A4&value={}",
-                url_encode(creds.trim()),
-                url_encode(&root),
-                url_encode(&sub),
-                url_encode(txt_val),
-            );
-            let resp = curl_request(
-                "POST",
-                "https://dnsapi.cn/Record.Create",
-                &[("Content-Type", "application/x-www-form-urlencoded")],
-                Some(&form),
-            )?;
-            let rjson: Value = serde_json::from_str(&resp.body).unwrap_or_default();
-            if rjson["status"]["code"].as_str() != Some("1") {
-                return Err(AppError::BadRequest(format!(
-                    "添加 DNSPod TXT 记录失败（密钥格式应为 ID,Token）: {}",
-                    resp.body
-                )));
-            }
-            let record_id = rjson["record"]["id"]
-                .as_str()
-                .unwrap_or_default()
+
+            // Auto-detect: numeric ID -> classic DNSPod Token (`dnsapi.cn`); alphanumeric (`AKID...`) -> Tencent Cloud API v3 (`TC3-HMAC-SHA256`)
+            if !id_trim.is_empty() && id_trim.bytes().all(|b| b.is_ascii_digit()) {
+                let login_tok = format!("{},{}", id_trim, key_trim);
+                let form = format!(
+                    "login_token={}&format=json&domain={}&sub_domain={}&record_type=TXT&record_line=%E9%BB%98%E8%AE%A4&value={}",
+                    url_encode(&login_tok),
+                    url_encode(&root),
+                    url_encode(&sub),
+                    url_encode(txt_val),
+                );
+                let resp = curl_request(
+                    "POST",
+                    "https://dnsapi.cn/Record.Create",
+                    &[("Content-Type", "application/x-www-form-urlencoded")],
+                    Some(&form),
+                )?;
+                let rjson: Value = serde_json::from_str(&resp.body).unwrap_or_default();
+                if rjson["status"]["code"].as_str() != Some("1") {
+                    return Err(AppError::BadRequest(format!(
+                        "添加 DNSPod TXT 记录失败: {}",
+                        resp.body
+                    )));
+                }
+                let record_id = rjson["record"]["id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                Ok(DnsCleanupHandle::Dnspod {
+                    login_token: login_tok,
+                    root_domain: root,
+                    record_id,
+                })
+            } else {
+                let payload = json!({
+                    "Domain": root,
+                    "SubDomain": sub,
+                    "RecordType": "TXT",
+                    "RecordLine": "默认",
+                    "Value": txt_val,
+                })
                 .to_string();
-            Ok(DnsCleanupHandle::Dnspod {
-                login_token: creds.trim().to_string(),
-                root_domain: root,
-                record_id,
-            })
+                let resp = tencent_tc3_request(id_trim, key_trim, "CreateRecord", &payload)?;
+                let rjson: Value = serde_json::from_str(&resp.body).unwrap_or_default();
+                if !rjson["Response"]["Error"].is_null() {
+                    return Err(AppError::BadRequest(format!(
+                        "腾讯云 DNSPod APIv3 添加 TXT 记录失败: {}",
+                        rjson["Response"]["Error"]
+                    )));
+                }
+                let record_id = rjson["Response"]["RecordId"]
+                    .as_u64()
+                    .ok_or_else(|| {
+                        AppError::BadRequest(format!(
+                            "腾讯云 DNSPod APIv3 响应异常: {}",
+                            resp.body
+                        ))
+                    })?;
+                Ok(DnsCleanupHandle::TencentCloud {
+                    secret_id: id_trim.to_string(),
+                    secret_key: key_trim.to_string(),
+                    root_domain: root,
+                    record_id,
+                })
+            }
         }
         "aliyun" => {
             let (ak_id, ak_secret) = creds.split_once(',').or_else(|| creds.split_once(':')).ok_or_else(|| {
@@ -980,6 +1133,21 @@ fn remove_dns_txt_record(handle: DnsCleanupHandle) {
                 );
             }
         }
+        DnsCleanupHandle::TencentCloud {
+            secret_id,
+            secret_key,
+            root_domain,
+            record_id,
+        } => {
+            if record_id > 0 {
+                let payload = json!({
+                    "Domain": root_domain,
+                    "RecordId": record_id,
+                })
+                .to_string();
+                let _ = tencent_tc3_request(&secret_id, &secret_key, "DeleteRecord", &payload);
+            }
+        }
         DnsCleanupHandle::Aliyun {
             ak_id,
             ak_secret,
@@ -994,6 +1162,73 @@ fn remove_dns_txt_record(handle: DnsCleanupHandle) {
             }
         }
     }
+}
+
+/// Tencent Cloud API v3 (`TC3-HMAC-SHA256`) helper for `dnspod.tencentcloudapi.com`.
+fn tencent_tc3_request(
+    secret_id: &str,
+    secret_key: &str,
+    action: &str,
+    payload: &str,
+) -> Result<HttpResponse, AppError> {
+    type HmacSha256 = Hmac<Sha256>;
+    fn hmac_sha256(key: &[u8], msg: &[u8]) -> Result<Vec<u8>, AppError> {
+        let mut mac = HmacSha256::new_from_slice(key)
+            .map_err(|_| AppError::Internal("HMAC 初始化失败".to_string()))?;
+        mac.update(msg);
+        Ok(mac.finalize().into_bytes().to_vec())
+    }
+
+    let host = "dnspod.tencentcloudapi.com";
+    let service = "dnspod";
+    let now = Utc::now();
+    let timestamp = now.timestamp().to_string();
+    let date = now.format("%Y-%m-%d").to_string();
+    let content_type = "application/json; charset=utf-8";
+
+    let hashed_payload = hex::encode(Sha256::digest(payload.as_bytes()));
+    let canonical_headers = format!(
+        "content-type:{}\nhost:{}\nx-tc-action:{}\n",
+        content_type,
+        host,
+        action.to_lowercase()
+    );
+    let signed_headers = "content-type;host;x-tc-action";
+    let canonical_request = format!(
+        "POST\n/\n\n{}\n{}\n{}",
+        canonical_headers, signed_headers, hashed_payload
+    );
+
+    let credential_scope = format!("{}/{}/tc3_request", date, service);
+    let hashed_canonical_req = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+    let string_to_sign = format!(
+        "TC3-HMAC-SHA256\n{}\n{}\n{}",
+        timestamp, credential_scope, hashed_canonical_req
+    );
+
+    let secret_date = hmac_sha256(format!("TC3{}", secret_key).as_bytes(), date.as_bytes())?;
+    let secret_service = hmac_sha256(&secret_date, service.as_bytes())?;
+    let secret_signing = hmac_sha256(&secret_service, b"tc3_request")?;
+    let signature = hex::encode(hmac_sha256(&secret_signing, string_to_sign.as_bytes())?);
+
+    let authorization = format!(
+        "TC3-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
+        secret_id, credential_scope, signed_headers, signature
+    );
+
+    curl_request(
+        "POST",
+        "https://dnspod.tencentcloudapi.com/",
+        &[
+            ("Authorization", &authorization),
+            ("Content-Type", content_type),
+            ("Host", host),
+            ("X-TC-Action", action),
+            ("X-TC-Timestamp", &timestamp),
+            ("X-TC-Version", "2021-03-23"),
+        ],
+        Some(payload),
+    )
 }
 
 /// Aliyun OpenAPI V3 (`ACS3-HMAC-SHA256`) request helper — zero SHA-1 dependency!
@@ -1186,5 +1421,13 @@ mod tests {
         assert_eq!(resp.headers.get("replay-nonce").unwrap(), "n123");
         assert_eq!(resp.headers.get("location").unwrap(), "https://ca/acct/1");
         assert_eq!(resp.body, "{\"status\":\"valid\"}");
+
+        let log_dir = tempfile::tempdir().expect("tempdir");
+        let logger = AcmeLogger::new(log_dir.path(), "cert_1", "zsproxy.zsan.top");
+        logger.log("[1/6] 初始化测试日志");
+        let per_cert = read_acme_logs(log_dir.path(), Some("cert_1"), 50);
+        let global = read_acme_logs(log_dir.path(), None, 50);
+        assert!(per_cert.contains("[zsproxy.zsan.top] [1/6] 初始化测试日志"));
+        assert!(global.contains("[zsproxy.zsan.top] [1/6] 初始化测试日志"));
     }
 }

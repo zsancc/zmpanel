@@ -113,6 +113,7 @@ const nginxContent = ref('')
 
 // Logs modal
 const logsModalOpen = ref(false)
+const logsSiteId = ref('')
 const logsTitle = ref('')
 const logsContent = ref('')
 
@@ -281,11 +282,21 @@ async function saveNginxConfig() {
 
 async function openLogs(site: WebsiteWithRuntime) {
   try {
-    logsTitle.value = `${site.name} 运行日志`
+    logsSiteId.value = site.id
+    logsTitle.value = `${site.name} 运行与访问日志`
     logsContent.value = await apiRequest<string>(`/websites/${site.id}/logs?lines=250`)
     logsModalOpen.value = true
   } catch (err: any) {
     errorMsg.value = err?.message || '读取日志失败'
+  }
+}
+
+async function refreshSiteLogs() {
+  if (!logsSiteId.value) return
+  try {
+    logsContent.value = await apiRequest<string>(`/websites/${logsSiteId.value}/logs?lines=250`)
+  } catch (err: any) {
+    errorMsg.value = err?.message || '刷新日志失败'
   }
 }
 
@@ -418,10 +429,10 @@ onMounted(loadAll)
                   <button class="zm-btn !py-1 !px-2 text-[11px]" title="重启" @click="runAction(s, 'restart')">
                     <RotateCw class="h-3 w-3" />
                   </button>
-                  <button class="zm-btn !py-1 !px-2 text-[11px]" title="运行日志" @click="openLogs(s)">
-                    <ScrollText class="h-3 w-3" />
-                  </button>
                 </template>
+                <button class="zm-btn !py-1 !px-2 text-[11px]" title="运行与 Nginx 访问/错误日志" @click="openLogs(s)">
+                  <ScrollText class="h-3 w-3" />
+                </button>
                 <button class="zm-btn !py-1 !px-2 text-[11px]" title="Nginx 配置" @click="openNginxEditor(s)">
                   <FileCode2 class="h-3 w-3" /> 配置
                 </button>
@@ -556,7 +567,12 @@ onMounted(loadAll)
       <div class="zm-card w-full max-w-4xl h-[75vh] flex flex-col overflow-hidden">
         <div class="flex items-center justify-between px-4 py-2.5 border-b" style="border-color: var(--zm-border)">
           <span class="text-xs font-semibold">{{ logsTitle }}</span>
-          <button class="zm-btn !py-1 text-xs" @click="logsModalOpen = false">关闭</button>
+          <div class="flex items-center gap-2">
+            <button class="zm-btn !py-1 text-xs" @click="refreshSiteLogs">
+              <RefreshCw class="h-3 w-3" /> 刷新日志
+            </button>
+            <button class="zm-btn !py-1 text-xs" @click="logsModalOpen = false">关闭</button>
+          </div>
         </div>
         <pre
           class="flex-1 overflow-auto p-4 text-xs font-mono m-0"

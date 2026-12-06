@@ -1,6 +1,6 @@
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
 };
 use serde::{Deserialize, Serialize};
 use zmpanel_core::{ApiResponse, AppError, SslCertificate};
@@ -44,6 +44,38 @@ pub struct AcmeCreateRequest {
 pub struct CertPemExport {
     pub cert_pem: String,
     pub key_pem: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AcmeLogsQuery {
+    pub lines: Option<usize>,
+}
+
+pub async fn get_acme_logs(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+    Query(q): Query<AcmeLogsQuery>,
+) -> ServerResult<Json<ApiResponse<String>>> {
+    let data_dir = state.config_snapshot().data_dir;
+    let lines = q.lines.unwrap_or(200);
+    let txt = tokio::task::spawn_blocking(move || acme::read_acme_logs(&data_dir, None, lines))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    Ok(Json(ApiResponse::success(txt)))
+}
+
+pub async fn get_cert_logs(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+    Path(id): Path<String>,
+    Query(q): Query<AcmeLogsQuery>,
+) -> ServerResult<Json<ApiResponse<String>>> {
+    let data_dir = state.config_snapshot().data_dir;
+    let lines = q.lines.unwrap_or(200);
+    let txt = tokio::task::spawn_blocking(move || acme::read_acme_logs(&data_dir, Some(&id), lines))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    Ok(Json(ApiResponse::success(txt)))
 }
 
 pub async fn list_certs(
