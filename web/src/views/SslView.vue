@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
-import { Copy, Download, Lock, Plus, RefreshCw, ShieldCheck, Trash2, Upload, X } from 'lucide-vue-next'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { Copy, Download, Lock, Plus, RefreshCw, ScrollText, ShieldCheck, Trash2, Upload, X } from 'lucide-vue-next'
 import { apiRequest, formatTimestamp } from '@/api/client'
 
 interface SslCertificate {
@@ -38,6 +38,17 @@ const acmeForm = ref({
 })
 const renewingId = ref('')
 const submittingAcme = ref(false)
+const acmeModalError = ref('')
+const acmeLiveLogs = ref('')
+const pendingDraftCertId = ref('')
+let acmeLogTimer: number | null = null
+
+const logModal = ref<{ open: boolean; title: string; certId: string; content: string }>({
+  open: false,
+  title: '',
+  certId: '',
+  content: '',
+})
 const importForm = ref({
   name: '',
   cert_pem: '',
@@ -78,13 +89,71 @@ async function loadCerts() {
   }
 }
 
+async function pollAcmeLogs(certId?: string) {
+  try {
+    const url = certId ? `/ssl/certs/${certId}/logs?lines=120` : '/ssl/acme-logs?lines=120'
+    const txt = await apiRequest<string>(url)
+    acmeLiveLogs.value = txt
+    if (logModal.value.open && (!logModal.value.certId || logModal.value.certId === certId)) {
+      logModal.value.content = txt
+    }
+  } catch {
+    // ignore transient poll error
+  }
+}
+
+function startAcmeLogPolling(certId?: string) {
+  stopAcmeLogPolling()
+  pollAcmeLogs(certId)
+  acmeLogTimer = window.setInterval(() => pollAcmeLogs(certId), 1200)
+}
+
+function stopAcmeLogPolling() {
+  if (acmeLogTimer !== null) {
+    window.clearInterval(acmeLogTimer)
+    acmeLogTimer = null
+  }
+}
+
+function openAcmeModal() {
+  acmeModalError.value = ''
+  acmeLiveLogs.value = ''
+  pendingDraftCertId.value = ''
+  modalMode.value = 'acme'
+}
+
+async function openAcmeLogViewer(c?: SslCertificate) {
+  const certId = c ? c.id : ''
+  const title = c ? `ACME 签发/续期日志 · ${c.name}` : 'ACME 全局签发与续期日志'
+  logModal.value = { open: true, title, certId, content: '正在加载日志...' }
+  try {
+    const url = certId ? `/ssl/certs/${certId}/logs?lines=250` : '/ssl/acme-logs?lines=250'
+    logModal.value.content = await apiRequest<string>(url)
+  } catch (err: any) {
+    logModal.value.content = err?.message || '读取日志失败'
+  }
+}
+
 async function submitAcme() {
   const domains = acmeForm.value.domainsText
     .split(/[\n,\s]+/)
     .map((s) => s.trim())
     .filter(Boolean)
+  if (domains.length === 0) {
+    acmeModalError.value = '请至少填写一个域名'
+    return
+  }
   submittingAcme.value = true
+  acmeModalError.value = ''
+  if (acmeForm.value.issue_now) {
+    acmeLiveLogs.value = '正在提交 ACME 签发任务，实时追踪 CA 与 DNS 验证日志...'
+    startAcmeLogPolling()
+  }
   try {
+    if (pendingDraftCertId.value) {
+      await apiRequest(`/ssl/certs/${pendingDraftCertId.value}`, { method: 'DELETE' }).catch(() => {})
+      pendingDraftCertId.value = ''
+    }
     const created = await apiRequest<SslCertificate>('/ssl/certs/acme', {
       method: 'POST',
       body: JSON.stringify({
@@ -101,12 +170,25 @@ async function submitAcme() {
         issue_now: acmeForm.value.issue_now,
       }),
     })
+    await pollAcmeLogs(created.id)
+    await loadCerts()
+    const failed =
+      acmeForm.value.issue_now &&
+      (created.not_after <= created.not_before ||
+        created.last_renew_status.includes('未通过') ||
+        created.last_renew_status.includes('失败'))
+    if (failed) {
+      pendingDraftCertId.value = created.id
+      acmeModalError.value = created.last_renew_status || 'ACME 首次签发未通过，请查看下方分步日志修正后重试'
+      return
+    }
     modalMode.value = 'none'
     showMsg(created.last_renew_status || 'ACME 证书配置已保存')
-    await loadCerts()
   } catch (err: any) {
-    errorMsg.value = err?.message || '保存 ACME 证书失败'
+    await pollAcmeLogs()
+    acmeModalError.value = err?.message || '保存 ACME 证书失败'
   } finally {
+    stopAcmeLogPolling()
     submittingAcme.value = false
   }
 }
@@ -114,16 +196,26 @@ async function submitAcme() {
 async function renewAcmeCert(c: SslCertificate) {
   renewingId.value = c.id
   errorMsg.value = ''
+  logModal.value = {
+    open: true,
+    title: `ACME 实时签发/续期日志 · ${c.name}`,
+    certId: c.id,
+    content: '正在发起 ACME 签发/续期请求，实时读取日志...\n',
+  }
+  startAcmeLogPolling(c.id)
   try {
     const updated = await apiRequest<SslCertificate>(`/ssl/certs/${c.id}/renew`, {
       method: 'POST',
     })
+    await pollAcmeLogs(c.id)
     showMsg(updated.last_renew_status || 'ACME 证书签发/续期成功')
     await loadCerts()
   } catch (err: any) {
+    await pollAcmeLogs(c.id)
     errorMsg.value = err?.message || 'ACME 签发/续期失败'
     await loadCerts()
   } finally {
+    stopAcmeLogPolling()
     renewingId.value = ''
   }
 }
@@ -186,6 +278,7 @@ function copyText(txt: string) {
 }
 
 onMounted(loadCerts)
+onBeforeUnmount(stopAcmeLogPolling)
 </script>
 
 <template>
@@ -204,13 +297,16 @@ onMounted(loadCerts)
         <button class="zm-btn text-xs" @click="loadCerts">
           <RefreshCw class="h-3.5 w-3.5" /> 刷新
         </button>
+        <button class="zm-btn text-xs" @click="openAcmeLogViewer()">
+          <ScrollText class="h-3.5 w-3.5" /> ACME 日志
+        </button>
         <button class="zm-btn text-xs" @click="modalMode = 'self'">
           <ShieldCheck class="h-3.5 w-3.5" /> 自签名证书
         </button>
         <button class="zm-btn text-xs" @click="modalMode = 'import'">
           <Upload class="h-3.5 w-3.5" /> 导入 PEM
         </button>
-        <button class="zm-btn zm-btn-primary text-xs" @click="modalMode = 'acme'">
+        <button class="zm-btn zm-btn-primary text-xs" @click="openAcmeModal">
           <Plus class="h-3.5 w-3.5" /> ACME 申请
         </button>
       </div>
@@ -249,7 +345,11 @@ onMounted(loadCerts)
               <td class="py-2.5 px-2">
                 <div>{{ c.issuer }}</div>
                 <div class="text-[11px] opacity-60">{{ c.provider }} {{ c.auto_renew ? '· 自动续期' : '' }}</div>
-                <div v-if="c.last_renew_status" class="text-[10px] opacity-70 truncate max-w-[220px]" :title="c.last_renew_status">
+                <div
+                  v-if="c.last_renew_status"
+                  class="text-[11px] break-words max-w-xs mt-0.5"
+                  :class="c.last_renew_status.includes('失败') || c.last_renew_status.includes('未通过') ? 'text-rose-400' : 'opacity-75'"
+                >
                   {{ c.last_renew_status }}
                 </div>
               </td>
@@ -284,6 +384,14 @@ onMounted(loadCerts)
                   <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': renewingId === c.id }" />
                   {{ renewingId === c.id ? '签发中...' : '立即签发/续期' }}
                 </button>
+                <button
+                  v-if="c.provider !== 'manual' && c.provider !== 'self_signed'"
+                  class="zm-btn !py-1 !px-2 text-[11px]"
+                  title="查看 ACME 签发与验证分步日志"
+                  @click="openAcmeLogViewer(c)"
+                >
+                  <ScrollText class="h-3 w-3" /> 日志
+                </button>
                 <button class="zm-btn !py-1 !px-2 text-[11px]" @click="openExport(c)">
                   <Download class="h-3 w-3" /> 查看/导出
                 </button>
@@ -299,10 +407,10 @@ onMounted(loadCerts)
 
     <!-- ACME Modal -->
     <div v-if="modalMode === 'acme'" class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4">
-      <div class="zm-card w-full max-w-lg p-5 space-y-3 text-xs">
+      <div class="zm-card w-full max-w-xl p-5 space-y-3 text-xs max-h-[90vh] flex flex-col">
         <div class="flex items-center justify-between font-semibold text-sm">
           <span>ACME 自动证书申请配置</span>
-          <button @click="modalMode = 'none'"><X class="h-4 w-4" /></button>
+          <button :disabled="submittingAcme" @click="modalMode = 'none'"><X class="h-4 w-4" /></button>
         </div>
         <input v-model="acmeForm.name" class="zm-input" placeholder="备注名称（可选，默认取首域名）" />
         <textarea v-model="acmeForm.domainsText" rows="2" class="zm-input font-mono" placeholder="域名列表，支持通配符，如：&#10;example.com&#10;*.example.com" />
@@ -320,10 +428,10 @@ onMounted(loadCerts)
         <div v-if="acmeForm.challenge_type === 'dns01'" class="grid grid-cols-2 gap-2">
           <select v-model="acmeForm.dns_provider" class="zm-input">
             <option value="cloudflare">Cloudflare API Token</option>
-            <option value="dnspod">腾讯云 DNSPod (ID,Token)</option>
+            <option value="dnspod">腾讯云 DNSPod (ID,Token / SecretId,Key)</option>
             <option value="aliyun">阿里云 DNS (AK,Secret)</option>
           </select>
-          <input v-model="acmeForm.dns_token" type="password" class="zm-input" placeholder="Token 或 ID,Secret" />
+          <input v-model="acmeForm.dns_token" type="password" class="zm-input" placeholder="Token 或 ID,Token / SecretId,Key" />
         </div>
         <input v-model="acmeForm.renew_hook" class="zm-input font-mono" placeholder="续期后 Hook 命令（如 nginx -s reload）" />
         <div class="flex flex-wrap items-center gap-4">
@@ -334,12 +442,47 @@ onMounted(loadCerts)
             <input v-model="acmeForm.auto_renew" type="checkbox" /> 到期前 30 天后台自动续期
           </label>
         </div>
+
+        <div v-if="acmeModalError" class="rounded px-3 py-2 text-xs break-words border" style="border-color: var(--zm-danger); color: var(--zm-danger)">
+          {{ acmeModalError }}
+        </div>
+
+        <div v-if="submittingAcme || acmeLiveLogs" class="space-y-1 min-h-0 flex flex-col">
+          <div class="flex items-center justify-between text-[11px] opacity-75">
+            <span>ACME 实时签发进度日志（DNS 传播约需 10~30 秒）</span>
+            <RefreshCw v-if="submittingAcme" class="h-3 w-3 animate-spin" />
+          </div>
+          <pre
+            class="max-h-48 overflow-auto rounded p-2.5 text-[11px] font-mono whitespace-pre-wrap break-all m-0"
+            style="background: var(--zm-term-bg); color: var(--zm-term-fg)"
+          >{{ acmeLiveLogs }}</pre>
+        </div>
+
         <div class="flex justify-end gap-2 pt-2">
-          <button class="zm-btn" :disabled="submittingAcme" @click="modalMode = 'none'">取消</button>
+          <button class="zm-btn" :disabled="submittingAcme" @click="modalMode = 'none'">关闭</button>
           <button class="zm-btn zm-btn-primary" :disabled="submittingAcme" @click="submitAcme">
-            {{ submittingAcme ? '正在申请签发...' : (acmeForm.issue_now ? '保存并立即签发' : '仅保存配置') }}
+            {{ submittingAcme ? '正在申请签发...' : (acmeModalError ? '修正后重新签发' : (acmeForm.issue_now ? '保存并立即签发' : '仅保存配置')) }}
           </button>
         </div>
+      </div>
+    </div>
+
+    <!-- ACME Logs Viewer Modal -->
+    <div v-if="logModal.open" class="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+      <div class="zm-card w-full max-w-3xl h-[70vh] flex flex-col overflow-hidden text-xs">
+        <div class="flex items-center justify-between px-4 py-2.5 border-b" style="border-color: var(--zm-border)">
+          <span class="font-semibold">{{ logModal.title }}</span>
+          <div class="flex items-center gap-2">
+            <button class="zm-btn !py-1 text-xs" @click="pollAcmeLogs(logModal.certId || undefined)">
+              <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': !!renewingId }" /> 刷新日志
+            </button>
+            <button class="zm-btn !py-1 text-xs" @click="logModal.open = false">关闭</button>
+          </div>
+        </div>
+        <pre
+          class="flex-1 overflow-auto p-4 text-xs font-mono whitespace-pre-wrap break-all m-0"
+          style="background: var(--zm-term-bg); color: var(--zm-term-fg)"
+        >{{ logModal.content }}</pre>
       </div>
     </div>
 
