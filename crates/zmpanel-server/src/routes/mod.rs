@@ -117,10 +117,12 @@ fn build_inner_router(state: AppState) -> Router {
         )
         // Stage 2: SSL Certificate Center
         .route("/ssl/certs", get(ssl::list_certs))
+        .route("/ssl/acme-logs", get(ssl::get_acme_logs))
         .route("/ssl/certs/import", post(ssl::import_cert))
         .route("/ssl/certs/self-signed", post(ssl::generate_self_signed))
         .route("/ssl/certs/acme", post(ssl::create_acme_cert))
         .route("/ssl/certs/{id}/renew", post(ssl::renew_cert))
+        .route("/ssl/certs/{id}/logs", get(ssl::get_cert_logs))
         .route("/ssl/certs/{id}/export", get(ssl::export_cert))
         .route("/ssl/certs/{id}", delete(ssl::delete_cert))
         // Stage 2: Software Store (Nginx Security + Python uv)

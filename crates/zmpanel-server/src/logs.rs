@@ -33,22 +33,55 @@ pub fn list_log_sources(data_dir: &Path, db: &Database) -> Vec<LogSourceItem> {
         });
     }
 
-    // Managed website logs
+    // Panel ACME issuance & auto-renewal log
+    let acme_log = data_dir.join("logs").join("acme.log");
+    let (acme_exists, acme_size) = fs::metadata(&acme_log)
+        .map(|m| (m.is_file(), m.len()))
+        .unwrap_or((false, 0));
+    sources.push(LogSourceItem {
+        id: "panel-acme".to_string(),
+        name: "ACME 证书签发与续期日志 (acme.log)".to_string(),
+        category: "ssl".to_string(),
+        path: files::normalize_display_path(&acme_log),
+        exists: acme_exists,
+        size_bytes: acme_size,
+    });
+
+    // Managed website logs (process stdout + per-site Nginx error/access logs)
     if let Ok(sites) = db.list_websites() {
         let site_log_dir = data_dir.join("logs").join("sites");
+        let ng_log_dir = data_dir.join("logs").join("nginx");
         for site in sites {
-            let p = site_log_dir.join(format!("{}.log", site.id));
-            let (exists, size_bytes) = fs::metadata(&p)
-                .map(|m| (m.is_file(), m.len()))
-                .unwrap_or((false, 0));
-            sources.push(LogSourceItem {
-                id: format!("site-{}", site.id),
-                name: format!("网站日志: {} ({})", site.name, site.kind.as_str()),
-                category: "site".to_string(),
-                path: files::normalize_display_path(&p),
-                exists,
-                size_bytes,
-            });
+            if !matches!(site.kind, zmpanel_core::WebsiteKind::Proxy | zmpanel_core::WebsiteKind::Static) {
+                let p = site_log_dir.join(format!("{}.log", site.id));
+                let (exists, size_bytes) = fs::metadata(&p)
+                    .map(|m| (m.is_file(), m.len()))
+                    .unwrap_or((false, 0));
+                sources.push(LogSourceItem {
+                    id: format!("site-{}", site.id),
+                    name: format!("进程日志: {} ({})", site.name, site.kind.as_str()),
+                    category: "site".to_string(),
+                    path: files::normalize_display_path(&p),
+                    exists,
+                    size_bytes,
+                });
+            }
+            for (suffix, label) in [("error.log", "错误日志"), ("access.log", "访问日志")] {
+                let np = ng_log_dir.join(format!("{}.{}", site.id, suffix));
+                let (exists, size_bytes) = fs::metadata(&np)
+                    .map(|m| (m.is_file(), m.len()))
+                    .unwrap_or((false, 0));
+                if exists || suffix == "error.log" {
+                    sources.push(LogSourceItem {
+                        id: format!("site-ng-{}-{}", suffix, site.id),
+                        name: format!("站点 {}: {}", label, site.name),
+                        category: "nginx".to_string(),
+                        path: files::normalize_display_path(&np),
+                        exists,
+                        size_bytes,
+                    });
+                }
+            }
         }
     }
 

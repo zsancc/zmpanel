@@ -336,15 +336,37 @@ pub fn spawn_website_supervisor(state: AppState) {
 }
 
 pub fn read_site_logs(logs_dir: &Path, site_id: &str, max_lines: usize) -> Result<String, AppError> {
-    let log_path = logs_dir.join("sites").join(format!("{}.log", site_id));
-    if !log_path.exists() {
-        return Ok("暂无运行日志输出".to_string());
+    let cap = max_lines.clamp(20, 2000);
+    let mut sections = Vec::new();
+
+    let proc_log = logs_dir.join("sites").join(format!("{}.log", site_id));
+    if proc_log.is_file() {
+        let lines = files::read_file_tail_lines(&proc_log, 512 * 1024, cap);
+        if !lines.is_empty() {
+            sections.push(format!("=== 进程守护输出 ({}) ===\n{}", files::normalize_display_path(&proc_log), lines.join("\n")));
+        }
     }
-    let lines = files::read_file_tail_lines(&log_path, 512 * 1024, max_lines.clamp(20, 2000));
-    if lines.is_empty() {
-        Ok("暂无运行日志输出".to_string())
+
+    let ng_err = logs_dir.join("nginx").join(format!("{}.error.log", site_id));
+    if ng_err.is_file() {
+        let lines = files::read_file_tail_lines(&ng_err, 256 * 1024, cap.min(300));
+        if !lines.is_empty() {
+            sections.push(format!("=== Nginx 站点错误日志 ===\n{}", lines.join("\n")));
+        }
+    }
+
+    let ng_acc = logs_dir.join("nginx").join(format!("{}.access.log", site_id));
+    if ng_acc.is_file() {
+        let lines = files::read_file_tail_lines(&ng_acc, 256 * 1024, cap.min(300));
+        if !lines.is_empty() {
+            sections.push(format!("=== Nginx 最近访问日志 ===\n{}", lines.join("\n")));
+        }
+    }
+
+    if sections.is_empty() {
+        Ok("暂无运行或访问日志输出（若外部浏览器无法打开，请检查域名 DNS 解析、国内机房未备案 SNI 拦截、安全组端口或 SSL 证书绑定状态）".to_string())
     } else {
-        Ok(lines.join("\n"))
+        Ok(sections.join("\n\n"))
     }
 }
 
@@ -371,6 +393,14 @@ pub fn generate_nginx_config_with_dirs(
 
     let mut common_snippets = String::new();
     if let Some(dd) = data_dir {
+        let ng_log_dir = dd.join("logs").join("nginx");
+        let _ = fs::create_dir_all(&ng_log_dir);
+        let acc_path = files::normalize_display_path(&ng_log_dir.join(format!("{}.access.log", site.id)));
+        let err_path = files::normalize_display_path(&ng_log_dir.join(format!("{}.error.log", site.id)));
+        common_snippets.push_str(&format!(
+            "    access_log {};\n    error_log  {} warn;\n\n",
+            acc_path, err_path
+        ));
         let acme_root = files::normalize_display_path(&dd.join("acme-webroot"));
         common_snippets.push_str(&format!(
             "    location ^~ /.well-known/acme-challenge/ {{\n        root {};\n        default_type \"text/plain\";\n        allow all;\n    }}\n\n",
@@ -460,6 +490,7 @@ pub fn sync_and_reload_system_nginx(nginx_dir: &Path) -> Result<(), AppError> {
     let _ = fs::create_dir_all(&sites_dir);
     if let Some(data_dir) = nginx_dir.parent() {
         let _ = fs::create_dir_all(data_dir.join("acme-webroot").join(".well-known").join("acme-challenge"));
+        let _ = fs::create_dir_all(data_dir.join("logs").join("nginx"));
     }
 
     #[cfg(target_os = "linux")]
