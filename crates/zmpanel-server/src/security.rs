@@ -35,6 +35,11 @@ pub fn load_security_config(state: &AppState) -> SecurityConfig {
 
 pub fn spawn_security_engine(state: AppState) {
     tokio::spawn(async move {
+        // Restore persisted firewall rules & active IP bans into kernel netfilter/nftables right after boot
+        {
+            let st_boot = state.clone();
+            let _ = tokio::task::spawn_blocking(move || bootstrap_firewall_state(&st_boot)).await;
+        }
         // Lightweight background loop: checks logs & expired bans every 20s (~0% CPU, <1MB RAM)
         loop {
             tokio::time::sleep(Duration::from_secs(20)).await;
@@ -42,6 +47,25 @@ pub fn spawn_security_engine(state: AppState) {
             let _ = tokio::task::spawn_blocking(move || run_security_cycle(&st)).await;
         }
     });
+}
+
+/// Re-apply persisted firewall rules and unexpired IP bans after panel or OS reboot.
+pub fn bootstrap_firewall_state(state: &AppState) {
+    let now = Utc::now().timestamp();
+    let _ = state.db.purge_expired_bans(now);
+    let has_rules = state
+        .db
+        .list_firewall_rules()
+        .map(|rs| rs.iter().any(|r| r.enabled))
+        .unwrap_or(false);
+    let has_bans = state
+        .db
+        .list_security_bans()
+        .map(|bs| !bs.is_empty())
+        .unwrap_or(false);
+    if has_rules || has_bans {
+        let _ = resync_firewall(state);
+    }
 }
 
 pub fn run_security_cycle(state: &AppState) -> usize {
@@ -86,9 +110,21 @@ pub fn run_security_cycle(state: &AppState) -> usize {
         findings.extend(analyze_port_scan_lines(&kern_lines, cfg.port_scan_threshold));
     }
 
-    // 4. Web Scanner / Abnormal HTTP Detection (Nginx access log)
+    // 4. Web Scanner / Abnormal HTTP Detection (global Nginx access log + per-site managed access logs)
     if cfg.web_guard_enabled {
-        let web_lines = read_tail_lines(Path::new(&cfg.nginx_log_path), 800);
+        let mut web_lines = read_tail_lines(Path::new(&cfg.nginx_log_path), 800);
+        let site_ng_dir = state.config_snapshot().logs_dir().join("nginx");
+        if let Ok(rd) = fs::read_dir(&site_ng_dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.ends_with(".access.log"))
+                {
+                    web_lines.extend(read_tail_lines(&p, 400));
+                }
+            }
+        }
         findings.extend(analyze_web_lines(&web_lines, cfg.web_scan_threshold));
     }
 
