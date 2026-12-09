@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
-import { Bell, Download, KeyRound, Lock, Palette, Power, RotateCw, ScrollText, Shield, ShieldCheck } from 'lucide-vue-next'
+import { computed, onMounted, ref } from 'vue'
+import { Bell, Download, Globe, KeyRound, Lock, Palette, Power, RotateCw, ScrollText, Shield, ShieldCheck, Zap } from 'lucide-vue-next'
 import { apiRequest, formatTimestamp } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { ACCENT_PRESETS, THEME_PRESETS, useThemeStore } from '@/stores/theme'
@@ -27,10 +27,53 @@ const auditLogs = ref<AuditLogItem[]>([])
 const feedback = ref('')
 const feedbackErr = ref('')
 
-// Self-update & Notifications (Stage 4)
-const manifestUrl = ref('https://github.com/zsancc/zmpanel/releases/latest/download/release-manifest-x86_64-unknown-linux-musl.json')
+// Self-update, GitHub Acceleration Proxy & Notifications (Stage 4)
+const manifestUrl = ref('')
 const updateManifest = ref<{ version: string; changelog: string; download_url: string; sha256: string } | null>(null)
 const updating = ref(false)
+
+interface DownloadProxyConfig {
+  github_proxy_prefix: string
+  http_proxy: string
+  fallback_direct: boolean
+}
+
+interface ProxyTestResult {
+  reachable: boolean
+  elapsed_ms: number
+  tested_url: string
+  detected_version: string
+  message: string
+}
+
+const PROXY_PRESETS: { label: string; value: string; note: string }[] = [
+  { label: '直连官方源', value: '', note: '海外 VPS 推荐' },
+  { label: 'gh-proxy.com', value: 'https://gh-proxy.com/', note: '开源 gh-proxy 主节点' },
+  { label: 'cdn.gh-proxy.com', value: 'https://cdn.gh-proxy.com/', note: '开源 gh-proxy CDN' },
+  { label: 'edgeone.gh-proxy.com', value: 'https://edgeone.gh-proxy.com/', note: 'EdgeOne 国内节点' },
+  { label: 'hk.gh-proxy.com', value: 'https://hk.gh-proxy.com/', note: '香港中转节点' },
+  { label: 'ghfast.top', value: 'https://ghfast.top/', note: '国内镜像加速' },
+]
+
+const proxyCfg = ref<DownloadProxyConfig>({
+  github_proxy_prefix: '',
+  http_proxy: '',
+  fallback_direct: true,
+})
+const testingProxy = ref(false)
+const savingProxy = ref(false)
+const proxyTestRes = ref<ProxyTestResult | null>(null)
+
+const previewRewrittenUrl = computed(() => {
+  const sample = 'https://github.com/zsancc/zmpanel/releases/latest/download/zmpanel-x86_64-unknown-linux-musl'
+  const pfx = proxyCfg.value.github_proxy_prefix.trim()
+  if (!pfx) return sample
+  if (pfx.includes('{url}')) return pfx.replace('{url}', sample)
+  if (pfx.includes('{no_scheme}')) return pfx.replace('{no_scheme}', sample.replace(/^https?:\/\//, ''))
+  if (pfx.endsWith('?') || pfx.endsWith('=') || pfx.endsWith('&')) return `${pfx}${sample}`
+  return `${pfx.replace(/\/+$/, '')}/${sample}`
+})
+
 const notifyCfg = ref({
   enabled: false,
   webhook_url: '',
@@ -134,6 +177,49 @@ async function loadAuditLogs() {
   }
 }
 
+async function loadProxyConfig() {
+  try {
+    proxyCfg.value = await apiRequest<DownloadProxyConfig>('/settings/proxy')
+  } catch {}
+}
+
+async function saveProxy() {
+  savingProxy.value = true
+  setMsg('')
+  try {
+    const saved = await apiRequest<DownloadProxyConfig>('/settings/proxy', {
+      method: 'PUT',
+      body: JSON.stringify(proxyCfg.value),
+    })
+    proxyCfg.value = saved
+    setMsg(
+      saved.github_proxy_prefix
+        ? `已保存 GitHub 加速代理前缀：${saved.github_proxy_prefix}（已同步至面板更新、Agent 批量更新、uv 安装与命令行 zmpanel upgrade）`
+        : '已保存设置：当前使用官方 GitHub 直连',
+    )
+  } catch (err: any) {
+    setMsg('', err?.message || '保存代理设置失败')
+  } finally {
+    savingProxy.value = false
+  }
+}
+
+async function testProxyNow() {
+  testingProxy.value = true
+  proxyTestRes.value = null
+  setMsg('')
+  try {
+    proxyTestRes.value = await apiRequest<ProxyTestResult>('/settings/proxy/test', {
+      method: 'POST',
+      body: JSON.stringify(proxyCfg.value),
+    })
+  } catch (err: any) {
+    setMsg('', err?.message || '测速请求失败')
+  } finally {
+    testingProxy.value = false
+  }
+}
+
 async function loadNotifyConfig() {
   try {
     notifyCfg.value = await apiRequest<typeof notifyCfg.value>('/notify/config')
@@ -216,6 +302,7 @@ async function triggerPower(target: 'panel' | 'server') {
 onMounted(() => {
   securityEntry.value = auth.profile?.security_entry?.replace(/^\/+/, '') || ''
   loadAuditLogs()
+  loadProxyConfig()
   loadNotifyConfig()
 })
 </script>
@@ -378,6 +465,104 @@ onMounted(() => {
       </div>
     </div>
 
+    <!-- GitHub Acceleration Proxy Prefix -->
+    <div class="zm-card p-5 space-y-3.5 text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2 font-semibold text-sm">
+          <Globe class="h-4 w-4" style="color: var(--zm-accent)" />
+          GitHub 下载加速与代理前缀（支持开源 gh-proxy 及自建代理站）
+        </div>
+        <span
+          class="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+          :style="
+            proxyCfg.github_proxy_prefix
+              ? { background: 'var(--zm-accent-soft)', color: 'var(--zm-accent)' }
+              : { background: 'var(--zm-surface-elevated)', color: 'var(--zm-text-muted)' }
+          "
+        >
+          {{ proxyCfg.github_proxy_prefix ? '● 已启用代理前缀加速' : '当前直连 GitHub' }}
+        </span>
+      </div>
+
+      <p style="color: var(--zm-text-muted)">
+        配置后，面板检查/下载新版本、主控批量升级 Agent、接入脚本生成、软件商店安装 <code>uv</code> 以及终端 <code>zmpanel upgrade</code> 均自动走该代理前缀，且全程强制执行 64 位 SHA256 完整性校验，杜绝篡改风险。
+      </p>
+
+      <div>
+        <div class="mb-1.5 opacity-75">快捷选择实测可用开源节点（点击填入，也可在下方直接输入你自建的代理站前缀）：</div>
+        <div class="flex flex-wrap gap-1.5">
+          <button
+            v-for="p in PROXY_PRESETS"
+            :key="p.label"
+            type="button"
+            class="zm-btn !py-1 !px-2.5 text-[11px]"
+            :class="{ 'zm-btn-primary': proxyCfg.github_proxy_prefix.replace(/\/+$/, '') === p.value.replace(/\/+$/, '') }"
+            :title="p.note"
+            @click="proxyCfg.github_proxy_prefix = p.value; proxyTestRes = null"
+          >
+            {{ p.label }}
+          </button>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-3">
+        <div class="lg:col-span-2">
+          <label class="block mb-1 opacity-75">
+            GitHub 代理站前缀（兼容标准前缀、<code>{url}</code> 或 <code>{no_scheme}</code> 模板）
+          </label>
+          <input
+            v-model="proxyCfg.github_proxy_prefix"
+            class="zm-input font-mono"
+            placeholder="例如 https://gh-proxy.com/ 或自建 https://gh.yourdomain.com/"
+          />
+        </div>
+        <div>
+          <label class="block mb-1 opacity-75">可选：通用出站 HTTP / SOCKS5 代理</label>
+          <input
+            v-model="proxyCfg.http_proxy"
+            class="zm-input font-mono"
+            placeholder="可选，如 http://127.0.0.1:7890"
+          />
+        </div>
+      </div>
+
+      <div
+        class="rounded-lg px-3 py-2 font-mono text-[11px] break-all"
+        style="background: var(--zm-surface-elevated); border: 1px solid var(--zm-border)"
+      >
+        <span class="opacity-65">下载 URL 拼接预览：</span>{{ previewRewrittenUrl }}
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-3 pt-0.5">
+        <label class="flex items-center gap-2 cursor-pointer">
+          <input v-model="proxyCfg.fallback_direct" type="checkbox" />
+          <span>代理节点临时故障或超时时，自动回退尝试 GitHub 官方直连</span>
+        </label>
+        <div class="flex items-center gap-2">
+          <button class="zm-btn text-xs" :disabled="testingProxy" @click="testProxyNow">
+            <Zap class="h-3.5 w-3.5" style="color: var(--zm-accent)" />
+            {{ testingProxy ? '测速中...' : '测速验证' }}
+          </button>
+          <button class="zm-btn zm-btn-primary text-xs" :disabled="savingProxy" @click="saveProxy">
+            {{ savingProxy ? '保存中...' : '保存代理设置' }}
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-if="proxyTestRes"
+        class="rounded-lg p-3 text-xs space-y-1"
+        :style="
+          proxyTestRes.reachable
+            ? { background: 'var(--zm-accent-soft)', border: '1px solid var(--zm-accent)', color: 'var(--zm-accent)' }
+            : { background: 'rgba(239, 68, 68, 0.12)', border: '1px solid var(--zm-danger)', color: 'var(--zm-danger)' }
+        "
+      >
+        <div class="font-semibold">{{ proxyTestRes.reachable ? '✓ ' : '✗ ' }}{{ proxyTestRes.message }}</div>
+        <div class="font-mono text-[11px] opacity-80 break-all">实测地址: {{ proxyTestRes.tested_url }}</div>
+      </div>
+    </div>
+
     <!-- Self Update & Notifications -->
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
       <div class="zm-card p-5 space-y-3">
@@ -389,15 +574,16 @@ onMounted(() => {
           <span class="font-mono opacity-70">当前 v{{ auth.profile?.version || '0.1.0' }}</span>
         </div>
         <p style="color: var(--zm-text-muted)">
-          仅在手动点击检查时拉取你自托管或信任的 release-manifest.json，更新前自动执行 SHA256 校验 + 新二进制 --version 自检 + 旧版 .bak 备份。
+          留空默认拉取官方当前架构 Release 清单并自动套用上方代理前缀；更新前强制执行 SHA256 校验 + 新二进制 --version 自检 + 旧版 .bak 备份。
         </p>
         <div class="flex gap-2">
-          <input v-model="manifestUrl" class="zm-input font-mono" placeholder="https://your-mirror/zmpanel/release-manifest.json" />
+          <input v-model="manifestUrl" class="zm-input font-mono" placeholder="留空自动使用官方源（自动套用上方代理前缀）" />
           <button class="zm-btn shrink-0" @click="checkUpdate">检查更新</button>
         </div>
         <div v-if="updateManifest" class="rounded-lg p-3 space-y-2" style="background: var(--zm-surface-elevated); border: 1px solid var(--zm-border)">
-          <div class="font-semibold">发现新版本：v{{ updateManifest.version }}</div>
+          <div class="font-semibold">发现版本：v{{ updateManifest.version }}</div>
           <div class="opacity-80 whitespace-pre-wrap">{{ updateManifest.changelog }}</div>
+          <div class="font-mono text-[10px] opacity-75 break-all">下载源: {{ updateManifest.download_url }}</div>
           <div class="font-mono text-[10px] opacity-65 break-all">SHA256: {{ updateManifest.sha256 }}</div>
           <button class="zm-btn zm-btn-primary text-xs" :disabled="updating" @click="applySelfUpdate">
             {{ updating ? '校验替换中...' : '立即安全升级' }}

@@ -81,7 +81,8 @@ const createdCred = ref<{ node_id: string; token: string; ws_url: string; cmd: s
 // Batch modals
 const batchCmdText = ref('')
 const batchUpdateOpen = ref(false)
-const selfUpdateForm = ref({ download_url: '', sha256: '', target_version: '0.2.0' })
+const fetchingAgentManifest = ref(false)
+const selfUpdateForm = ref({ download_url: '', sha256: '', target_version: '' })
 
 // Push restore modal
 const restoreTarget = ref<{ backup: MasterBackupRecord | null; targetNodeId: string; restoreDir: string }>({
@@ -114,13 +115,30 @@ async function createNode() {
       node: ClusterNodeRecord
       node_token: string
       agent_ws_path: string
+      github_proxy_prefix?: string
     }>('/cluster/nodes', {
       method: 'POST',
       body: JSON.stringify(createForm.value),
     })
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
     const wsUrlFull = `${proto}//${window.location.host}${res.agent_ws_path}`
-    const cmd = `curl -fsSL https://raw.githubusercontent.com/zsancc/zmpanel/main/scripts/install.sh | sudo bash -s -- --mode agent --master-url "${wsUrlFull}" --node-id "${res.node.id}" --node-token "${res.node_token}"`
+    const rawScriptUrl = 'https://raw.githubusercontent.com/zsancc/zmpanel/main/scripts/install.sh'
+    const pfx = (res.github_proxy_prefix || '').trim()
+    let scriptUrl = rawScriptUrl
+    if (pfx) {
+      if (pfx.includes('{url}')) {
+        scriptUrl = pfx.replace('{url}', rawScriptUrl)
+      } else if (pfx.includes('{no_scheme}')) {
+        scriptUrl = pfx.replace('{no_scheme}', rawScriptUrl.replace(/^https?:\/\//, ''))
+      } else if (pfx.endsWith('?') || pfx.endsWith('=') || pfx.endsWith('&')) {
+        scriptUrl = `${pfx}${rawScriptUrl}`
+      } else {
+        scriptUrl = `${pfx.replace(/\/+$/, '')}/${rawScriptUrl}`
+      }
+    }
+    const envPrefix = pfx ? `GH_PROXY="${pfx}" ` : ''
+    const sudoCmd = pfx ? 'sudo -E bash' : 'sudo bash'
+    const cmd = `${envPrefix}curl -fsSL "${scriptUrl}" | ${sudoCmd} -s -- --mode agent --master-url "${wsUrlFull}" --node-id "${res.node.id}" --node-token "${res.node_token}"`
     createdCred.value = {
       node_id: res.node.id,
       token: res.node_token,
@@ -185,6 +203,26 @@ async function batchExecCommand() {
     errorMsg.value = err?.message || '批量下发失败'
   } finally {
     busy.value = false
+  }
+}
+
+async function fillLatestAgentManifest() {
+  fetchingAgentManifest.value = true
+  errorMsg.value = ''
+  try {
+    const m = await apiRequest<{ version: string; download_url: string; sha256: string }>('/update/check', {
+      method: 'POST',
+      body: JSON.stringify({ manifest_url: '' }),
+    })
+    selfUpdateForm.value = {
+      target_version: m.version,
+      download_url: m.download_url,
+      sha256: m.sha256,
+    }
+  } catch (err: any) {
+    errorMsg.value = err?.message || '拉取最新清单失败（可在系统设置配置 GitHub 代理前缀）'
+  } finally {
+    fetchingAgentManifest.value = false
   }
 }
 
@@ -553,7 +591,13 @@ onMounted(loadAll)
           <span>批量推送 Agent 自更新（带 SHA256 校验与原子替换）</span>
           <button @click="batchUpdateOpen = false"><X class="h-4 w-4" /></button>
         </div>
-        <input v-model="selfUpdateForm.target_version" class="zm-input font-mono" placeholder="目标版本号（例如 0.2.0）" />
+        <div class="flex items-center justify-between gap-2">
+          <span class="opacity-75">可一键拉取最新清单（自动应用系统设置中的 GitHub 代理前缀）：</span>
+          <button class="zm-btn !py-1 !px-2.5 text-[11px] shrink-0" :disabled="fetchingAgentManifest" @click="fillLatestAgentManifest">
+            {{ fetchingAgentManifest ? '拉取中...' : '一键填入最新版' }}
+          </button>
+        </div>
+        <input v-model="selfUpdateForm.target_version" class="zm-input font-mono" placeholder="目标版本号（例如 0.1.8）" />
         <input v-model="selfUpdateForm.download_url" class="zm-input font-mono" placeholder="Linux musl 二进制下载地址 (https://...)" />
         <input v-model="selfUpdateForm.sha256" class="zm-input font-mono" placeholder="64 位 SHA256 校验值" />
         <div class="flex justify-end gap-2 pt-2">

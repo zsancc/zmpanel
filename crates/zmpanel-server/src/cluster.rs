@@ -986,8 +986,16 @@ async fn handle_master_command(
             target_version,
         } => {
             let updates_dir = config.updates_dir();
+            let db_c = db.clone();
             let res = tokio::task::spawn_blocking(move || {
-                updater::perform_self_update(&updates_dir, &download_url, &sha256, &target_version)
+                let proxy = updater::load_proxy_config(&db_c);
+                updater::perform_self_update_with_proxy(
+                    &updates_dir,
+                    &download_url,
+                    &sha256,
+                    &target_version,
+                    &proxy,
+                )
             })
             .await;
             let (success, output) = match res {

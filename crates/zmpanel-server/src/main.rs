@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 use zmpanel_core::{PanelConfig, RunMode};
 use zmpanel_server::{
-    acme, auth, cluster, cron_jobs, db::Database, monitor, routes, security, state::AppState, vuln,
-    websites,
+    acme, auth, cluster, cron_jobs, db::Database, monitor, routes, security, state::AppState,
+    updater, vuln, websites,
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -49,6 +49,12 @@ enum AdminCmd {
     /// 应急关闭主管理员 TOTP 2FA 二步验证
     #[command(name = "disable-2fa")]
     Disable2fa,
+    /// 设置或清除 GitHub 下载加速代理前缀（传 none 关闭代理恢复直连）
+    #[command(name = "set-proxy")]
+    SetProxy {
+        /// 代理站前缀（如 https://gh-proxy.com/ 或 none）
+        prefix: String,
+    },
 }
 
 #[derive(Debug, Parser)]
@@ -252,9 +258,11 @@ fn run_admin_command(data_dir: &std::path::Path, cmd: AdminCmd) -> Result<()> {
             let entry = db
                 .get_setting("security_entry")?
                 .unwrap_or_default();
+            let gh_proxy = updater::load_proxy_config(&db).github_proxy_prefix;
             let admin = db.find_primary_admin()?;
             println!("VERSION={}", env!("CARGO_PKG_VERSION"));
             println!("ENTRY={}", entry);
+            println!("GH_PROXY={}", gh_proxy);
             match admin {
                 Some(u) => {
                     println!("USERNAME={}", u.username);
@@ -331,6 +339,38 @@ fn run_admin_command(data_dir: &std::path::Path, cmd: AdminCmd) -> Result<()> {
             db.delete_user_sessions(admin.id)?;
             let _ = db.write_audit("cli", "127.0.0.1", "cli.disable_2fa", &admin.username, "通过命令行关闭 2FA");
             println!("已关闭管理员 [{}] 的 2FA 二步验证（已清理旧登录会话）", admin.username);
+        }
+        AdminCmd::SetProxy { prefix } => {
+            let trimmed = prefix.trim();
+            let pfx = if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("direct")
+                || trimmed.eq_ignore_ascii_case("off")
+            {
+                String::new()
+            } else {
+                trimmed.to_string()
+            };
+            let mut cur = updater::load_proxy_config(&db);
+            cur.github_proxy_prefix = pfx;
+            let saved = updater::save_proxy_config(&db, cur)
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+            let _ = db.write_audit(
+                "cli",
+                "127.0.0.1",
+                "cli.set_proxy",
+                "github_proxy",
+                if saved.github_proxy_prefix.is_empty() {
+                    "direct"
+                } else {
+                    &saved.github_proxy_prefix
+                },
+            );
+            if saved.github_proxy_prefix.is_empty() {
+                println!("已关闭 GitHub 代理前缀，恢复官方源直连");
+            } else {
+                println!("GitHub 加速代理前缀已更新为: {}", saved.github_proxy_prefix);
+            }
         }
     }
     Ok(())

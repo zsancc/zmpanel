@@ -93,11 +93,26 @@ detect_target() {
 
 proxy_url() {
   local url="$1"
-  if [ -n "$GH_PROXY" ]; then
-    echo "${GH_PROXY%/}/${url}"
-  else
+  if [ -z "$GH_PROXY" ]; then
     echo "$url"
+    return
   fi
+  case "$GH_PROXY" in
+    *"{url}"*)
+      echo "${GH_PROXY//\{url\}/$url}"
+      ;;
+    *"{no_scheme}"*)
+      local no_scheme="${url#https://}"
+      no_scheme="${no_scheme#http://}"
+      echo "${GH_PROXY//\{no_scheme\}/$no_scheme}"
+      ;;
+    *"?"|*"="|*"&")
+      echo "${GH_PROXY}${url}"
+      ;;
+    *)
+      echo "${GH_PROXY%/}/${url}"
+      ;;
+  esac
 }
 
 http_download() {
@@ -310,11 +325,13 @@ fi
 # ======================== Install Flow ========================
 need_root
 
-# Preserve existing port/host/mode/data_dir if re-installing without explicit flags
+# Preserve existing port/host/mode/data_dir/gh_proxy if re-installing without explicit flags
+CLI_GH_PROXY="$GH_PROXY"
 if [ -f "$ENV_FILE" ]; then
   # shellcheck disable=SC1090
   . "$ENV_FILE"
 fi
+[ -n "$CLI_GH_PROXY" ] && GH_PROXY="$CLI_GH_PROXY"
 
 SERVICE_NAME="zmpanel"
 [ "$MODE" = "agent" ] && SERVICE_NAME="zmpanel-agent"
@@ -363,6 +380,7 @@ HOST="${HOST}"
 DATA_DIR="${DATA_DIR}"
 SERVICE_NAME="${SERVICE_NAME}"
 REPO="${REPO}"
+GH_PROXY="${GH_PROXY}"
 MASTER_URL="${MASTER_URL}"
 NODE_ID="${NODE_ID}"
 NODE_TOKEN="${NODE_TOKEN}"

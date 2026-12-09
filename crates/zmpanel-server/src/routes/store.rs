@@ -78,7 +78,8 @@ pub async fn install_app(
     let app_id = id.clone();
     let st_for_sync = state.clone();
     let out = tokio::task::spawn_blocking(move || -> Result<String, AppError> {
-        let mut msg = store::install_native_app(&app_id)?;
+        let proxy = crate::updater::load_proxy_config(&st_for_sync.db);
+        let mut msg = store::install_native_app_with_proxy(&app_id, &proxy)?;
         if app_id == "nginx" {
             match crate::websites::reconcile_all_nginx_configs(&st_for_sync) {
                 Ok(()) => msg.push_str("\n[zmpanel] 已自动初始化并挂载 00-zmpanel.conf 与全局安全规则"),
