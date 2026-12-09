@@ -11,9 +11,9 @@ use std::path::PathBuf;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 use zmpanel_core::{
-    ApiResponse, AppError, ClusterJobRecord, ClusterNodeRecord, DownloadProxyConfig,
-    MasterBackupRecord, MasterToAgentMsg, NotifyConfig, PanelTlsConfig, PanelTlsStatus,
-    ProxyTestResult, UpdateManifest,
+    ApiResponse, AppError, ClusterJobRecord, ClusterLinkConfig, ClusterLinkStatus,
+    ClusterNodeRecord, DownloadProxyConfig, MasterBackupRecord, MasterToAgentMsg, NotifyConfig,
+    PanelTlsConfig, PanelTlsStatus, ProxyTestResult, UpdateManifest,
 };
 
 use crate::auth::{AuthUser, generate_alnum, generate_random_token, sha256_hex};
@@ -35,6 +35,14 @@ pub struct AgentWsQuery {
 pub struct CreateNodeRequest {
     pub name: String,
     pub group_name: Option<String>,
+    pub panel_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateNodeRequest {
+    pub name: String,
+    pub group_name: Option<String>,
+    pub panel_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -164,9 +172,20 @@ pub async fn create_node(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "默认分组".to_string());
 
+    let panel_url = payload
+        .panel_url
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .unwrap_or_default();
+    if !panel_url.is_empty()
+        && !panel_url.starts_with("http://")
+        && !panel_url.starts_with("https://")
+    {
+        return Err(AppError::BadRequest("独立面板直连地址需以 http:// 或 https:// 开头".to_string()).into());
+    }
+
     let node = state
         .db
-        .create_cluster_node(&id, &name, &group_name, &token_hash)?;
+        .create_cluster_node(&id, &name, &group_name, &token_hash, &panel_url)?;
     // Entry-independent WS path so rotating Web UI security_entry never breaks existing NAT Agents
     let agent_ws_path = "/api/agent/ws".to_string();
 
@@ -184,6 +203,94 @@ pub async fn create_node(
         agent_ws_path,
         github_proxy_prefix,
     })))
+}
+
+pub async fn update_node(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(id): Path<String>,
+    Json(payload): Json<UpdateNodeRequest>,
+) -> ServerResult<Json<ApiResponse<ClusterNodeRecord>>> {
+    let existing = state
+        .db
+        .get_cluster_node(&id)?
+        .ok_or_else(|| AppError::NotFound("节点不存在".to_string()))?;
+    let name = payload.name.trim().to_string();
+    if name.is_empty() {
+        return Err(AppError::BadRequest("节点名称不能为空".to_string()).into());
+    }
+    let group_name = payload
+        .group_name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(existing.group_name);
+    let panel_url = payload
+        .panel_url
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .unwrap_or(existing.panel_url);
+    if !panel_url.is_empty()
+        && !panel_url.starts_with("http://")
+        && !panel_url.starts_with("https://")
+    {
+        return Err(AppError::BadRequest("独立面板直连地址需以 http:// 或 https:// 开头".to_string()).into());
+    }
+    state
+        .db
+        .update_cluster_node_meta(&id, &name, &group_name, &panel_url)?;
+    let _ = state.db.write_audit(
+        &auth.user.username,
+        &auth.client_ip,
+        "cluster.node_update",
+        &name,
+        &format!("id={}, group={}", id, group_name),
+    );
+    let mut updated = state
+        .db
+        .get_cluster_node(&id)?
+        .ok_or_else(|| AppError::NotFound("节点不存在".to_string()))?;
+    updated.status = if state.cluster.is_online(&updated.id) {
+        "online".to_string()
+    } else {
+        "offline".to_string()
+    };
+    Ok(Json(ApiResponse::success(updated)))
+}
+
+pub async fn get_cluster_link(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+) -> ServerResult<Json<ApiResponse<ClusterLinkStatus>>> {
+    Ok(Json(ApiResponse::success(state.link.status(&state.db))))
+}
+
+pub async fn save_cluster_link(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(payload): Json<ClusterLinkConfig>,
+) -> ServerResult<Json<ApiResponse<ClusterLinkStatus>>> {
+    let saved = cluster::save_cluster_link_config(&state.db, payload)?;
+    state.link.reload(state.clone());
+    let detail = if saved.enabled {
+        format!(
+            "enabled=true, master={}, backup={}, scope={}",
+            saved.master_url,
+            if saved.backup_master_url.is_empty() {
+                "(无)"
+            } else {
+                &saved.backup_master_url
+            },
+            saved.access_scope
+        )
+    } else {
+        "已断开并关闭上级主控接入".to_string()
+    };
+    let _ = state.db.write_audit(
+        &auth.user.username,
+        &auth.client_ip,
+        "cluster.link_update",
+        "upstream_master",
+        &detail,
+    );
+    Ok(Json(ApiResponse::success(state.link.status(&state.db))))
 }
 
 pub async fn delete_node(

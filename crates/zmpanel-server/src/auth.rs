@@ -259,6 +259,15 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
     }
 }
 
+/// Internal request extension inserted ONLY in-process by the reverse-tunnel proxy executor
+/// after the Master has already authenticated the administrator and verified the node token.
+/// External HTTP clients cannot forge this Rust type extension.
+#[derive(Debug, Clone)]
+pub struct TunnelTrustedAuth {
+    pub actor: String,
+    pub client_ip: String,
+}
+
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = ServerError;
 
@@ -266,6 +275,19 @@ impl FromRequestParts<AppState> for AuthUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        if let Some(tun) = parts.extensions.get::<TunnelTrustedAuth>() {
+            return Ok(AuthUser {
+                user: UserRecord {
+                    id: 0,
+                    username: tun.actor.clone(),
+                    password_hash: String::new(),
+                    totp_secret: None,
+                    totp_enabled: false,
+                },
+                token_hash: String::new(),
+                client_ip: tun.client_ip.clone(),
+            });
+        }
         let peer = parts
             .extensions
             .get::<ConnectInfo<SocketAddr>>()

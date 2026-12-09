@@ -285,7 +285,9 @@ impl Database {
                 net_rx_month INTEGER NOT NULL DEFAULT 0,
                 net_tx_month INTEGER NOT NULL DEFAULT 0,
                 last_seen INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                panel_url TEXT NOT NULL DEFAULT '',
+                access_scope TEXT NOT NULL DEFAULT 'full'
             );
 
             CREATE TABLE IF NOT EXISTS cluster_jobs (
@@ -844,6 +846,14 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE websites ADD COLUMN client_max_body_mb INTEGER",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE cluster_nodes ADD COLUMN panel_url TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE cluster_nodes ADD COLUMN access_scope TEXT NOT NULL DEFAULT 'full'",
             [],
         );
         Ok(())
@@ -1589,13 +1599,14 @@ impl Database {
         name: &str,
         group_name: &str,
         token_hash: &str,
+        panel_url: &str,
     ) -> rusqlite::Result<ClusterNodeRecord> {
         let conn = self.conn.lock().expect("db lock poisoned");
         let now = Utc::now().timestamp();
         conn.execute(
-            "INSERT INTO cluster_nodes (id, name, group_name, token_hash, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, 'offline', ?5)",
-            params![id, name, group_name, token_hash, now],
+            "INSERT INTO cluster_nodes (id, name, group_name, token_hash, status, created_at, panel_url, access_scope)
+             VALUES (?1, ?2, ?3, ?4, 'offline', ?5, ?6, 'full')",
+            params![id, name, group_name, token_hash, now, panel_url],
         )?;
         Ok(ClusterNodeRecord {
             id: id.to_string(),
@@ -1614,7 +1625,24 @@ impl Database {
             net_tx_month: 0,
             last_seen: 0,
             created_at: now,
+            panel_url: panel_url.to_string(),
+            access_scope: "full".to_string(),
         })
+    }
+
+    pub fn update_cluster_node_meta(
+        &self,
+        id: &str,
+        name: &str,
+        group_name: &str,
+        panel_url: &str,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        conn.execute(
+            "UPDATE cluster_nodes SET name = ?1, group_name = ?2, panel_url = ?3 WHERE id = ?4",
+            params![name, group_name, panel_url, id],
+        )?;
+        Ok(())
     }
 
     pub fn verify_cluster_node_token(&self, id: &str, token_hash: &str) -> rusqlite::Result<Option<ClusterNodeRecord>> {
@@ -1622,7 +1650,7 @@ impl Database {
         conn.query_row(
             "SELECT id, name, group_name, hostname, os_name, arch, agent_version, status,
                     cpu_usage, mem_used_pct, mem_total_bytes, agent_rss_bytes,
-                    net_rx_month, net_tx_month, last_seen, created_at
+                    net_rx_month, net_tx_month, last_seen, created_at, panel_url, access_scope
              FROM cluster_nodes WHERE id = ?1 AND token_hash = ?2",
             params![id, token_hash],
             map_cluster_node_row,
@@ -1635,8 +1663,8 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, name, group_name, hostname, os_name, arch, agent_version, status,
                     cpu_usage, mem_used_pct, mem_total_bytes, agent_rss_bytes,
-                    net_rx_month, net_tx_month, last_seen, created_at
-             FROM cluster_nodes ORDER BY created_at DESC",
+                    net_rx_month, net_tx_month, last_seen, created_at, panel_url, access_scope
+             FROM cluster_nodes ORDER BY group_name ASC, created_at DESC",
         )?;
         let rows = stmt
             .query_map([], map_cluster_node_row)?
@@ -1649,7 +1677,7 @@ impl Database {
         conn.query_row(
             "SELECT id, name, group_name, hostname, os_name, arch, agent_version, status,
                     cpu_usage, mem_used_pct, mem_total_bytes, agent_rss_bytes,
-                    net_rx_month, net_tx_month, last_seen, created_at
+                    net_rx_month, net_tx_month, last_seen, created_at, panel_url, access_scope
              FROM cluster_nodes WHERE id = ?1",
             params![id],
             map_cluster_node_row,
@@ -1665,14 +1693,29 @@ impl Database {
         arch: &str,
         version: &str,
         mem_total_bytes: u64,
+        panel_url: &str,
+        access_scope: &str,
     ) -> rusqlite::Result<()> {
         let conn = self.conn.lock().expect("db lock poisoned");
         let now = Utc::now().timestamp();
-        conn.execute(
-            "UPDATE cluster_nodes SET hostname = ?1, os_name = ?2, arch = ?3, agent_version = ?4,
-             mem_total_bytes = ?5, status = 'online', last_seen = ?6 WHERE id = ?7",
-            params![hostname, os_name, arch, version, mem_total_bytes as i64, now, id],
-        )?;
+        let scope = if access_scope.trim().is_empty() {
+            "full"
+        } else {
+            access_scope.trim()
+        };
+        if panel_url.trim().is_empty() {
+            conn.execute(
+                "UPDATE cluster_nodes SET hostname = ?1, os_name = ?2, arch = ?3, agent_version = ?4,
+                 mem_total_bytes = ?5, access_scope = ?6, status = 'online', last_seen = ?7 WHERE id = ?8",
+                params![hostname, os_name, arch, version, mem_total_bytes as i64, scope, now, id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE cluster_nodes SET hostname = ?1, os_name = ?2, arch = ?3, agent_version = ?4,
+                 mem_total_bytes = ?5, panel_url = ?6, access_scope = ?7, status = 'online', last_seen = ?8 WHERE id = ?9",
+                params![hostname, os_name, arch, version, mem_total_bytes as i64, panel_url.trim(), scope, now, id],
+            )?;
+        }
         Ok(())
     }
 
@@ -1827,6 +1870,12 @@ fn map_cluster_node_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClusterNodeRe
         net_tx_month: r.get::<_, i64>(13)?.max(0) as u64,
         last_seen: r.get(14)?,
         created_at: r.get(15)?,
+        panel_url: r.get::<_, String>(16).unwrap_or_default(),
+        access_scope: r
+            .get::<_, String>(17)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "full".to_string()),
     })
 }
 

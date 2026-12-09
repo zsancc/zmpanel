@@ -1,37 +1,88 @@
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::Mutex;
 use tokio::sync::mpsc;
 use tracing::warn;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
-enum ClientMsg {
+pub enum ClientMsg {
     Input { data: String },
     Resize { cols: u16, rows: u16 },
     Ping,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
-enum ServerMsg {
+pub enum ServerMsg {
     Output { data: String },
     Error { message: String },
     Exit { message: String },
     Pong,
 }
 
+#[derive(Debug, Clone)]
+pub enum PtyEvent {
+    Output(String),
+    Exit(String),
+}
+
+/// Reusable PTY session handle shared by local WebSocket terminal and tunneled remote Master terminal.
+pub struct PtySessionHandle {
+    writer: Mutex<Box<dyn Write + Send>>,
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    child: Mutex<Box<dyn Child + Send>>,
+}
+
+impl PtySessionHandle {
+    pub fn write_input(&self, data: &str) -> Result<(), String> {
+        let mut w = self.writer.lock().map_err(|_| "PTY 写入锁异常".to_string())?;
+        w.write_all(data.as_bytes())
+            .map_err(|e| format!("PTY 写入失败: {}", e))?;
+        let _ = w.flush();
+        Ok(())
+    }
+
+    pub fn resize(&self, cols: u16, rows: u16) {
+        if let Ok(m) = self.master.lock() {
+            let _ = m.resize(PtySize {
+                rows: rows.clamp(5, 200),
+                cols: cols.clamp(10, 400),
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        }
+    }
+
+    pub fn kill(&self) {
+        if let Ok(mut c) = self.child.lock() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for PtySessionHandle {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 fn pick_default_shell() -> (String, Vec<String>) {
     #[cfg(windows)]
     {
-        if which_exists("pwsh.exe") {
-            return ("pwsh.exe".to_string(), vec!["-NoLogo".to_string()]);
+        if let Some(full) = resolve_windows_bin("pwsh.exe") {
+            return (full, vec!["-NoLogo".to_string()]);
         }
-        if which_exists("powershell.exe") {
-            return ("powershell.exe".to_string(), vec!["-NoLogo".to_string()]);
+        if let Some(full) = resolve_windows_bin("powershell.exe") {
+            return (full, vec!["-NoLogo".to_string()]);
+        }
+        if let Some(full) = resolve_windows_bin("cmd.exe") {
+            return (full, vec![]);
         }
         ("cmd.exe".to_string(), vec![])
     }
@@ -47,39 +98,34 @@ fn pick_default_shell() -> (String, Vec<String>) {
 }
 
 #[cfg(windows)]
-fn which_exists(bin: &str) -> bool {
+fn resolve_windows_bin(bin: &str) -> Option<String> {
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            if dir.join(bin).is_file() {
-                return true;
+            let full = dir.join(bin);
+            if full.is_file() {
+                return Some(full.to_string_lossy().to_string());
             }
         }
     }
-    false
+    None
 }
 
-pub async fn handle_terminal_socket(socket: WebSocket, initial_cwd: Option<String>, cols: u16, rows: u16) {
-    let (mut ws_tx, mut ws_rx) = socket.split();
-
+/// Spawn a shell attached to a native PTY and stream stdout/stderr chunks to `event_tx`.
+pub fn spawn_pty_session(
+    initial_cwd: Option<String>,
+    cols: u16,
+    rows: u16,
+    event_tx: mpsc::Sender<PtyEvent>,
+) -> Result<PtySessionHandle, String> {
     let pty_system = native_pty_system();
-    let pair = match pty_system.openpty(PtySize {
-        rows: rows.clamp(10, 200),
-        cols: cols.clamp(20, 400),
-        pixel_width: 0,
-        pixel_height: 0,
-    }) {
-        Ok(p) => p,
-        Err(e) => {
-            let _ = send_json(
-                &mut ws_tx,
-                &ServerMsg::Error {
-                    message: format!("创建 PTY 失败: {}", e),
-                },
-            )
-            .await;
-            return;
-        }
-    };
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: rows.clamp(10, 200),
+            cols: cols.clamp(20, 400),
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| format!("创建 PTY 失败: {}", e))?;
 
     let (shell, args) = pick_default_shell();
     let mut cmd = CommandBuilder::new(&shell);
@@ -96,85 +142,88 @@ pub async fn handle_terminal_socket(socket: WebSocket, initial_cwd: Option<Strin
         cmd.cwd(cwd);
     }
 
-    let mut child = match pair.slave.spawn_command(cmd) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = send_json(
-                &mut ws_tx,
-                &ServerMsg::Error {
-                    message: format!("启动终端进程失败 ({}): {}", shell, e),
-                },
-            )
-            .await;
-            return;
-        }
-    };
+    let mut child = pair
+        .slave
+        .spawn_command(cmd)
+        .map_err(|e| format!("启动终端进程失败 ({}): {}", shell, e))?;
     drop(pair.slave);
 
     let mut reader = match pair.master.try_clone_reader() {
         Ok(r) => r,
         Err(e) => {
             let _ = child.kill();
-            let _ = send_json(
-                &mut ws_tx,
-                &ServerMsg::Error {
-                    message: format!("绑定 PTY 读取流失败: {}", e),
-                },
-            )
-            .await;
-            return;
+            return Err(format!("绑定 PTY 读取流失败: {}", e));
         }
     };
 
-    let mut writer = match pair.master.take_writer() {
+    let writer = match pair.master.take_writer() {
         Ok(w) => w,
         Err(e) => {
             let _ = child.kill();
-            let _ = send_json(
-                &mut ws_tx,
-                &ServerMsg::Error {
-                    message: format!("绑定 PTY 写入流失败: {}", e),
-                },
-            )
-            .await;
-            return;
+            return Err(format!("绑定 PTY 写入流失败: {}", e));
         }
     };
 
-    let (out_tx, mut out_rx) = mpsc::channel::<ServerMsg>(128);
-
-    // Blocking reader thread -> mpsc channel
-    let read_tx = out_tx.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => {
-                    let _ = read_tx.blocking_send(ServerMsg::Exit {
-                        message: "终端会话已结束".to_string(),
-                    });
+                    let _ = event_tx.blocking_send(PtyEvent::Exit("终端会话已结束".to_string()));
                     break;
                 }
                 Ok(n) => {
                     let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
-                    if read_tx
-                        .blocking_send(ServerMsg::Output { data: chunk })
-                        .is_err()
-                    {
+                    if event_tx.blocking_send(PtyEvent::Output(chunk)).is_err() {
                         break;
                     }
                 }
                 Err(_) => {
-                    let _ = read_tx.blocking_send(ServerMsg::Exit {
-                        message: "终端连接已关闭".to_string(),
-                    });
+                    let _ = event_tx.blocking_send(PtyEvent::Exit("终端连接已关闭".to_string()));
                     break;
                 }
             }
         }
     });
 
-    let master = pair.master;
+    Ok(PtySessionHandle {
+        writer: Mutex::new(writer),
+        master: Mutex::new(pair.master),
+        child: Mutex::new(child),
+    })
+}
+
+pub async fn handle_terminal_socket(
+    socket: WebSocket,
+    initial_cwd: Option<String>,
+    cols: u16,
+    rows: u16,
+) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (ev_tx, mut ev_rx) = mpsc::channel::<PtyEvent>(128);
+
+    let pty = match spawn_pty_session(initial_cwd, cols, rows, ev_tx) {
+        Ok(h) => h,
+        Err(msg) => {
+            let _ = send_json(&mut ws_tx, &ServerMsg::Error { message: msg }).await;
+            return;
+        }
+    };
+
+    let (out_tx, mut out_rx) = mpsc::channel::<ServerMsg>(128);
+    let out_tx_ev = out_tx.clone();
+    let forward_ev = tokio::spawn(async move {
+        while let Some(ev) = ev_rx.recv().await {
+            let msg = match ev {
+                PtyEvent::Output(data) => ServerMsg::Output { data },
+                PtyEvent::Exit(message) => ServerMsg::Exit { message },
+            };
+            if out_tx_ev.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
     let write_task = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
             if send_json(&mut ws_tx, &msg).await.is_err() {
@@ -189,19 +238,13 @@ pub async fn handle_terminal_socket(socket: WebSocket, initial_cwd: Option<Strin
                 if let Ok(parsed) = serde_json::from_str::<ClientMsg>(&txt) {
                     match parsed {
                         ClientMsg::Input { data } => {
-                            if let Err(e) = writer.write_all(data.as_bytes()) {
-                                warn!("PTY write failed: {}", e);
+                            if let Err(e) = pty.write_input(&data) {
+                                warn!("{}", e);
                                 break;
                             }
-                            let _ = writer.flush();
                         }
                         ClientMsg::Resize { cols, rows } => {
-                            let _ = master.resize(PtySize {
-                                rows: rows.clamp(5, 200),
-                                cols: cols.clamp(10, 400),
-                                pixel_width: 0,
-                                pixel_height: 0,
-                            });
+                            pty.resize(cols, rows);
                         }
                         ClientMsg::Ping => {
                             let _ = out_tx.send(ServerMsg::Pong).await;
@@ -214,12 +257,12 @@ pub async fn handle_terminal_socket(socket: WebSocket, initial_cwd: Option<Strin
         }
     }
 
-    let _ = child.kill();
-    let _ = child.wait();
+    pty.kill();
+    forward_ev.abort();
     write_task.abort();
 }
 
-async fn send_json(
+pub async fn send_json(
     ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
     msg: &ServerMsg,
 ) -> Result<(), axum::Error> {

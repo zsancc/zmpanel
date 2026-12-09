@@ -1933,6 +1933,508 @@ async fn test_panel_native_https_modes_bind_domain_and_cert_delete_guard() {
     assert!(!state.tls.is_active());
 }
 
+#[tokio::test]
+async fn test_dual_role_cluster_tunnel_proxy_monitor_only_and_remote_terminal() {
+    use futures_util::{SinkExt, StreamExt};
+
+    // 1. Start Master with native self-signed HTTPS on an ephemeral local port
+    let (master_state, _m_dir) = make_test_state();
+    master_state
+        .tls
+        .apply_config(
+            &master_state.db,
+            &master_state.config_snapshot().data_dir,
+            zmpanel_core::PanelTlsConfig {
+                enabled: true,
+                mode: "self_signed".to_string(),
+                ssl_cert_id: None,
+                self_signed_hosts: vec!["127.0.0.1".to_string()],
+                force_https: true,
+                bind_domain: String::new(),
+                hsts: false,
+            },
+            None,
+            None,
+            true,
+        )
+        .expect("enable master self-signed tls");
+
+    let master_app = routes::build_app(master_state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let master_addr = listener.local_addr().unwrap();
+    let srv_handle = tokio::spawn(zmpanel_server::panel_tls::serve_with_dynamic_tls(
+        listener,
+        master_app.clone(),
+        master_state.clone(),
+    ));
+
+    // Login to Master
+    let login_resp = master_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username": "admin", "password": "TestPass123!"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let master_token = read_json(login_resp).await["data"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let auth_hdr = format!("Bearer {}", master_token);
+
+    // 2. Register Node A (dual-role full panel) and Node B (monitor_only) on Master
+    let create_a = master_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/cluster/nodes")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::from(
+                    json!({"name": "hk-prod-01", "group_name": "香港生产"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_a.status(), StatusCode::OK);
+    let create_a_json = read_json(create_a).await;
+    let node_a_id = create_a_json["data"]["node"]["id"].as_str().unwrap().to_string();
+    let node_a_token = create_a_json["data"]["node_token"].as_str().unwrap().to_string();
+
+    let create_b = master_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/cluster/nodes")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::from(
+                    json!({"name": "core-db-readonly", "group_name": "核心机房"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_b.status(), StatusCode::OK);
+    let create_b_json = read_json(create_b).await;
+    let node_b_id = create_b_json["data"]["node"]["id"].as_str().unwrap().to_string();
+    let node_b_token = create_b_json["data"]["node_token"].as_str().unwrap().to_string();
+
+    let master_ws_base = format!("wss://127.0.0.1:{}/api/agent/ws", master_addr.port());
+
+    // 3. Node A is a full standalone panel that hot-links to self-signed HTTPS Master via PUT /api/cluster/link
+    let (node_a_state, _a_dir) = make_test_state();
+    let node_a_app = routes::build_app(node_a_state.clone());
+    let login_a = node_a_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username": "admin", "password": "TestPass123!"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let token_a = read_json(login_a).await["data"]["token"].as_str().unwrap().to_string();
+
+    let save_link = node_a_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/zm_secret/api/cluster/link")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", token_a))
+                .body(Body::from(
+                    json!({
+                        "enabled": true,
+                        "master_url": master_ws_base,
+                        "backup_master_url": "",
+                        "node_id": node_a_id,
+                        "node_token": node_a_token,
+                        "public_panel_url": "https://p2.jiojio.vip:5520/entry_a",
+                        "access_scope": "full",
+                        "allow_insecure_tls": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_link.status(), StatusCode::OK);
+
+    // 4. Node B connects in `monitor_only` permission mode
+    let (node_b_state, _b_dir) = make_test_state();
+    let node_b_ws_url = format!("{}?node_id={}&token={}", master_ws_base, node_b_id, node_b_token);
+    let node_b_task = tokio::spawn(zmpanel_server::cluster::run_agent_once_with_state(
+        node_b_state.clone(),
+        node_b_id.clone(),
+        node_b_ws_url,
+        "https://db.jiojio.vip:5520/entry_b".to_string(),
+        "monitor_only".to_string(),
+        true,
+    ));
+
+    // Wait for both nodes to appear online on Master
+    for _ in 0..40 {
+        if master_state.cluster.is_online(&node_a_id) && master_state.cluster.is_online(&node_b_id) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(master_state.cluster.is_online(&node_a_id), "Node A should connect to self-signed wss Master");
+    assert!(master_state.cluster.is_online(&node_b_id), "Node B should connect to self-signed wss Master");
+
+    // Allow Hello message to update DB metadata
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    // 5. Verify /api/nodes includes panel_url, group_name & access_scope
+    let nodes_resp = master_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/zm_secret/api/nodes")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(nodes_resp.status(), StatusCode::OK);
+    let nodes_json = read_json(nodes_resp).await;
+    let arr = nodes_json["data"].as_array().unwrap();
+    let na = arr.iter().find(|n| n["id"] == node_a_id).unwrap();
+    assert_eq!(na["panel_url"], "https://p2.jiojio.vip:5520/entry_a");
+    assert_eq!(na["group_name"], "香港生产");
+    assert_eq!(na["access_scope"], "full");
+    let nb = arr.iter().find(|n| n["id"] == node_b_id).unwrap();
+    assert_eq!(nb["access_scope"], "monitor_only");
+
+    // 6. Master -> Node A transparent HTTP API tunneling (create & read a website strictly on Node A)
+    let create_site_remote = master_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/websites")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .header("x-target-node", &node_a_id)
+                .body(Body::from(
+                    json!({
+                        "name": "remote-static-site",
+                        "kind": "static",
+                        "domains": ["remote.example.com"],
+                        "root_dir": _a_dir.path().to_string_lossy()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_site_remote.status(), StatusCode::OK);
+
+    // Master local DB must still have 0 websites, while Node A has 1!
+    assert_eq!(master_state.db.list_websites().unwrap().len(), 0);
+    assert_eq!(node_a_state.db.list_websites().unwrap().len(), 1);
+
+    let list_site_remote = master_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/zm_secret/api/websites")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .header("x-target-node", &node_a_id)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_site_remote.status(), StatusCode::OK);
+    let list_remote_json = read_json(list_site_remote).await;
+    assert_eq!(list_remote_json["data"].as_array().unwrap().len(), 1);
+    assert_eq!(list_remote_json["data"][0]["name"], "remote-static-site");
+
+    // Unauthenticated request with X-Target-Node must be rejected with 401
+    let unauth_remote = master_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/zm_secret/api/websites")
+                .header("x-target-node", &node_a_id)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_remote.status(), StatusCode::UNAUTHORIZED);
+
+    // 7. Node B `monitor_only` local enforcement: allows read-only GET, rejects writes & sensitive file reads
+    let b_get_ok = master_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/zm_secret/api/websites")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .header("x-target-node", &node_b_id)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b_get_ok.status(), StatusCode::OK);
+
+    let b_write_denied = master_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/websites")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .header("x-target-node", &node_b_id)
+                .body(Body::from(
+                    json!({
+                        "name": "blocked-site",
+                        "kind": "static",
+                        "domains": ["blocked.example.com"],
+                        "root_dir": _b_dir.path().to_string_lossy()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b_write_denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(node_b_state.db.list_websites().unwrap().len(), 0);
+
+    let b_file_read_denied = master_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/zm_secret/api/files/content?path=/etc/passwd")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .header("x-target-node", &node_b_id)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b_file_read_denied.status(), StatusCode::FORBIDDEN);
+
+    // Batch exec on monitor_only Node B must also be rejected locally
+    let b_exec = master_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/cluster/batch/exec")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::from(
+                    json!({"node_ids": [node_b_id], "command": "echo hi"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b_exec.status(), StatusCode::OK);
+    let b_exec_json = read_json(b_exec).await;
+    assert_eq!(b_exec_json["data"]["results"][0]["success"], false);
+
+    // 8. Remote PTY WebSocket terminal over Master -> Node A reverse tunnel
+    let term_url = format!(
+        "wss://127.0.0.1:{}/zm_secret/api/terminal/ws?token={}&node_id={}&cols=80&rows=24",
+        master_addr.port(),
+        master_token,
+        node_a_id
+    );
+    #[derive(Debug)]
+    struct TestAcceptAnyCert;
+    impl rustls::client::danger::ServerCertVerifier for TestAcceptAnyCert {
+        fn verify_server_cert(
+            &self,
+            _: &rustls_pki_types::CertificateDer<'_>,
+            _: &[rustls_pki_types::CertificateDer<'_>],
+            _: &rustls_pki_types::ServerName<'_>,
+            _: &[u8],
+            _: rustls_pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            m: &[u8],
+            c: &rustls_pki_types::CertificateDer<'_>,
+            d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(
+                m,
+                c,
+                d,
+                &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            )
+        }
+        fn verify_tls13_signature(
+            &self,
+            m: &[u8],
+            c: &rustls_pki_types::CertificateDer<'_>,
+            d: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(
+                m,
+                c,
+                d,
+                &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            )
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            rustls::crypto::ring::default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+    let client_cfg = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(std::sync::Arc::new(TestAcceptAnyCert))
+        .with_no_client_auth();
+    let connector = tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(client_cfg));
+    let (mut term_ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+        &term_url,
+        None,
+        false,
+        Some(connector),
+    )
+    .await
+    .expect("connect remote terminal ws");
+
+    let mut collected = String::new();
+    let mut frames_log: Vec<String> = Vec::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut sent_cmd = false;
+    while tokio::time::Instant::now() < deadline {
+        if !sent_cmd && (!collected.is_empty() || frames_log.len() >= 1) {
+            let _ = term_ws
+                .send(tokio_tungstenite::tungstenite::Message::Text(
+                    json!({"type": "input", "data": "echo ZMPANEL_TUNNEL_TERM_OK\r\n"})
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            sent_cmd = true;
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(4), term_ws.next()).await {
+            Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) => {
+                frames_log.push(txt.to_string());
+                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                    if let Some(d) = v["data"].as_str() {
+                        collected.push_str(d);
+                    }
+                    if let Some(m) = v["message"].as_str() {
+                        collected.push_str(m);
+                    }
+                }
+                if collected.contains("ZMPANEL_TUNNEL_TERM_OK") {
+                    break;
+                }
+            }
+            Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(_))))
+            | Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Pong(_)))) => continue,
+            Ok(other) => {
+                frames_log.push(format!("NON_TEXT:{:?}", other));
+                break;
+            }
+            Err(_) => {
+                if !sent_cmd {
+                    let _ = term_ws
+                        .send(tokio_tungstenite::tungstenite::Message::Text(
+                            json!({"type": "input", "data": "echo ZMPANEL_TUNNEL_TERM_OK\r\n"})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                    sent_cmd = true;
+                    continue;
+                }
+                frames_log.push("TIMEOUT".to_string());
+                break;
+            }
+        }
+    }
+    assert!(
+        collected.contains("ZMPANEL_TUNNEL_TERM_OK"),
+        "Remote PTY terminal did not echo expected marker. collected={:?}, frames={:?}",
+        collected,
+        frames_log
+    );
+    let _ = term_ws.close(None).await;
+
+    // 9. Update Node A metadata via PUT /api/cluster/nodes/{id}
+    let upd_resp = master_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/zm_secret/api/cluster/nodes/{}", node_a_id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::from(
+                    json!({
+                        "name": "hk-prod-renamed",
+                        "group_name": "亚太主力",
+                        "panel_url": "https://hk1.jiojio.vip:5520/entry_a"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upd_resp.status(), StatusCode::OK);
+    let upd_json = read_json(upd_resp).await;
+    assert_eq!(upd_json["data"]["name"], "hk-prod-renamed");
+    assert_eq!(upd_json["data"]["group_name"], "亚太主力");
+    assert_eq!(upd_json["data"]["panel_url"], "https://hk1.jiojio.vip:5520/entry_a");
+
+    // Clean up background tasks
+    let _ = node_a_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/zm_secret/api/cluster/link")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {}", token_a))
+                .body(Body::from(json!({"enabled": false}).to_string()))
+                .unwrap(),
+        )
+        .await;
+    node_b_task.abort();
+    srv_handle.abort();
+}
+
 
 
 

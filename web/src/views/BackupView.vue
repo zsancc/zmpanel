@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { Download, HardDriveUpload, Plus, RefreshCw, RotateCcw, Server, Trash2 } from 'lucide-vue-next'
-import { apiRequest, apiUrl, formatBytes, formatTimestamp, getStoredToken } from '@/api/client'
+import { apiRequest, apiUrl, formatBytes, formatTimestamp, nodeFetchHeaders } from '@/api/client'
 
 interface BackupItem {
   id: string
@@ -119,9 +119,9 @@ async function restoreBackup(b: BackupItem) {
 }
 
 function downloadBackup(b: BackupItem) {
-  const token = getStoredToken()
-  fetch(apiUrl(`/backups/${b.id}/download`), {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  const path = `/backups/${b.id}/download`
+  fetch(apiUrl(path), {
+    headers: nodeFetchHeaders(path),
     credentials: 'include',
   })
     .then((r) => {

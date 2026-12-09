@@ -144,14 +144,22 @@ pub struct AuditLogItem {
 pub struct NodeSummary {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub group_name: String,
     pub mode: String,
     pub status: String,
     pub os_name: String,
     pub arch: String,
+    #[serde(default)]
+    pub version: String,
     pub cpu_usage: f32,
     pub mem_used_pct: f32,
     pub last_seen: i64,
     pub is_local: bool,
+    #[serde(default)]
+    pub panel_url: String,
+    #[serde(default)]
+    pub access_scope: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -624,6 +632,66 @@ pub struct ClusterNodeRecord {
     pub net_tx_month: u64,
     pub last_seen: i64,
     pub created_at: i64,
+    /// Optional direct standalone panel URL for quick open (e.g. `https://p2.example.com:5520/entry`)
+    #[serde(default)]
+    pub panel_url: String,
+    /// Local-enforced permission scope granted to Master: `full` | `monitor_only`
+    #[serde(default)]
+    pub access_scope: String,
+}
+
+fn default_access_scope() -> String {
+    "full".to_string()
+}
+
+/// Configuration for a full standalone/master panel to also connect outbound to an upstream Master
+/// as a managed node (while keeping its own independent Web UI & HTTPS intact).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterLinkConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Primary Master reverse WS URL, e.g. `wss://p1.example.com:5520/api/agent/ws`
+    #[serde(default)]
+    pub master_url: String,
+    /// Optional backup Master reverse WS URL for automatic HA failover
+    #[serde(default)]
+    pub backup_master_url: String,
+    #[serde(default)]
+    pub node_id: String,
+    #[serde(default)]
+    pub node_token: String,
+    /// Optional public URL of THIS panel advertised to Master for "Direct Open" shortcut
+    #[serde(default)]
+    pub public_panel_url: String,
+    /// Local-enforced permission scope granted to Master: `full` | `monitor_only`
+    #[serde(default = "default_access_scope")]
+    pub access_scope: String,
+    /// Allow TLS connection to a Master using a self-signed HTTPS certificate
+    #[serde(default)]
+    pub allow_insecure_tls: bool,
+}
+
+impl Default for ClusterLinkConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            master_url: String::new(),
+            backup_master_url: String::new(),
+            node_id: String::new(),
+            node_token: String::new(),
+            public_panel_url: String::new(),
+            access_scope: default_access_scope(),
+            allow_insecure_tls: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterLinkStatus {
+    pub config: ClusterLinkConfig,
+    pub connected: bool,
+    pub active_master_url: String,
+    pub last_error: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -790,6 +858,10 @@ pub enum AgentToMasterMsg {
         arch: String,
         version: String,
         mem_total_bytes: u64,
+        #[serde(default)]
+        panel_url: String,
+        #[serde(default)]
+        access_scope: String,
     },
     Heartbeat {
         node_id: String,
@@ -815,6 +887,20 @@ pub enum AgentToMasterMsg {
         archive_sha256: Option<String>,
         archive_name: Option<String>,
         archive_summary: Option<String>,
+    },
+    /// Tunneled HTTP response back to Master for full remote node management
+    ProxyHttpResp {
+        request_id: String,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body_b64: String,
+    },
+    /// Tunneled remote PTY terminal output/lifecycle event
+    TerminalEvent {
+        session_id: String,
+        /// `output` | `error` | `exit`
+        event_type: String,
+        data: String,
     },
 }
 
@@ -857,6 +943,41 @@ pub enum MasterToAgentMsg {
         download_url: String,
         sha256: String,
         target_version: String,
+    },
+    /// Tunneled HTTP API request executed against the node's local Axum router in-memory
+    ProxyHttpReq {
+        request_id: String,
+        method: String,
+        path_and_query: String,
+        headers: Vec<(String, String)>,
+        body_b64: String,
+        #[serde(default)]
+        actor: String,
+        #[serde(default)]
+        client_ip: String,
+    },
+    /// Open an interactive PTY shell over the reverse tunnel
+    TerminalOpen {
+        session_id: String,
+        cwd: Option<String>,
+        cols: u16,
+        rows: u16,
+        #[serde(default)]
+        actor: String,
+        #[serde(default)]
+        client_ip: String,
+    },
+    TerminalInput {
+        session_id: String,
+        data: String,
+    },
+    TerminalResize {
+        session_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    TerminalClose {
+        session_id: String,
     },
 }
 

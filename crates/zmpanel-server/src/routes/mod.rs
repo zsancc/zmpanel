@@ -15,15 +15,19 @@ pub mod websites;
 
 use axum::{
     Router,
-    extract::{DefaultBodyLimit, Request, State},
-    http::{StatusCode, Uri, header},
+    body::Body,
+    extract::{ConnectInfo, DefaultBodyLimit, Request, State},
+    http::{HeaderName, HeaderValue, StatusCode, Uri, header},
     response::{IntoResponse, Response},
     routing::{delete, get, post, put},
 };
+use std::net::SocketAddr;
 use tower::ServiceExt;
 use tower_http::trace::TraceLayer;
 
 use crate::assets;
+use crate::auth as auth_util;
+use crate::cluster::MAX_TUNNEL_HTTP_BYTES;
 use crate::panel_tls::{self, RequestIsHttps};
 use crate::state::AppState;
 
@@ -35,7 +39,7 @@ pub fn build_app(state: AppState) -> Router {
         .layer(TraceLayer::new_for_http())
 }
 
-fn build_inner_router(state: AppState) -> Router {
+pub fn build_inner_router(state: AppState) -> Router {
     let api = Router::new()
         // Public auth endpoints (still behind security entry)
         .route("/auth/login", post(auth::login))
@@ -202,7 +206,14 @@ fn build_inner_router(state: AppState) -> Router {
             "/cluster/nodes",
             get(cluster::list_nodes).post(cluster::create_node),
         )
-        .route("/cluster/nodes/{id}", delete(cluster::delete_node))
+        .route(
+            "/cluster/nodes/{id}",
+            put(cluster::update_node).delete(cluster::delete_node),
+        )
+        .route(
+            "/cluster/link",
+            get(cluster::get_cluster_link).put(cluster::save_cluster_link),
+        )
         .route(
             "/cluster/nodes/{id}/pull-backup",
             post(cluster::pull_node_backup),
@@ -306,16 +317,183 @@ async fn entry_dispatcher(
         }
     }
 
+    // Transparent Master -> Target Node HTTP API tunneling when `X-Target-Node` header or `_node` query is set.
+    if let Some(target_node) = extract_target_node_id(&req)
+        && should_proxy_api_to_node(req.uri().path())
+    {
+        let mut resp = handle_tunneled_api_request(&state, &target_node, req).await;
+        if is_https && tls_cfg.enabled && tls_cfg.hsts && tls_cfg.mode != "self_signed" {
+            resp.headers_mut().insert(
+                header::STRICT_TRANSPORT_SECURITY,
+                HeaderValue::from_static("max-age=15552000; includeSubDomains"),
+            );
+        }
+        return resp;
+    }
+
     match inner.oneshot(req).await {
         Ok(mut resp) => {
             if is_https && tls_cfg.enabled && tls_cfg.hsts && tls_cfg.mode != "self_signed" {
                 resp.headers_mut().insert(
                     header::STRICT_TRANSPORT_SECURITY,
-                    axum::http::HeaderValue::from_static("max-age=15552000; includeSubDomains"),
+                    HeaderValue::from_static("max-age=15552000; includeSubDomains"),
                 );
             }
             resp
         }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response(),
+    }
+}
+
+fn extract_target_node_id(req: &Request) -> Option<String> {
+    if let Some(val) = req.headers().get("x-target-node").and_then(|v| v.to_str().ok()) {
+        let t = val.trim();
+        if !t.is_empty() && t != "local" {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(q) = req.uri().query() {
+        for pair in q.split('&') {
+            if let Some(v) = pair.strip_prefix("_node=") {
+                let decoded = v.trim();
+                if !decoded.is_empty() && decoded != "local" {
+                    return Some(decoded.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn should_proxy_api_to_node(path: &str) -> bool {
+    if !path.starts_with("/api/") {
+        return false;
+    }
+    let master_only_prefixes = [
+        "/api/auth/",
+        "/api/nodes",
+        "/api/cluster/",
+        "/api/agent/",
+        "/api/settings/security",
+        "/api/settings/tls",
+        "/api/terminal/ws",
+    ];
+    !master_only_prefixes
+        .iter()
+        .any(|p| path == *p || path.starts_with(p))
+}
+
+fn strip_node_query_param(uri: &Uri) -> String {
+    let path = uri.path();
+    let Some(q) = uri.query() else {
+        return path.to_string();
+    };
+    let kept: Vec<&str> = q
+        .split('&')
+        .filter(|pair| !pair.is_empty() && !pair.starts_with("_node="))
+        .collect();
+    if kept.is_empty() {
+        path.to_string()
+    } else {
+        format!("{}?{}", path, kept.join("&"))
+    }
+}
+
+fn json_error_response(status: StatusCode, msg: impl Into<String>) -> Response {
+    let env = zmpanel_core::ApiResponse::<()>::fail(status.as_u16(), msg);
+    let body = serde_json::to_vec(&env).unwrap_or_default();
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+async fn handle_tunneled_api_request(
+    state: &AppState,
+    target_node: &str,
+    req: Request,
+) -> Response {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+    let client_ip = auth_util::extract_real_client_ip(peer, req.headers());
+    let raw_token = auth_util::extract_token_from_headers(req.headers());
+    let Some(token) = raw_token else {
+        return json_error_response(StatusCode::UNAUTHORIZED, "未授权或登录已过期");
+    };
+    let auth_user = match auth_util::authenticate_token(state, &token, client_ip) {
+        Ok(u) => u,
+        Err(err) => return json_error_response(StatusCode::UNAUTHORIZED, err.to_string()),
+    };
+
+    let method = req.method().as_str().to_string();
+    let path_and_query = strip_node_query_param(req.uri());
+
+    // Forward only safe content headers; never forward Master's Authorization/Cookie credentials to nodes
+    let mut fwd_headers = Vec::new();
+    for (k, v) in req.headers() {
+        let lower = k.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "content-type" | "accept" | "range" | "user-agent"
+        ) && let Ok(val) = v.to_str()
+        {
+            fwd_headers.push((lower, val.to_string()));
+        }
+    }
+
+    let body_bytes = match axum::body::to_bytes(req.into_body(), MAX_TUNNEL_HTTP_BYTES).await {
+        Ok(b) => b.to_vec(),
+        Err(_) => {
+            return json_error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "单次隧道请求体超过 {} MB 上限，请点击节点「独立直连 ↗」直传大文件",
+                    MAX_TUNNEL_HTTP_BYTES / (1024 * 1024)
+                ),
+            );
+        }
+    };
+
+    match state
+        .cluster
+        .proxy_http_request(
+            target_node,
+            method,
+            path_and_query,
+            fwd_headers,
+            body_bytes,
+            auth_user.user.username,
+            auth_user.client_ip,
+            60,
+        )
+        .await
+    {
+        Ok(proxied) => {
+            let status = StatusCode::from_u16(proxied.status).unwrap_or(StatusCode::BAD_GATEWAY);
+            let mut builder = Response::builder().status(status);
+            for (k, v) in proxied.headers {
+                if let (Ok(hn), Ok(hv)) = (
+                    HeaderName::from_bytes(k.as_bytes()),
+                    HeaderValue::from_str(&v),
+                ) {
+                    builder = builder.header(hn, hv);
+                }
+            }
+            builder
+                .body(Body::from(proxied.body))
+                .unwrap_or_else(|_| json_error_response(StatusCode::BAD_GATEWAY, "构造隧道响应失败"))
+        }
+        Err(err) => {
+            let status = match err {
+                zmpanel_core::AppError::NotFound(_) => StatusCode::BAD_GATEWAY,
+                zmpanel_core::AppError::BadRequest(_) => StatusCode::BAD_REQUEST,
+                zmpanel_core::AppError::Forbidden(_) => StatusCode::FORBIDDEN,
+                _ => StatusCode::BAD_GATEWAY,
+            };
+            json_error_response(status, err.to_string())
+        }
     }
 }
