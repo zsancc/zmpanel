@@ -1,5 +1,5 @@
 use axum::{
-    Json,
+    Extension, Json,
     extract::State,
     http::{HeaderMap, HeaderValue, header},
     response::IntoResponse,
@@ -13,6 +13,7 @@ use crate::auth::{
     generate_totp_secret, hash_password, sha256_hex, verify_password, verify_totp_code,
 };
 use crate::error::ServerResult;
+use crate::panel_tls::RequestIsHttps;
 use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
@@ -33,6 +34,7 @@ pub struct AuthStatusResponse {
     pub version: String,
     pub mode: String,
     pub requires_totp_hint: bool,
+    pub https_active: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -63,12 +65,25 @@ pub async fn auth_status(State(state): State<AppState>) -> ServerResult<Json<Api
         version: env!("CARGO_PKG_VERSION").to_string(),
         mode: format!("{:?}", cfg.mode).to_lowercase(),
         requires_totp_hint: false,
+        https_active: state.tls.is_active(),
     })))
+}
+
+fn is_secure_transport(ext: Option<Extension<RequestIsHttps>>, headers: &HeaderMap) -> bool {
+    if ext.map(|e| e.0.0).unwrap_or(false) {
+        return true;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
 }
 
 pub async fn login(
     State(state): State<AppState>,
     ClientIp(ip): ClientIp,
+    is_https_ext: Option<Extension<RequestIsHttps>>,
     headers: HeaderMap,
     Json(payload): Json<LoginRequest>,
 ) -> ServerResult<impl IntoResponse> {
@@ -140,10 +155,16 @@ pub async fn login(
         mode: format!("{:?}", cfg.mode).to_lowercase(),
     };
 
+    let secure_attr = if is_secure_transport(is_https_ext, &headers) {
+        "; Secure"
+    } else {
+        ""
+    };
     let cookie = format!(
-        "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}",
+        "{}={}; Path=/; HttpOnly; SameSite=Lax{}; Max-Age={}",
         SESSION_COOKIE_NAME,
         raw_token,
+        secure_attr,
         cfg.session_ttl_hours * 3600
     );
     let mut resp_headers = HeaderMap::new();
@@ -162,6 +183,8 @@ pub async fn login(
 
 pub async fn logout(
     State(state): State<AppState>,
+    is_https_ext: Option<Extension<RequestIsHttps>>,
+    headers: HeaderMap,
     auth: AuthUser,
 ) -> ServerResult<impl IntoResponse> {
     state.db.delete_session(&auth.token_hash)?;
@@ -173,10 +196,12 @@ pub async fn logout(
         "退出登录",
     );
     let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(
-        header::SET_COOKIE,
-        HeaderValue::from_static("zmpanel_sid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"),
-    );
+    let clear_cookie = if is_secure_transport(is_https_ext, &headers) {
+        "zmpanel_sid=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0"
+    } else {
+        "zmpanel_sid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"
+    };
+    resp_headers.insert(header::SET_COOKIE, HeaderValue::from_static(clear_cookie));
     Ok((resp_headers, Json(ApiResponse::success(true))))
 }
 
