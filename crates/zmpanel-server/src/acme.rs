@@ -1334,6 +1334,7 @@ pub fn run_auto_renew_cycle(state: &AppState) {
     };
     let now = Utc::now().timestamp();
     let data_dir = state.config_snapshot().data_dir;
+    let mut any_renewed = false;
 
     for mut cert in certs {
         if !cert.auto_renew {
@@ -1350,6 +1351,7 @@ pub fn run_auto_renew_cycle(state: &AppState) {
         let creds = state.db.get_ssl_cert_credentials(&cert.id).ok().flatten();
         match issue_or_renew_acme_cert(&data_dir, &mut cert, creds.as_deref()) {
             Ok(msg) => {
+                any_renewed = true;
                 let _ = state.db.upsert_ssl_cert(&cert, None);
                 let _ = state.db.write_audit(
                     "acme_renewer",
@@ -1367,6 +1369,10 @@ pub fn run_auto_renew_cycle(state: &AppState) {
                 warn!("ACME auto-renew failed for {}: {}", cert.name, err);
             }
         }
+    }
+
+    if any_renewed {
+        let _ = crate::websites::reconcile_all_nginx_configs(state);
     }
 }
 

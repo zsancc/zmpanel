@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use zmpanel_core::{AppError, SslCertificate, WebsiteKind, WebsiteRecord};
+use zmpanel_core::{AppError, NginxSecurityConfig, SslCertificate, WebsiteKind, WebsiteRecord};
 
 use crate::docker::split_command_args;
 use crate::files;
 use crate::state::AppState;
+use crate::store;
 
 struct ManagedProc {
     child: OptionalChild,
@@ -319,6 +320,18 @@ impl ProcessSupervisor {
 
 pub fn spawn_website_supervisor(state: AppState) {
     tokio::spawn(async move {
+        // Ensure Nginx global http_security.conf, server_waf.conf, managed site configs,
+        // and /etc/nginx/.../00-zmpanel.conf bridge are reconciled immediately on startup/upgrade.
+        {
+            let st_ng = state.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(err) = reconcile_all_nginx_configs(&st_ng) {
+                    tracing::warn!("Startup Nginx config reconciliation warning: {}", err);
+                }
+            })
+            .await;
+        }
+
         // Bootstrap desired running websites shortly after startup, then monitor every 5s
         tokio::time::sleep(Duration::from_millis(500)).await;
         loop {
@@ -370,6 +383,40 @@ pub fn read_site_logs(logs_dir: &Path, site_id: &str, max_lines: usize) -> Resul
     }
 }
 
+pub fn parse_nginx_version(version_text: &str) -> Option<(u32, u32, u32)> {
+    let idx = version_text.find('/')?;
+    let ver_part = &version_text[idx + 1..];
+    let clean: String = ver_part
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let mut nums = clean.split('.').filter_map(|s| s.parse::<u32>().ok());
+    let major = nums.next()?;
+    let minor = nums.next().unwrap_or(0);
+    let patch = nums.next().unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+pub fn system_nginx_supports_http2_directive() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = Command::new("nginx").arg("-v").output() {
+            let txt = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if let Some(ver) = parse_nginx_version(&txt) {
+                return ver >= (1, 25, 1);
+            }
+        }
+    }
+    // Default to universally compatible `listen 443 ssl http2;` when Nginx version is unknown
+    // (because `http2 on;` is a fatal `[emerg]` on Debian 11/12 & Ubuntu 22.04 Nginx < 1.25.1,
+    // and `reconcile_all_nginx_configs` upgrades to `http2 on;` once Nginx >= 1.25.1 is detected).
+    false
+}
+
 pub fn generate_nginx_config(site: &WebsiteRecord, ssl_cert: Option<&SslCertificate>) -> String {
     generate_nginx_config_with_dirs(site, ssl_cert, None)
 }
@@ -378,6 +425,20 @@ pub fn generate_nginx_config_with_dirs(
     site: &WebsiteRecord,
     ssl_cert: Option<&SslCertificate>,
     data_dir: Option<&Path>,
+) -> String {
+    generate_nginx_config_full(
+        site,
+        ssl_cert,
+        data_dir,
+        system_nginx_supports_http2_directive(),
+    )
+}
+
+pub fn generate_nginx_config_full(
+    site: &WebsiteRecord,
+    ssl_cert: Option<&SslCertificate>,
+    data_dir: Option<&Path>,
+    modern_http2_directive: bool,
 ) -> String {
     if let Some(ref custom) = site.custom_nginx
         && !custom.trim().is_empty()
@@ -392,6 +453,13 @@ pub fn generate_nginx_config_with_dirs(
     };
 
     let mut common_snippets = String::new();
+    if let Some(mb) = site.client_max_body_mb.filter(|&v| v > 0) {
+        common_snippets.push_str(&format!(
+            "    client_max_body_size {}m;\n\n",
+            mb.clamp(1, 4096)
+        ));
+    }
+
     if let Some(dd) = data_dir {
         let ng_log_dir = dd.join("logs").join("nginx");
         let _ = fs::create_dir_all(&ng_log_dir);
@@ -406,13 +474,19 @@ pub fn generate_nginx_config_with_dirs(
             "    location ^~ /.well-known/acme-challenge/ {{\n        root {};\n        default_type \"text/plain\";\n        allow all;\n    }}\n\n",
             acme_root
         ));
-        let waf_file = dd.join("nginx").join("server_waf.conf");
-        if waf_file.is_file() {
-            common_snippets.push_str(&format!(
-                "    include {};\n\n",
-                files::normalize_display_path(&waf_file)
-            ));
+        let nginx_dir = dd.join("nginx");
+        let _ = fs::create_dir_all(&nginx_dir);
+        let waf_file = nginx_dir.join("server_waf.conf");
+        if !waf_file.is_file() {
+            let _ = fs::write(
+                &waf_file,
+                store::render_nginx_server_waf_conf(&NginxSecurityConfig::default()),
+            );
         }
+        common_snippets.push_str(&format!(
+            "    include {};\n\n",
+            files::normalize_display_path(&waf_file)
+        ));
     }
 
     let location_block = match site.kind {
@@ -466,10 +540,16 @@ pub fn generate_nginx_config_with_dirs(
                 "server {{\n    listen 80;\n    listen [::]:80;\n    server_name {server_names};\n{acme_http_loc}\n}}\n\n"
             ));
         }
+        let listen_https = if modern_http2_directive {
+            "    listen 443 ssl;\n    listen [::]:443 ssl;\n    http2 on;"
+        } else {
+            "    listen 443 ssl http2;\n    listen [::]:443 ssl http2;"
+        };
         out.push_str(&format!(
-            "# Managed by zmpanel ({kind} site: {name})\nserver {{\n    listen 443 ssl http2;\n    listen [::]:443 ssl http2;\n    server_name {server_names};\n\n    ssl_certificate {cert_path};\n    ssl_certificate_key {key_path};\n    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_ciphers HIGH:!aNULL:!MD5;\n\n{location_block}\n}}\n",
+            "# Managed by zmpanel ({kind} site: {name})\nserver {{\n{listen_https}\n    server_name {server_names};\n\n    ssl_certificate {cert_path};\n    ssl_certificate_key {key_path};\n    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_ciphers HIGH:!aNULL:!MD5;\n\n{location_block}\n}}\n",
             kind = site.kind.as_str(),
             name = site.name,
+            listen_https = listen_https,
             cert_path = cert.cert_path,
             key_path = cert.key_path,
         ));
@@ -483,50 +563,186 @@ pub fn generate_nginx_config_with_dirs(
     }
 }
 
-/// Ensure `/etc/nginx/conf.d/00-zmpanel.conf` (Debian/Ubuntu) or `/etc/nginx/http.d/00-zmpanel.conf` (Alpine)
-/// includes our managed `http_security.conf` and `sites/*.conf`, validate via `nginx -t`, and reload Nginx.
-pub fn sync_and_reload_system_nginx(nginx_dir: &Path) -> Result<(), AppError> {
+/// Inspect `/etc/nginx/nginx.conf`, neutralize conflicting `http`-level `client_max_body_size` (e.g. Alpine `1m`),
+/// ensure an active drop-in include (`conf.d/*.conf` or `http.d/*.conf`) exists in `http {}`, and return that drop-in directory.
+pub fn ensure_system_nginx_main_prepared() -> Result<Option<PathBuf>, AppError> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(None)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let main_conf = Path::new("/etc/nginx/nginx.conf");
+        if !main_conf.is_file() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(main_conf)
+            .map_err(|e| AppError::Forbidden(format!("读取 /etc/nginx/nginx.conf 失败: {}", e)))?;
+
+        let preferred_fallback = if Path::new("/etc/nginx/http.d").is_dir()
+            && !Path::new("/etc/nginx/conf.d").is_dir()
+        {
+            "/etc/nginx/http.d"
+        } else {
+            "/etc/nginx/conf.d"
+        };
+
+        let analysis = store::analyze_and_prepare_nginx_conf(&raw, preferred_fallback);
+        if analysis.modified {
+            let bak = Path::new("/etc/nginx/nginx.conf.zmpanel.bak");
+            if !bak.exists() {
+                let _ = fs::write(bak, &raw);
+            }
+            fs::write(main_conf, &analysis.normalized_content).map_err(|e| {
+                AppError::Forbidden(format!("更新 /etc/nginx/nginx.conf 挂载配置失败: {}", e))
+            })?;
+        }
+
+        let (active_dir, stale_dir) = if analysis.includes_conf_d {
+            (Path::new("/etc/nginx/conf.d"), Path::new("/etc/nginx/http.d"))
+        } else if analysis.includes_http_d {
+            (Path::new("/etc/nginx/http.d"), Path::new("/etc/nginx/conf.d"))
+        } else {
+            (Path::new(preferred_fallback), Path::new(""))
+        };
+
+        if !stale_dir.as_os_str().is_empty() {
+            let stale_bridge = stale_dir.join("00-zmpanel.conf");
+            if stale_bridge.exists() {
+                let _ = fs::remove_file(stale_bridge);
+            }
+        }
+
+        fs::create_dir_all(active_dir).map_err(|e| {
+            AppError::Forbidden(format!("创建 Nginx 挂载目录 {} 失败: {}", active_dir.display(), e))
+        })?;
+        Ok(Some(active_dir.to_path_buf()))
+    }
+}
+
+/// Inspect whether `http_security.conf` exists on disk and whether `/etc/nginx/.../00-zmpanel.conf`
+/// is actually mounted and referencing it.
+pub fn inspect_nginx_bridge_status(nginx_dir: &Path) -> (bool, bool, String) {
+    let http_sec = nginx_dir.join("http_security.conf");
+    let conf_exists = http_sec.is_file();
+    let expected_inc = files::normalize_display_path(&http_sec);
+
+    #[cfg(target_os = "linux")]
+    {
+        let main_conf = Path::new("/etc/nginx/nginx.conf");
+        if main_conf.is_file()
+            && let Ok(raw) = fs::read_to_string(main_conf)
+        {
+            let analysis = store::analyze_and_prepare_nginx_conf(&raw, "/etc/nginx/conf.d");
+            let dropin = if analysis.includes_conf_d {
+                Path::new("/etc/nginx/conf.d")
+            } else if analysis.includes_http_d {
+                Path::new("/etc/nginx/http.d")
+            } else {
+                Path::new("/etc/nginx/conf.d")
+            };
+            let bridge = dropin.join("00-zmpanel.conf");
+            let bridge_path = files::normalize_display_path(&bridge);
+            let mounted = conf_exists
+                && (analysis.includes_conf_d || analysis.includes_http_d || analysis.includes_zmpanel_directly)
+                && fs::read_to_string(&bridge)
+                    .map(|c| c.contains(&expected_inc))
+                    .unwrap_or(false);
+            return (conf_exists, mounted, bridge_path);
+        }
+        (conf_exists, false, "/etc/nginx/conf.d/00-zmpanel.conf".to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = expected_inc;
+        (
+            conf_exists,
+            conf_exists,
+            files::normalize_display_path(&nginx_dir.join("00-zmpanel.conf")),
+        )
+    }
+}
+
+/// Ensure `http_security.conf`, `server_waf.conf`, and `/etc/nginx/{conf.d,http.d}/00-zmpanel.conf` are written
+/// and aligned with files on disk (without reloading Nginx yet).
+pub fn refresh_system_nginx_bridge_only(nginx_dir: &Path) -> Result<(), AppError> {
     let sites_dir = nginx_dir.join("sites");
-    let _ = fs::create_dir_all(&sites_dir);
+    fs::create_dir_all(&sites_dir)
+        .map_err(|e| AppError::Internal(format!("创建 Nginx 站点配置目录失败: {}", e)))?;
     if let Some(data_dir) = nginx_dir.parent() {
-        let _ = fs::create_dir_all(data_dir.join("acme-webroot").join(".well-known").join("acme-challenge"));
+        let _ = fs::create_dir_all(
+            data_dir
+                .join("acme-webroot")
+                .join(".well-known")
+                .join("acme-challenge"),
+        );
         let _ = fs::create_dir_all(data_dir.join("logs").join("nginx"));
     }
 
     #[cfg(target_os = "linux")]
-    {
-        let has_nginx = Command::new("nginx")
-            .arg("-v")
-            .output()
-            .is_ok();
-        if !has_nginx {
-            return Ok(());
-        }
-
-        // Locate system http-level drop-in directory (Alpine uses /etc/nginx/http.d, Debian/Ubuntu uses /etc/nginx/conf.d)
-        let sys_dropin_dir = if Path::new("/etc/nginx/http.d").is_dir() {
-            Some(Path::new("/etc/nginx/http.d"))
-        } else if Path::new("/etc/nginx/conf.d").is_dir() {
-            Some(Path::new("/etc/nginx/conf.d"))
+    let target_dropin = {
+        let has_nginx = Command::new("nginx").arg("-v").output().is_ok();
+        if has_nginx {
+            ensure_system_nginx_main_prepared()?
         } else {
             None
-        };
+        }
+    };
 
-        if let Some(dropin) = sys_dropin_dir {
-            let bridge_file = dropin.join("00-zmpanel.conf");
-            let http_sec = nginx_dir.join("http_security.conf");
-            let mut bridge_content = String::from("# Managed by zmpanel - DO NOT EDIT MANUALLY\n");
-            if http_sec.is_file() {
-                bridge_content.push_str(&format!(
-                    "include {};\n",
-                    files::normalize_display_path(&http_sec)
-                ));
-            }
+    // Guarantee http_security.conf and server_waf.conf always exist on disk (never missing!)
+    let http_sec = nginx_dir.join("http_security.conf");
+    if !http_sec.is_file() {
+        fs::write(
+            &http_sec,
+            store::render_nginx_http_conf(&NginxSecurityConfig::default()),
+        )
+        .map_err(|e| AppError::Forbidden(format!("写入默认 http_security.conf 失败: {}", e)))?;
+    }
+    let waf_sec = nginx_dir.join("server_waf.conf");
+    if !waf_sec.is_file() {
+        fs::write(
+            &waf_sec,
+            store::render_nginx_server_waf_conf(&NginxSecurityConfig::default()),
+        )
+        .map_err(|e| AppError::Forbidden(format!("写入默认 server_waf.conf 失败: {}", e)))?;
+    }
+
+    #[cfg(target_os = "linux")]
+    if let Some(dropin) = target_dropin {
+        let bridge_file = dropin.join("00-zmpanel.conf");
+        let mut bridge_content = String::from("# Managed by zmpanel - DO NOT EDIT MANUALLY\n");
+        if http_sec.is_file() {
             bridge_content.push_str(&format!(
-                "include {}/*.conf;\n",
-                files::normalize_display_path(&sites_dir)
+                "include {};\n",
+                files::normalize_display_path(&http_sec)
             ));
-            let _ = fs::write(&bridge_file, bridge_content);
+        }
+        bridge_content.push_str(&format!(
+            "include {}/*.conf;\n",
+            files::normalize_display_path(&sites_dir)
+        ));
+        fs::write(&bridge_file, bridge_content).map_err(|e| {
+            AppError::Forbidden(format!(
+                "写入 Nginx 全局挂载文件 {} 失败（需 root 权限）: {}",
+                bridge_file.display(),
+                e
+            ))
+        })?;
+    }
+
+    Ok(())
+}
+
+/// Ensure `/etc/nginx/conf.d/00-zmpanel.conf` (Debian/Ubuntu) or `/etc/nginx/http.d/00-zmpanel.conf` (Alpine)
+/// includes our managed `http_security.conf` and `sites/*.conf`, validate via `nginx -t`, and reload Nginx.
+pub fn sync_and_reload_system_nginx(nginx_dir: &Path) -> Result<(), AppError> {
+    refresh_system_nginx_bridge_only(nginx_dir)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        let has_nginx = Command::new("nginx").arg("-v").output().is_ok();
+        if !has_nginx {
+            return Ok(());
         }
 
         let test_out = Command::new("nginx")
@@ -550,12 +766,79 @@ pub fn sync_and_reload_system_nginx(nginx_dir: &Path) -> Result<(), AppError> {
         // Reload running Nginx or start it if currently inactive
         let reload = Command::new("nginx").args(["-s", "reload"]).output();
         if !matches!(reload, Ok(ref o) if o.status.success()) {
-            let _ = Command::new("systemctl").args(["start", "nginx"]).status();
-            let _ = Command::new("rc-service").args(["nginx", "start"]).status();
+            let started_systemd = Command::new("systemctl")
+                .args(["start", "nginx"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !started_systemd {
+                let started_openrc = Command::new("rc-service")
+                    .args(["nginx", "start"])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !started_openrc {
+                    let _ = Command::new("nginx").status();
+                }
+            }
         }
     }
 
     Ok(())
+}
+
+/// Full reconciliation of `http_security.conf`, `server_waf.conf`, all managed websites, and system Nginx bridge.
+/// Safe to invoke at panel startup, after Nginx installation, after saving Nginx security settings, or after SSL renewal.
+pub fn reconcile_all_nginx_configs(state: &AppState) -> Result<(), AppError> {
+    let cfg_snap = state.config_snapshot();
+    let data_dir = cfg_snap.data_dir.clone();
+    let nginx_dir = cfg_snap.nginx_dir();
+    let sites_dir = cfg_snap.nginx_sites_dir();
+    fs::create_dir_all(&sites_dir)
+        .map_err(|e| AppError::Internal(format!("创建 Nginx 站点目录失败: {}", e)))?;
+
+    let _ = ensure_system_nginx_main_prepared();
+
+    let sec_cfg = store::load_nginx_security_config(&state.db);
+    fs::write(
+        nginx_dir.join("http_security.conf"),
+        store::render_nginx_http_conf(&sec_cfg),
+    )
+    .map_err(|e| AppError::Forbidden(format!("同步 http_security.conf 失败: {}", e)))?;
+    fs::write(
+        nginx_dir.join("server_waf.conf"),
+        store::render_nginx_server_waf_conf(&sec_cfg),
+    )
+    .map_err(|e| AppError::Forbidden(format!("同步 server_waf.conf 失败: {}", e)))?;
+
+    if let Ok(sites) = state.db.list_websites() {
+        let modern_http2 = system_nginx_supports_http2_directive();
+        for site in sites {
+            let site_conf_path = sites_dir.join(format!("{}.conf", site.id));
+            let has_custom = site
+                .custom_nginx
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if has_custom {
+                if !site_conf_path.is_file()
+                    && let Some(ref custom) = site.custom_nginx
+                {
+                    let _ = fs::write(&site_conf_path, custom);
+                }
+                continue;
+            }
+            let cert = site
+                .ssl_cert_id
+                .as_deref()
+                .and_then(|cid| state.db.get_ssl_cert(cid).ok().flatten())
+                .filter(|c| Path::new(&c.cert_path).is_file() && Path::new(&c.key_path).is_file());
+            let content =
+                generate_nginx_config_full(&site, cert.as_ref(), Some(&data_dir), modern_http2);
+            let _ = fs::write(&site_conf_path, content);
+        }
+    }
+
+    sync_and_reload_system_nginx(&nginx_dir)
 }
 
 pub fn write_site_nginx_conf(
@@ -582,6 +865,7 @@ pub fn write_site_nginx_conf(
                 let _ = fs::remove_file(&path);
             }
         }
+        let _ = refresh_system_nginx_bridge_only(nginx_dir);
         return Err(err);
     }
     Ok(path)
@@ -594,5 +878,67 @@ pub fn remove_site_nginx_conf(nginx_sites_dir: &Path, site_id: &str) {
     }
     if let Some(nginx_dir) = nginx_sites_dir.parent() {
         let _ = sync_and_reload_system_nginx(nginx_dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_nginx_version_and_adapts_http2_syntax() {
+        assert_eq!(
+            parse_nginx_version("nginx version: nginx/1.26.3"),
+            Some((1, 26, 3))
+        );
+        assert_eq!(
+            parse_nginx_version("nginx version: nginx/1.22.1 (Debian)"),
+            Some((1, 22, 1))
+        );
+        assert!(parse_nginx_version("nginx version: nginx/1.26.3").unwrap() >= (1, 25, 1));
+        assert!(parse_nginx_version("nginx version: nginx/1.22.1").unwrap() < (1, 25, 1));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cert = crate::ssl::generate_self_signed_certificate(
+            &dir.path().join("ssl"),
+            "demo",
+            &["demo.test".to_string()],
+            30,
+            "",
+        )
+        .unwrap();
+        let site = WebsiteRecord {
+            id: "s1".into(),
+            name: "demo".into(),
+            kind: WebsiteKind::Proxy,
+            domains: vec!["demo.test".into()],
+            listen_port: 8080,
+            root_dir: "/tmp/demo".into(),
+            start_cmd: String::new(),
+            env_vars: String::new(),
+            python_venv: None,
+            proxy_target: Some("http://127.0.0.1:8080".into()),
+            websocket_enabled: true,
+            spa_fallback: false,
+            ssl_cert_id: Some(cert.id.clone()),
+            force_https: true,
+            auto_restart: true,
+            desired_running: true,
+            client_max_body_mb: Some(128),
+            custom_nginx: None,
+            remark: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        };
+
+        let modern = generate_nginx_config_full(&site, Some(&cert), Some(dir.path()), true);
+        assert!(modern.contains("listen 443 ssl;\n    listen [::]:443 ssl;\n    http2 on;"));
+        assert!(!modern.contains("listen 443 ssl http2;"));
+        assert!(modern.contains("client_max_body_size 128m;"));
+        assert!(modern.contains("server_waf.conf"));
+
+        let legacy = generate_nginx_config_full(&site, Some(&cert), Some(dir.path()), false);
+        assert!(legacy.contains("listen 443 ssl http2;"));
+        assert!(!legacy.contains("http2 on;"));
     }
 }

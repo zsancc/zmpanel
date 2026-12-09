@@ -174,27 +174,29 @@ pub fn schedule_service_restart(delay_ms: u64) {
         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
         #[cfg(target_os = "linux")]
         {
-            let is_systemd = Command::new("systemctl")
-                .args(["is-active", "--quiet", "zmpanel"])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if is_systemd {
-                let _ = Command::new("systemctl")
-                    .args(["restart", "zmpanel"])
-                    .status();
-                return;
-            }
-            let is_openrc = Command::new("rc-service")
-                .args(["zmpanel", "status"])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if is_openrc {
-                let _ = Command::new("rc-service")
-                    .args(["zmpanel", "restart"])
-                    .status();
-                return;
+            for svc in ["zmpanel", "zmpanel-agent"] {
+                let is_systemd = Command::new("systemctl")
+                    .args(["is-active", "--quiet", svc])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if is_systemd {
+                    let _ = Command::new("systemctl")
+                        .args(["restart", svc])
+                        .status();
+                    return;
+                }
+                let is_openrc = Command::new("rc-service")
+                    .args([svc, "status"])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if is_openrc {
+                    let _ = Command::new("rc-service")
+                        .args([svc, "restart"])
+                        .status();
+                    return;
+                }
             }
             std::process::exit(0);
         }

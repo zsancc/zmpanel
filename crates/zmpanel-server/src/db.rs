@@ -147,6 +147,7 @@ impl Database {
                 force_https INTEGER NOT NULL DEFAULT 0,
                 auto_restart INTEGER NOT NULL DEFAULT 1,
                 desired_running INTEGER NOT NULL DEFAULT 1,
+                client_max_body_mb INTEGER,
                 custom_nginx TEXT,
                 remark TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL,
@@ -805,13 +806,13 @@ impl Database {
     // ---------- Websites CRUD ----------
 
     pub fn list_websites(&self) -> rusqlite::Result<Vec<WebsiteRecord>> {
-        let _ = self.ensure_websites_desired_running_col();
+        let _ = self.ensure_websites_extra_cols();
         let conn = self.conn.lock().expect("db lock poisoned");
         let mut stmt = conn.prepare(
             "SELECT id, name, kind, domains_json, listen_port, root_dir, start_cmd, env_vars,
                     python_venv, proxy_target, websocket_enabled, spa_fallback, ssl_cert_id,
                     force_https, auto_restart, custom_nginx, remark, created_at, updated_at,
-                    desired_running
+                    desired_running, client_max_body_mb
              FROM websites ORDER BY updated_at DESC",
         )?;
         let rows = stmt
@@ -821,13 +822,13 @@ impl Database {
     }
 
     pub fn get_website(&self, id: &str) -> rusqlite::Result<Option<WebsiteRecord>> {
-        let _ = self.ensure_websites_desired_running_col();
+        let _ = self.ensure_websites_extra_cols();
         let conn = self.conn.lock().expect("db lock poisoned");
         conn.query_row(
             "SELECT id, name, kind, domains_json, listen_port, root_dir, start_cmd, env_vars,
                     python_venv, proxy_target, websocket_enabled, spa_fallback, ssl_cert_id,
                     force_https, auto_restart, custom_nginx, remark, created_at, updated_at,
-                    desired_running
+                    desired_running, client_max_body_mb
              FROM websites WHERE id = ?1",
             params![id],
             map_website_row,
@@ -835,17 +836,21 @@ impl Database {
         .optional()
     }
 
-    fn ensure_websites_desired_running_col(&self) -> rusqlite::Result<()> {
+    fn ensure_websites_extra_cols(&self) -> rusqlite::Result<()> {
         let conn = self.conn.lock().expect("db lock poisoned");
         let _ = conn.execute(
             "ALTER TABLE websites ADD COLUMN desired_running INTEGER NOT NULL DEFAULT 1",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE websites ADD COLUMN client_max_body_mb INTEGER",
             [],
         );
         Ok(())
     }
 
     pub fn set_website_desired_running(&self, id: &str, desired_running: bool) -> rusqlite::Result<()> {
-        let _ = self.ensure_websites_desired_running_col();
+        let _ = self.ensure_websites_extra_cols();
         let conn = self.conn.lock().expect("db lock poisoned");
         conn.execute(
             "UPDATE websites SET desired_running = ?1 WHERE id = ?2",
@@ -855,7 +860,7 @@ impl Database {
     }
 
     pub fn upsert_website(&self, site: &WebsiteRecord) -> rusqlite::Result<()> {
-        let _ = self.ensure_websites_desired_running_col();
+        let _ = self.ensure_websites_extra_cols();
         let conn = self.conn.lock().expect("db lock poisoned");
         let domains_json = serde_json::to_string(&site.domains).unwrap_or_else(|_| "[]".to_string());
         conn.execute(
@@ -863,8 +868,8 @@ impl Database {
                 id, name, kind, domains_json, listen_port, root_dir, start_cmd, env_vars,
                 python_venv, proxy_target, websocket_enabled, spa_fallback, ssl_cert_id,
                 force_https, auto_restart, custom_nginx, remark, created_at, updated_at,
-                desired_running
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                desired_running, client_max_body_mb
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 kind = excluded.kind,
@@ -883,7 +888,8 @@ impl Database {
                 custom_nginx = excluded.custom_nginx,
                 remark = excluded.remark,
                 updated_at = excluded.updated_at,
-                desired_running = excluded.desired_running",
+                desired_running = excluded.desired_running,
+                client_max_body_mb = excluded.client_max_body_mb",
             params![
                 site.id,
                 site.name,
@@ -905,6 +911,7 @@ impl Database {
                 site.created_at,
                 site.updated_at,
                 if site.desired_running { 1 } else { 0 },
+                site.client_max_body_mb.filter(|&v| v > 0).map(|v| v as i64),
             ],
         )?;
         Ok(())
@@ -1886,6 +1893,12 @@ fn map_website_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WebsiteRecord> {
         force_https: r.get::<_, i64>(13)? != 0,
         auto_restart: r.get::<_, i64>(14)? != 0,
         desired_running: r.get::<_, i64>(19).unwrap_or(1) != 0,
+        client_max_body_mb: r
+            .get::<_, Option<i64>>(20)
+            .ok()
+            .flatten()
+            .filter(|&v| v > 0)
+            .map(|v| v as u32),
         custom_nginx: r.get(15)?,
         remark: r.get(16)?,
         created_at: r.get(17)?,

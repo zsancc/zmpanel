@@ -1191,6 +1191,7 @@ async fn test_stage4_master_agent_reverse_ws_batch_and_cross_backup() {
             force_https: false,
             auto_restart: false,
             desired_running: true,
+            client_max_body_mb: None,
             custom_nginx: None,
             remark: String::new(),
             created_at: now,
@@ -1437,6 +1438,209 @@ async fn test_spoofed_xff_cannot_bypass_login_rate_limit_and_ssh_firewall_guard(
     let fw_rules = state.db.list_firewall_rules().unwrap();
     assert!(fw_rules.iter().any(|r| r.port == "22022" && r.action == "allow" && r.enabled));
 }
+
+#[tokio::test]
+async fn test_nginx_auto_materialization_custom_preserve_ssl_guard_and_per_site_web_ips() {
+    let (state, dir) = make_test_state();
+    let app = routes::build_app(state.clone());
+
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username": "admin", "password": "TestPass123!"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let token = read_json(login_resp).await["data"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let auth_hdr = format!("Bearer {}", token);
+
+    // 1. Issue a self-signed SSL cert
+    let ssl_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/ssl/certs/self-signed")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::from(
+                    json!({"name": "zsp-cert", "domains": ["zsp.example.test"], "valid_days": 90})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ssl_resp.status(), StatusCode::OK);
+    let cert_id = read_json(ssl_resp).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. Create website BEFORE ever saving Nginx security config:
+    //    http_security.conf (50m) & server_waf.conf MUST automatically materialize on disk!
+    let site_root = dir.path().join("zsp-site");
+    let create_site_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/websites")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::from(
+                    json!({
+                        "name": "zsp-release",
+                        "kind": "proxy",
+                        "domains": ["zsp.example.test"],
+                        "root_dir": site_root.to_string_lossy(),
+                        "proxy_target": "http://127.0.0.1:8968",
+                        "ssl_cert_id": cert_id,
+                        "force_https": true,
+                        "client_max_body_mb": 256
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_site_resp.status(), StatusCode::OK);
+    let site_json = read_json(create_site_resp).await;
+    let site_id = site_json["data"]["id"].as_str().unwrap().to_string();
+
+    let http_sec_path = dir.path().join("nginx").join("http_security.conf");
+    let waf_sec_path = dir.path().join("nginx").join("server_waf.conf");
+    let site_conf_path = dir
+        .path()
+        .join("nginx")
+        .join("sites")
+        .join(format!("{}.conf", site_id));
+    assert!(http_sec_path.is_file(), "http_security.conf must be auto-created");
+    assert!(waf_sec_path.is_file(), "server_waf.conf must be auto-created");
+    let http_sec_txt = std::fs::read_to_string(&http_sec_path).unwrap();
+    assert!(http_sec_txt.contains("client_max_body_size 50m;"));
+
+    let site_conf_txt = std::fs::read_to_string(&site_conf_path).unwrap();
+    assert!(site_conf_txt.contains("client_max_body_size 256m;"));
+    assert!(site_conf_txt.contains("server_waf.conf"));
+    assert!(site_conf_txt.contains("ssl_certificate "));
+
+    // 3. Deleting an SSL certificate currently bound to a website MUST be rejected
+    let del_cert_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/zm_secret/api/ssl/certs/{}", cert_id))
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_cert_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Save custom Nginx config, then edit site remark via POST /websites -> custom_nginx MUST be preserved!
+    let custom_snippet = "# Custom handcrafted site config\nserver { listen 8088; }\n";
+    let put_ng_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/zm_secret/api/websites/{}/nginx", site_id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::from(json!({"content": custom_snippet}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(put_ng_resp.status(), StatusCode::OK);
+
+    let edit_meta_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/websites")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::from(
+                    json!({
+                        "id": site_id,
+                        "name": "zsp-release",
+                        "kind": "proxy",
+                        "domains": ["zsp.example.test"],
+                        "root_dir": site_root.to_string_lossy(),
+                        "proxy_target": "http://127.0.0.1:8968",
+                        "ssl_cert_id": cert_id,
+                        "force_https": true,
+                        "client_max_body_mb": 256,
+                        "remark": "updated remark without wiping custom_nginx"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edit_meta_resp.status(), StatusCode::OK);
+    assert_eq!(
+        std::fs::read_to_string(&site_conf_path).unwrap(),
+        custom_snippet
+    );
+
+    // 5. Reset custom Nginx config via empty PUT -> must restore auto-generated config WITH SSL cert intact!
+    let reset_ng_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri(format!("/zm_secret/api/websites/{}/nginx", site_id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::from(json!({"content": ""}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reset_ng_resp.status(), StatusCode::OK);
+    let restored_conf = std::fs::read_to_string(&site_conf_path).unwrap();
+    assert!(restored_conf.contains("ssl_certificate "));
+    assert!(restored_conf.contains("client_max_body_size 256m;"));
+
+    // 6. Security Center web_guard MUST detect scanner attacks written to per-site logs/nginx/{site_id}.access.log!
+    let per_site_acc = dir
+        .path()
+        .join("logs")
+        .join("nginx")
+        .join(format!("{}.access.log", site_id));
+    std::fs::create_dir_all(per_site_acc.parent().unwrap()).unwrap();
+    let mut attack_lines = String::new();
+    for _ in 0..6 {
+        attack_lines.push_str(
+            "203.0.113.77 - - [09/Dec/2026:18:00:01 +0800] \"GET /.env HTTP/1.1\" 444 0 \"-\" \"sqlmap\"\n",
+        );
+    }
+    std::fs::write(&per_site_acc, attack_lines).unwrap();
+
+    let banned = zmpanel_server::security::run_security_cycle(&state);
+    assert_eq!(banned, 1);
+    let bans = state.db.list_security_bans().unwrap();
+    assert!(bans.iter().any(|b| b.ip == "203.0.113.77" && b.category == "web"));
+}
+
 
 
 

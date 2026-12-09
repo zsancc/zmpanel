@@ -185,6 +185,10 @@ pub async fn create_acme_cert(
     state
         .db
         .upsert_ssl_cert(&cert, payload.dns_credentials_json.as_deref())?;
+    if issue_now && std::path::Path::new(&cert.cert_path).is_file() {
+        let st = state.clone();
+        let _ = tokio::task::spawn_blocking(move || crate::websites::reconcile_all_nginx_configs(&st)).await;
+    }
     let _ = state.db.write_audit(
         &auth.user.username,
         &auth.client_ip,
@@ -224,6 +228,8 @@ pub async fn renew_cert(
     match outcome {
         Ok(msg) => {
             state.db.upsert_ssl_cert(&updated_cert, None)?;
+            let st = state.clone();
+            let _ = tokio::task::spawn_blocking(move || crate::websites::reconcile_all_nginx_configs(&st)).await;
             let _ = state.db.write_audit(
                 &auth.user.username,
                 &auth.client_ip,
@@ -263,6 +269,21 @@ pub async fn delete_cert(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> ServerResult<Json<ApiResponse<bool>>> {
+    let bound_sites: Vec<String> = state
+        .db
+        .list_websites()?
+        .into_iter()
+        .filter(|s| s.ssl_cert_id.as_deref() == Some(id.as_str()))
+        .map(|s| s.name)
+        .collect();
+    if !bound_sites.is_empty() {
+        return Err(AppError::BadRequest(format!(
+            "无法删除证书：正被网站「{}」绑定使用，请先在网站管理中解绑或更换证书",
+            bound_sites.join("、")
+        ))
+        .into());
+    }
+
     let folder = state.config_snapshot().ssl_dir().join(&id);
     if folder.is_dir() {
         let _ = std::fs::remove_dir_all(folder);
