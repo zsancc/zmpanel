@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Bell, Download, Globe, KeyRound, Lock, Palette, Power, RotateCw, ScrollText, Shield, ShieldCheck, Zap } from 'lucide-vue-next'
+import { useRouter } from 'vue-router'
+import { Bell, Download, Globe, KeyRound, Lock, Palette, Power, RotateCw, ScrollText, Shield, ShieldAlert, ShieldCheck, Zap } from 'lucide-vue-next'
 import { apiRequest, formatTimestamp } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { ACCENT_PRESETS, THEME_PRESETS, useThemeStore } from '@/stores/theme'
@@ -15,6 +16,7 @@ interface AuditLogItem {
   detail: string
 }
 
+const router = useRouter()
 const auth = useAuthStore()
 const theme = useThemeStore()
 
@@ -54,6 +56,63 @@ const PROXY_PRESETS: { label: string; value: string; note: string }[] = [
   { label: 'hk.gh-proxy.com', value: 'https://hk.gh-proxy.com/', note: '香港中转节点' },
   { label: 'ghfast.top', value: 'https://ghfast.top/', note: '国内镜像加速' },
 ]
+
+interface PanelTlsConfig {
+  enabled: boolean
+  mode: 'ssl_cert' | 'self_signed' | 'manual'
+  ssl_cert_id: string | null
+  self_signed_hosts: string[]
+  force_https: boolean
+  bind_domain: string
+  hsts: boolean
+}
+
+interface PanelTlsStatus {
+  config: PanelTlsConfig
+  active: boolean
+  subject_names: string[]
+  issuer: string
+  not_before: number
+  not_after: number
+  cert_path: string
+  detected_ips: string[]
+}
+
+interface SslCertOption {
+  id: string
+  name: string
+  domains: string[]
+  issuer: string
+  provider: string
+  not_before: number
+  not_after: number
+}
+
+const tlsStatus = ref<PanelTlsStatus | null>(null)
+const tlsForm = ref<PanelTlsConfig>({
+  enabled: false,
+  mode: 'self_signed',
+  ssl_cert_id: null,
+  self_signed_hosts: [],
+  force_https: true,
+  bind_domain: '',
+  hsts: false,
+})
+const tlsSelfSignedInput = ref('')
+const tlsManualCertPem = ref('')
+const tlsManualKeyPem = ref('')
+const savingTls = ref(false)
+const tlsRedirectUrl = ref('')
+const sslCertOptions = ref<SslCertOption[]>([])
+
+const usableSslCerts = computed(() =>
+  sslCertOptions.value.filter((c) => c.not_after > c.not_before),
+)
+
+const tlsDaysLeft = computed(() => {
+  if (!tlsStatus.value?.not_after) return 0
+  return Math.max(0, Math.floor((tlsStatus.value.not_after - Date.now() / 1000) / 86400))
+})
 
 const proxyCfg = ref<DownloadProxyConfig>({
   github_proxy_prefix: '',
@@ -174,6 +233,110 @@ async function loadAuditLogs() {
     auditLogs.value = await apiRequest<AuditLogItem[]>('/system/audit?limit=60')
   } catch {
     auditLogs.value = []
+  }
+}
+
+async function loadPanelTls() {
+  try {
+    const [st, certs] = await Promise.all([
+      apiRequest<PanelTlsStatus>('/settings/tls'),
+      apiRequest<SslCertOption[]>('/ssl/certs').catch(() => [] as SslCertOption[]),
+    ])
+    tlsStatus.value = st
+    sslCertOptions.value = certs
+    tlsForm.value = {
+      enabled: st.config.enabled,
+      mode: (st.config.mode as PanelTlsConfig['mode']) || 'self_signed',
+      ssl_cert_id: st.config.ssl_cert_id || null,
+      self_signed_hosts: [...(st.config.self_signed_hosts || [])],
+      force_https: st.config.force_https ?? true,
+      bind_domain: st.config.bind_domain || '',
+      hsts: st.config.hsts ?? false,
+    }
+    const defaultHosts: string[] = []
+    if (st.config.self_signed_hosts?.length) {
+      defaultHosts.push(...st.config.self_signed_hosts)
+    } else {
+      const curHost = window.location.hostname
+      if (curHost) defaultHosts.push(curHost)
+      for (const ip of st.detected_ips || []) {
+        if (!defaultHosts.includes(ip)) defaultHosts.push(ip)
+      }
+      if (!defaultHosts.includes('127.0.0.1')) defaultHosts.push('127.0.0.1')
+    }
+    tlsSelfSignedInput.value = defaultHosts.join(', ')
+    if (!tlsForm.value.ssl_cert_id && usableSslCerts.value.length > 0) {
+      tlsForm.value.ssl_cert_id = usableSslCerts.value[0].id
+    }
+  } catch {}
+}
+
+async function savePanelTls(regenerateSelfSigned = false) {
+  savingTls.value = true
+  tlsRedirectUrl.value = ''
+  setMsg('')
+  try {
+    const hosts = tlsSelfSignedInput.value
+      .split(/[\s,，;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    const wasHttps = window.location.protocol === 'https:'
+    const res = await apiRequest<PanelTlsStatus>('/settings/tls', {
+      method: 'PUT',
+      body: JSON.stringify({
+        enabled: tlsForm.value.enabled,
+        mode: tlsForm.value.mode,
+        ssl_cert_id: tlsForm.value.mode === 'ssl_cert' ? tlsForm.value.ssl_cert_id : null,
+        self_signed_hosts: hosts,
+        force_https: tlsForm.value.force_https,
+        bind_domain: tlsForm.value.bind_domain.trim(),
+        hsts: tlsForm.value.mode === 'self_signed' ? false : tlsForm.value.hsts,
+        manual_cert_pem: tlsForm.value.mode === 'manual' && tlsManualCertPem.value.trim() ? tlsManualCertPem.value : null,
+        manual_key_pem: tlsForm.value.mode === 'manual' && tlsManualKeyPem.value.trim() ? tlsManualKeyPem.value : null,
+        regenerate_self_signed: regenerateSelfSigned,
+      }),
+    })
+    tlsStatus.value = res
+    tlsManualCertPem.value = ''
+    tlsManualKeyPem.value = ''
+    if (res.config.self_signed_hosts?.length) {
+      tlsSelfSignedInput.value = res.config.self_signed_hosts.join(', ')
+    }
+
+    const targetHost = res.config.bind_domain
+      ? window.location.port
+        ? `${res.config.bind_domain}:${window.location.port}`
+        : res.config.bind_domain
+      : window.location.host
+    const pathAndHash = `${window.location.pathname}${window.location.hash || '#/settings'}`
+
+    if (res.active && (!wasHttps || (res.config.bind_domain && window.location.hostname.toLowerCase() !== res.config.bind_domain.toLowerCase()))) {
+      const targetUrl = `https://${targetHost}${pathAndHash}`
+      tlsRedirectUrl.value = targetUrl
+      setMsg(
+        `面板原生 HTTPS 已热生效（无需重启），1.5 秒后自动切换至 ${targetUrl}（若使用自签名证书，请在浏览器点「高级 → 继续前往」；应急关闭命令：zmpanel ssl off）`,
+      )
+      setTimeout(() => {
+        window.location.href = targetUrl
+      }, 1500)
+    } else if (!res.active && wasHttps) {
+      const targetUrl = `http://${window.location.host}${pathAndHash}`
+      tlsRedirectUrl.value = targetUrl
+      setMsg(`面板原生 HTTPS 已关闭，1.5 秒后切回 ${targetUrl}`)
+      setTimeout(() => {
+        window.location.href = targetUrl
+      }, 1500)
+    } else {
+      setMsg(
+        res.active
+          ? `面板 HTTPS 证书已热更新生效（${res.issuer}，涵盖 ${res.subject_names.join(', ')}）`
+          : '面板 HTTPS 配置已保存（当前未启用）',
+      )
+    }
+  } catch (err: any) {
+    setMsg('', err?.message || '保存面板 HTTPS 配置失败')
+  } finally {
+    savingTls.value = false
   }
 }
 
@@ -302,6 +465,7 @@ async function triggerPower(target: 'panel' | 'server') {
 onMounted(() => {
   securityEntry.value = auth.profile?.security_entry?.replace(/^\/+/, '') || ''
   loadAuditLogs()
+  loadPanelTls()
   loadProxyConfig()
   loadNotifyConfig()
 })
@@ -462,6 +626,218 @@ onMounted(() => {
 
       <div v-if="auth.profile?.totp_enabled">
         <button class="zm-btn zm-btn-danger text-xs" @click="disableTotp">关闭 2FA</button>
+      </div>
+    </div>
+
+    <!-- Panel Native HTTPS (TLS) -->
+    <div class="zm-card p-5 space-y-4 text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2 font-semibold text-sm">
+          <ShieldCheck v-if="tlsStatus?.active" class="h-4 w-4 text-emerald-400" />
+          <ShieldAlert v-else class="h-4 w-4 text-amber-400" />
+          面板原生 HTTPS（TLS 加密访问 · 不依赖 Nginx）
+        </div>
+        <span
+          class="rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
+          :style="
+            tlsStatus?.active
+              ? { background: 'rgba(16, 185, 129, 0.16)', color: '#10b981' }
+              : { background: 'rgba(245, 158, 11, 0.16)', color: '#f59e0b' }
+          "
+        >
+          {{ tlsStatus?.active ? '● 原生 HTTPS 已保护' : '⚠ 当前为 HTTP 明文传输' }}
+        </span>
+      </div>
+
+      <p style="color: var(--zm-text-muted)">
+        开启后，<code>zmpanel</code> 进程直接在原端口原生提供 TLS 加密，不依赖 Nginx（即使 Nginx 异常也能安全进面板）；开启同端口强制跳转后，明文 <code>http://</code> 访问会自动 308 跳转至 <code>https://</code>，登录 Cookie 自动附加 <code>Secure</code> 属性。
+      </p>
+
+      <div
+        v-if="tlsStatus?.active"
+        class="rounded-lg p-3 space-y-1"
+        style="background: var(--zm-surface-elevated); border: 1px solid var(--zm-border)"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="font-semibold">当前生效证书：{{ tlsStatus.issuer || '-' }}</span>
+          <span class="font-mono text-[11px]" :class="tlsDaysLeft < 15 ? 'text-amber-400' : 'text-emerald-400'">
+            剩余 {{ tlsDaysLeft }} 天（到期 {{ formatTimestamp(tlsStatus.not_after) }}）
+          </span>
+        </div>
+        <div class="font-mono text-[11px] opacity-80 break-all">
+          涵盖域名 / IP：{{ tlsStatus.subject_names?.join(', ') || '-' }}
+        </div>
+        <div v-if="tlsStatus.config.bind_domain" class="text-[11px] text-emerald-400">
+          已锁定访问域名：{{ tlsStatus.config.bind_domain }}（直接扫 IP 访问将返回伪装 404）
+        </div>
+      </div>
+
+      <label class="flex items-center gap-2.5 cursor-pointer select-none font-medium">
+        <input v-model="tlsForm.enabled" type="checkbox" />
+        <span>开启面板原生 HTTPS（点击下方保存后同端口即时热生效，无需重启服务）</span>
+      </label>
+
+      <div v-if="tlsForm.enabled" class="space-y-3.5 pt-1">
+        <!-- Certificate source mode selector -->
+        <div class="flex flex-wrap gap-2">
+          <button
+            type="button"
+            class="zm-btn text-xs"
+            :class="{ 'zm-btn-primary': tlsForm.mode === 'ssl_cert' }"
+            @click="tlsForm.mode = 'ssl_cert'"
+          >
+            关联 SSL 证书中心（域名全绿锁推荐）
+          </button>
+          <button
+            type="button"
+            class="zm-btn text-xs"
+            :class="{ 'zm-btn-primary': tlsForm.mode === 'self_signed' }"
+            @click="tlsForm.mode = 'self_signed'; tlsForm.hsts = false"
+          >
+            纯 IP / 域名一键自签名
+          </button>
+          <button
+            type="button"
+            class="zm-btn text-xs"
+            :class="{ 'zm-btn-primary': tlsForm.mode === 'manual' }"
+            @click="tlsForm.mode = 'manual'"
+          >
+            手动粘贴 PEM 证书
+          </button>
+        </div>
+
+        <!-- Mode 1: SSL Center Cert -->
+        <div
+          v-if="tlsForm.mode === 'ssl_cert'"
+          class="rounded-lg p-3.5 space-y-2.5"
+          style="background: var(--zm-surface-elevated); border: 1px solid var(--zm-border)"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <label class="font-medium">选择已签发的 SSL 证书（支持单域名与 *.domain 泛域名）：</label>
+            <button type="button" class="zm-btn !py-1 !px-2 text-[11px]" @click="router.push('/ssl')">
+              前往 SSL 证书中心申请 →
+            </button>
+          </div>
+          <select v-model="tlsForm.ssl_cert_id" class="zm-input font-mono text-xs">
+            <option :value="null" disabled>-- 请选择已签发落盘的证书 --</option>
+            <option v-for="c in usableSslCerts" :key="c.id" :value="c.id">
+              {{ c.name }} [{{ c.domains.join(', ') }}] ({{ c.issuer }})
+            </option>
+          </select>
+          <div v-if="usableSslCerts.length === 0" class="text-[11px] text-amber-400">
+            当前暂无已签发落盘的域名证书：可先去「SSL 证书中心」用 DNS-01 申请一张泛域名证书（如 <code>*.jiojio.vip</code>），或先切换为「纯 IP 一键自签名」立即加密。
+          </div>
+          <div v-else class="text-[11px] opacity-75">
+            绑定后，SSL 证书中心 ACME 自动续期成功时会自动热刷新面板 TLS 证书，全程免重启；在用证书也受防误删保护。
+          </div>
+        </div>
+
+        <!-- Mode 2: Self-Signed IP / Host SAN -->
+        <div
+          v-if="tlsForm.mode === 'self_signed'"
+          class="rounded-lg p-3.5 space-y-2.5"
+          style="background: var(--zm-surface-elevated); border: 1px solid var(--zm-border)"
+        >
+          <div>
+            <label class="block font-medium mb-1">写入证书 SAN 的公网/内网 IP 或域名（逗号分隔，已自动预填当前访问地址）：</label>
+            <input
+              v-model="tlsSelfSignedInput"
+              class="zm-input font-mono text-xs"
+              placeholder="例如 1.14.49.215, 127.0.0.1"
+            />
+          </div>
+          <div class="text-[11px] opacity-75">
+            自签名证书使用完整 TLS 1.3 加密（密码、Cookie 与终端按键均不可被窃听），因非公共 CA 签发，浏览器首次打开时点击一次「高级 → 继续前往」即可。
+          </div>
+        </div>
+
+        <!-- Mode 3: Manual PEM -->
+        <div
+          v-if="tlsForm.mode === 'manual'"
+          class="rounded-lg p-3.5 grid grid-cols-1 lg:grid-cols-2 gap-3"
+          style="background: var(--zm-surface-elevated); border: 1px solid var(--zm-border)"
+        >
+          <div>
+            <label class="block font-medium mb-1">PEM 证书链 (fullchain.pem)</label>
+            <textarea
+              v-model="tlsManualCertPem"
+              rows="5"
+              class="zm-input font-mono text-[11px]"
+              placeholder="-----BEGIN CERTIFICATE-----&#10;...（若已导入过，留空则沿用现有证书）"
+            />
+          </div>
+          <div>
+            <label class="block font-medium mb-1">PEM 私钥 (privkey.pem)</label>
+            <textarea
+              v-model="tlsManualKeyPem"
+              rows="5"
+              class="zm-input font-mono text-[11px]"
+              placeholder="-----BEGIN PRIVATE KEY-----&#10;...（启用前自动严格校验与证书匹配）"
+            />
+          </div>
+        </div>
+
+        <!-- Security options -->
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-1">
+          <div class="space-y-2">
+            <label class="flex items-center gap-2 cursor-pointer">
+              <input v-model="tlsForm.force_https" type="checkbox" />
+              <span>同端口强制将明文 HTTP 自动 308 跳转至 HTTPS（防裸奔推荐）</span>
+            </label>
+            <label
+              class="flex items-center gap-2"
+              :class="tlsForm.mode === 'self_signed' ? 'opacity-45 cursor-not-allowed' : 'cursor-pointer'"
+            >
+              <input
+                v-model="tlsForm.hsts"
+                type="checkbox"
+                :disabled="tlsForm.mode === 'self_signed'"
+              />
+              <span>开启 HSTS 严格传输安全头（仅限受信任域名证书，自签自动禁用防锁死）</span>
+            </label>
+          </div>
+          <div>
+            <label class="block mb-1 opacity-80">可选：仅允许绑定域名访问（留空不限，填后扫 IP 直接返回伪装 404）</label>
+            <input
+              v-model="tlsForm.bind_domain"
+              class="zm-input font-mono text-xs"
+              placeholder="可选，例如 p1.jiojio.vip（不含端口和 https://）"
+            />
+          </div>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
+        <div class="text-[11px] opacity-70">
+          防自锁应急恢复：若因证书/域名误配无法访问，SSH 终端运行 <code>zmpanel ssl off</code> 即可一键恢复 HTTP。
+        </div>
+        <div class="flex items-center gap-2">
+          <button
+            v-if="tlsForm.enabled && tlsForm.mode === 'self_signed' && tlsStatus?.active"
+            type="button"
+            class="zm-btn text-xs"
+            :disabled="savingTls"
+            @click="savePanelTls(true)"
+          >
+            重新生成自签证书
+          </button>
+          <button
+            type="button"
+            class="zm-btn zm-btn-primary text-xs"
+            :disabled="savingTls"
+            @click="savePanelTls(false)"
+          >
+            {{ savingTls ? '校验并加载中...' : '保存并热生效' }}
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-if="tlsRedirectUrl"
+        class="rounded-lg p-2.5 text-xs"
+        style="background: var(--zm-accent-soft); border: 1px solid var(--zm-accent)"
+      >
+        若浏览器未自动跳转，请点击直达：<a :href="tlsRedirectUrl" class="underline font-mono font-semibold">{{ tlsRedirectUrl }}</a>
       </div>
     </div>
 

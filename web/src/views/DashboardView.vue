@@ -10,6 +10,7 @@ import {
   MemoryStick,
   RefreshCw,
   Server,
+  ShieldAlert,
   Terminal,
   Zap,
 } from 'lucide-vue-next'
@@ -68,6 +69,13 @@ const updateNotice = ref('')
 const checkingUpdate = ref(false)
 const applyingUpdate = ref(false)
 const updateManifest = ref<{ version: string; changelog: string; download_url: string; sha256: string } | null>(null)
+const dismissHttpWarn = ref(false)
+const showPlainHttpWarn = computed(() => {
+  if (dismissHttpWarn.value) return false
+  if (window.location.protocol !== 'http:') return false
+  const h = window.location.hostname
+  return h !== '127.0.0.1' && h !== 'localhost' && h !== '::1'
+})
 const swapModalOpen = ref(false)
 const swapSizeMb = ref(512)
 const swapBusy = ref(false)
@@ -205,6 +213,23 @@ onBeforeUnmount(() => {
         </button>
         <button class="zm-btn text-xs" @click="fetchSnapshot">
           <RefreshCw class="h-3.5 w-3.5" /> 刷新
+        </button>
+      </div>
+    </div>
+
+    <div
+      v-if="showPlainHttpWarn"
+      class="zm-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+      style="border-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.08)"
+    >
+      <div class="flex items-center gap-2 text-amber-300">
+        <ShieldAlert class="h-4 w-4 shrink-0" />
+        <span>当前面板正在公网 HTTP 明文访问，建议开启面板原生 HTTPS（支持域名证书全绿锁或纯 IP 一键自签，无需 Nginx）。</span>
+      </div>
+      <div class="flex items-center gap-2">
+        <button class="zm-btn !py-1 !px-2.5 text-xs" @click="dismissHttpWarn = true">忽略</button>
+        <button class="zm-btn zm-btn-primary !py-1 !px-2.5 text-xs" @click="router.push('/settings')">
+          立即开启 HTTPS
         </button>
       </div>
     </div>

@@ -4,6 +4,7 @@ use zmpanel_core::{PanelConfig, SystemSnapshot};
 use crate::auth::LoginRateLimiter;
 use crate::cluster::ClusterHub;
 use crate::db::Database;
+use crate::panel_tls::PanelTlsState;
 use crate::websites::ProcessSupervisor;
 
 #[derive(Clone)]
@@ -14,17 +15,23 @@ pub struct AppState {
     pub latest_snapshot: Arc<RwLock<Option<SystemSnapshot>>>,
     pub supervisor: Arc<ProcessSupervisor>,
     pub cluster: Arc<ClusterHub>,
+    pub tls: PanelTlsState,
 }
 
 impl AppState {
     pub fn new(config: PanelConfig, db: Database) -> Self {
+        let data_dir = config.data_dir.clone();
+        let db_arc = Arc::new(db);
+        let tls = PanelTlsState::new();
+        tls.bootstrap_from_db(&db_arc, &data_dir);
         Self {
             config: Arc::new(RwLock::new(config)),
-            db: Arc::new(db),
+            db: db_arc,
             limiter: Arc::new(LoginRateLimiter::default()),
             latest_snapshot: Arc::new(RwLock::new(None)),
             supervisor: ProcessSupervisor::new(),
             cluster: ClusterHub::new(),
+            tls,
         }
     }
 

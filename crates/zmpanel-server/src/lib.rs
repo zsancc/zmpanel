@@ -12,6 +12,7 @@ pub mod firewall;
 pub mod logs;
 pub mod monitor;
 pub mod notify;
+pub mod panel_tls;
 pub mod routes;
 pub mod runtime_env;
 pub mod security;

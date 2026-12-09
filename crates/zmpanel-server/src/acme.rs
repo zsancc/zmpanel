@@ -1373,6 +1373,9 @@ pub fn run_auto_renew_cycle(state: &AppState) {
 
     if any_renewed {
         let _ = crate::websites::reconcile_all_nginx_configs(state);
+        let _ = state
+            .tls
+            .reload_from_db(&state.db, &state.config_snapshot().data_dir);
     }
 }
 

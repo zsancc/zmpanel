@@ -248,7 +248,7 @@ svc_state_text() {
 }
 
 cmd_info() {
-  local ver="" entry="" username="" totp="false" db_proxy=""
+  local ver="" entry="" username="" totp="false" db_proxy="" https_enabled="false" tls_mode="" bind_domain=""
   if [ -x "$DAEMON_BIN" ] && [ -f "${DATA_DIR}/zmpanel.db" ]; then
     local out
     out="$("$DAEMON_BIN" --data-dir "$DATA_DIR" info 2>/dev/null || true)"
@@ -257,11 +257,15 @@ cmd_info() {
     username="$(printf '%s\n' "$out" | awk -F= '$1=="USERNAME"{print $2}')"
     totp="$(printf '%s\n' "$out" | awk -F= '$1=="TOTP_ENABLED"{print $2}')"
     db_proxy="$(printf '%s\n' "$out" | awk -F= '$1=="GH_PROXY"{print substr($0,10)}')"
+    https_enabled="$(printf '%s\n' "$out" | awk -F= '$1=="HTTPS_ENABLED"{print $2}')"
+    tls_mode="$(printf '%s\n' "$out" | awk -F= '$1=="TLS_MODE"{print $2}')"
+    bind_domain="$(printf '%s\n' "$out" | awk -F= '$1=="BIND_DOMAIN"{print $2}')"
   fi
   [ -z "$GH_PROXY" ] && [ -n "$db_proxy" ] && GH_PROXY="$db_proxy"
   [ -z "$ver" ] && [ -x "$DAEMON_BIN" ] && ver="$("$DAEMON_BIN" --version 2>/dev/null | awk '{print $2}' || echo 'unknown')"
 
-  local ip
+  local ip scheme="http"
+  [ "$https_enabled" = "true" ] && scheme="https"
   ip="$(detect_local_ipv4)"
   local disp_host="$ip"
   [ "$HOST" != "0.0.0.0" ] && [ "$HOST" != "::" ] && disp_host="$HOST"
@@ -273,8 +277,12 @@ cmd_info() {
   echo "  服务状态   : $(svc_state_text)"
   echo "  监听地址   : ${HOST}:${PORT}"
   if [ "$MODE" != "agent" ]; then
-    echo "  内网/本机  : http://${disp_host}:${PORT}${entry}"
-    [ "$HOST" = "0.0.0.0" ] && echo "  公网访问   : http://<你的服务器公网IP>:${PORT}${entry}"
+    if [ -n "$bind_domain" ]; then
+      echo "  绑定域名   : ${scheme}://${bind_domain}:${PORT}${entry}"
+    fi
+    echo "  内网/本机  : ${scheme}://${disp_host}:${PORT}${entry}"
+    [ "$HOST" = "0.0.0.0" ] && echo "  公网访问   : ${scheme}://<你的服务器公网IP>:${PORT}${entry}"
+    echo "  面板 HTTPS : $( [ "$https_enabled" = "true" ] && echo "已开启 (${tls_mode:-tls}) · 应急关闭: zmpanel ssl off" || echo "未开启 (HTTP 明文)" )"
     echo "  安全入口   : ${entry:-(已关闭，直接访问 /)}"
     echo "  管理员账号 : ${username:-(未知)}"
     echo "  2FA 验证   : $( [ "$totp" = "true" ] && echo "已开启" || echo "未开启" )"
@@ -838,7 +846,37 @@ zmpanel 面板命令行管理工具（直接运行 `zmpanel` 打开交互式菜�
   zmpanel upgrade | 12         一键升级面板到最新版本
   zmpanel uninstall | 13       卸载向导（支持单卸面板或连同 Nginx/Docker 等卸载）
   zmpanel proxy [前缀|none]|14 设置 GitHub 下载加速代理前缀（与面板 Web 设置同步）
+  zmpanel ssl [off|status]|15  查看或应急关闭面板原生 HTTPS 并解除域名绑定
 EOF
+}
+
+cmd_ssl() {
+  local action="${1:-}"
+  if [ "$action" = "status" ]; then
+    cmd_info
+    return 0
+  fi
+  if [ -z "$action" ]; then
+    printf "确定要关闭面板原生 HTTPS 并解除访问域名绑定（恢复为 HTTP 访问）吗？[y/N]: "
+    local ans=""
+    read -r ans </dev/tty || true
+    case "$ans" in
+      y|Y|yes|YES) action="off" ;;
+      *) warn "已取消操作。"; return 0 ;;
+    esac
+  fi
+  case "$action" in
+    off|disable|none)
+      need_root
+      "$DAEMON_BIN" --data-dir "$DATA_DIR" disable-ssl
+      svc_restart
+      ok "面板 HTTPS 已应急关闭并重启服务，现已恢复 HTTP 访问。"
+      ;;
+    *)
+      err "未知参数: ${action}（用法: zmpanel ssl off | zmpanel ssl status）"
+      return 1
+      ;;
+  esac
 }
 
 run_interactive_menu() {
@@ -864,9 +902,10 @@ run_interactive_menu() {
     echo "  (12) 一键升级到最新版"
     echo "  (13) 卸载面板（可选仅卸面板 / 清理数据 / 连同 Nginx、Docker 等卸载）"
     echo "  (14) 设置 GitHub 加速代理前缀（当前: ${GH_PROXY:-直连}）"
+    echo "  (15) 应急关闭面板 HTTPS / 解除访问域名绑定"
     echo "   (0) 退出"
     echo "============================================================"
-    printf "请输入编号 [0-14]: "
+    printf "请输入编号 [0-15]: "
     local sel=""
     read -r sel </dev/tty || exit 0
     echo ""
@@ -885,6 +924,7 @@ run_interactive_menu() {
       12) cmd_upgrade ;;
       13) cmd_uninstall ;;
       14) cmd_set_proxy ;;
+      15) cmd_ssl ;;
       0|q|Q|exit) exit 0 ;;
       *)  warn "无效编号: ${sel}" ;;
     esac
@@ -922,6 +962,8 @@ case "$SUB" in
   12|upgrade|update)  cmd_upgrade ;;
   13|uninstall)       cmd_uninstall "$@" ;;
   14|proxy)           cmd_set_proxy "${1:-}" ;;
+  15|ssl)             cmd_ssl "${1:-}" ;;
+  disable-ssl)        cmd_ssl "off" ;;
   -v|--version)       "$DAEMON_BIN" --version ;;
   -h|--help|help)     print_help ;;
   *)

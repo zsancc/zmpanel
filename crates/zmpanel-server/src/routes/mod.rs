@@ -24,6 +24,7 @@ use tower::ServiceExt;
 use tower_http::trace::TraceLayer;
 
 use crate::assets;
+use crate::panel_tls::{self, RequestIsHttps};
 use crate::state::AppState;
 
 pub fn build_app(state: AppState) -> Router {
@@ -234,6 +235,10 @@ fn build_inner_router(state: AppState) -> Router {
         )
         .route("/settings/proxy/test", post(cluster::test_proxy_config))
         .route(
+            "/settings/tls",
+            get(cluster::get_panel_tls).put(cluster::save_panel_tls),
+        )
+        .route(
             "/notify/config",
             get(cluster::get_notify_config).put(cluster::save_notify_config),
         )
@@ -252,6 +257,26 @@ async fn entry_dispatcher(
 ) -> Response {
     let entry = state.current_entry();
     let orig_path = req.uri().path().to_string();
+    let is_https = req
+        .extensions()
+        .get::<RequestIsHttps>()
+        .map(|r| r.0)
+        .unwrap_or(false);
+    let tls_cfg = state.tls.config_snapshot();
+
+    // Optional strict Host/domain binding: return stealth 404 when accessed by raw IP or other Host.
+    // Exempt `/api/agent/ws` so existing NAT Agent reverse tunnels never break if admin binds a Web domain.
+    if !tls_cfg.bind_domain.is_empty() && orig_path != "/api/agent/ws" {
+        let host_hdr = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
+        if !panel_tls::host_matches_bind_domain(host_hdr, &tls_cfg.bind_domain) {
+            return (
+                StatusCode::NOT_FOUND,
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                "404 Not Found",
+            )
+                .into_response();
+        }
+    }
 
     // Allow outbound NAT Agents to connect via `/api/agent/ws` independently of Web UI `security_entry`
     // changes so rotating the admin security entry never disconnects deployed Agent nodes.
@@ -282,7 +307,15 @@ async fn entry_dispatcher(
     }
 
     match inner.oneshot(req).await {
-        Ok(resp) => resp,
+        Ok(mut resp) => {
+            if is_https && tls_cfg.enabled && tls_cfg.hsts && tls_cfg.mode != "self_signed" {
+                resp.headers_mut().insert(
+                    header::STRICT_TRANSPORT_SECURITY,
+                    axum::http::HeaderValue::from_static("max-age=15552000; includeSubDomains"),
+                );
+            }
+            resp
+        }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response(),
     }
 }

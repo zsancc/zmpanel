@@ -699,6 +699,63 @@ pub struct ProxyTestResult {
     pub message: String,
 }
 
+fn default_panel_tls_mode() -> String {
+    "self_signed".to_string()
+}
+
+/// Native panel HTTPS (TLS) settings persisted in SQLite and hot-reloaded without restarting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PanelTlsConfig {
+    /// Enable native TLS listener on the panel port
+    #[serde(default)]
+    pub enabled: bool,
+    /// Certificate source: `ssl_cert` | `self_signed` | `manual`
+    #[serde(default = "default_panel_tls_mode")]
+    pub mode: String,
+    /// Linked SSL certificate ID from SSL Center when `mode == "ssl_cert"`
+    #[serde(default)]
+    pub ssl_cert_id: Option<String>,
+    /// IP addresses / hostnames embedded into SAN when `mode == "self_signed"`
+    #[serde(default)]
+    pub self_signed_hosts: Vec<String>,
+    /// Redirect plain HTTP requests on the same port to `https://` with HTTP 308
+    #[serde(default = "default_true")]
+    pub force_https: bool,
+    /// Optional bound domain restriction (empty = allow any Host/IP; non-matching Host gets stealth 404)
+    #[serde(default)]
+    pub bind_domain: String,
+    /// Send Strict-Transport-Security header on trusted HTTPS responses (disabled automatically for self_signed)
+    #[serde(default)]
+    pub hsts: bool,
+}
+
+impl Default for PanelTlsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: default_panel_tls_mode(),
+            ssl_cert_id: None,
+            self_signed_hosts: Vec::new(),
+            force_https: true,
+            bind_domain: String::new(),
+            hsts: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PanelTlsStatus {
+    pub config: PanelTlsConfig,
+    /// Whether TLS acceptor is currently active in memory
+    pub active: bool,
+    pub subject_names: Vec<String>,
+    pub issuer: String,
+    pub not_before: i64,
+    pub not_after: i64,
+    pub cert_path: String,
+    pub detected_ips: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotifyConfig {
     pub enabled: bool,

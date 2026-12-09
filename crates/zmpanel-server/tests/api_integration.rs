@@ -1689,6 +1689,251 @@ async fn test_nginx_auto_materialization_custom_preserve_ssl_guard_and_per_site_
     );
 }
 
+#[tokio::test]
+async fn test_panel_native_https_modes_bind_domain_and_cert_delete_guard() {
+    let (state, _tmp) = make_test_state();
+    let app = routes::build_app(state.clone());
+
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username": "admin", "password": "TestPass123!"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let token = read_json(login_resp).await["data"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let auth_hdr = format!("Bearer {}", token);
+
+    // 1. Default TLS status is inactive
+    let st_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/zm_secret/api/settings/tls")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st_resp.status(), StatusCode::OK);
+    let st_json = read_json(st_resp).await;
+    assert_eq!(st_json["data"]["active"], false);
+    assert!(st_json["data"]["detected_ips"].as_array().unwrap().len() >= 1);
+
+    // 2. Enable pure-IP self-signed HTTPS (HSTS must be forcibly disabled for self_signed)
+    let enable_ss = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/zm_secret/api/settings/tls")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::from(
+                    json!({
+                        "enabled": true,
+                        "mode": "self_signed",
+                        "self_signed_hosts": ["1.14.49.215", "127.0.0.1"],
+                        "force_https": true,
+                        "bind_domain": "",
+                        "hsts": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(enable_ss.status(), StatusCode::OK);
+    let ss_json = read_json(enable_ss).await;
+    assert_eq!(ss_json["data"]["active"], true);
+    assert_eq!(ss_json["data"]["config"]["hsts"], false);
+    let sans: Vec<String> = ss_json["data"]["subject_names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert!(sans.contains(&"1.14.49.215".to_string()));
+    assert!(sans.contains(&"127.0.0.1".to_string()));
+
+    // 3. Create an SSL Center cert and bind panel HTTPS + bind_domain + HSTS to it
+    let create_cert_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/ssl/certs/self-signed")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::from(
+                    json!({
+                        "name": "panel-domain-cert",
+                        "domains": ["p1.jiojio.vip"],
+                        "valid_days": 365
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_cert_resp.status(), StatusCode::OK);
+    let cert_id = read_json(create_cert_resp).await["data"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let bind_cert_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/zm_secret/api/settings/tls")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::from(
+                    json!({
+                        "enabled": true,
+                        "mode": "ssl_cert",
+                        "ssl_cert_id": cert_id,
+                        "force_https": true,
+                        "bind_domain": "p1.jiojio.vip",
+                        "hsts": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bind_cert_resp.status(), StatusCode::OK);
+    let bind_json = read_json(bind_cert_resp).await;
+    assert_eq!(bind_json["data"]["active"], true);
+    assert_eq!(bind_json["data"]["config"]["bind_domain"], "p1.jiojio.vip");
+    assert_eq!(bind_json["data"]["config"]["hsts"], true);
+
+    // 4. Non-matching Host (raw IP scan) must get stealth 404
+    let wrong_host_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/zm_secret/api/auth/status")
+                .header(header::HOST, "1.14.49.215:5520")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_host_resp.status(), StatusCode::NOT_FOUND);
+
+    // 5. Matching Host over HTTPS gets 200 + HSTS header + Secure login cookie
+    let mut good_status_req = Request::builder()
+        .method(Method::GET)
+        .uri("/zm_secret/api/auth/status")
+        .header(header::HOST, "p1.jiojio.vip:5520")
+        .body(Body::empty())
+        .unwrap();
+    good_status_req
+        .extensions_mut()
+        .insert(zmpanel_server::panel_tls::RequestIsHttps(true));
+    let good_status_resp = app.clone().oneshot(good_status_req).await.unwrap();
+    assert_eq!(good_status_resp.status(), StatusCode::OK);
+    assert!(good_status_resp
+        .headers()
+        .contains_key(header::STRICT_TRANSPORT_SECURITY));
+    let good_status_json = read_json(good_status_resp).await;
+    assert_eq!(good_status_json["data"]["https_active"], true);
+
+    let mut https_login_req = Request::builder()
+        .method(Method::POST)
+        .uri("/zm_secret/api/auth/login")
+        .header(header::HOST, "p1.jiojio.vip:5520")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"username": "admin", "password": "TestPass123!"}).to_string(),
+        ))
+        .unwrap();
+    https_login_req
+        .extensions_mut()
+        .insert(zmpanel_server::panel_tls::RequestIsHttps(true));
+    let https_login_resp = app.clone().oneshot(https_login_req).await.unwrap();
+    assert_eq!(https_login_resp.status(), StatusCode::OK);
+    let set_cookie = https_login_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(set_cookie.contains("; Secure"));
+
+    // 6. Deleting an SSL certificate currently bound to Panel HTTPS must be rejected
+    let del_cert_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/zm_secret/api/ssl/certs/{}", cert_id))
+                .header(header::HOST, "p1.jiojio.vip:5520")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_cert_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 7. Invalid manual PEM must be rejected without breaking current active TLS
+    let bad_manual_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/zm_secret/api/settings/tls")
+                .header(header::HOST, "p1.jiojio.vip:5520")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::from(
+                    json!({
+                        "enabled": true,
+                        "mode": "manual",
+                        "manual_cert_pem": "not-a-cert",
+                        "manual_key_pem": "not-a-key"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_manual_resp.status(), StatusCode::BAD_REQUEST);
+    assert!(state.tls.is_active());
+
+    // 8. Emergency CLI disable_tls_in_db clears enabled + bind_domain
+    let disabled = zmpanel_server::panel_tls::disable_tls_in_db(&state.db).unwrap();
+    assert!(!disabled.enabled);
+    assert!(disabled.bind_domain.is_empty());
+    state
+        .tls
+        .bootstrap_from_db(&state.db, &state.config_snapshot().data_dir);
+    assert!(!state.tls.is_active());
+}
+
+
 
 
 
