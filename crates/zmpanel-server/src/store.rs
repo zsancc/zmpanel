@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use sysinfo::System;
 use zmpanel_core::{
-    AppError, MongoServiceConfig, NginxSecurityConfig, PostgresServiceConfig, RedisServiceConfig,
-    StoreAppItem,
+    AppError, DownloadProxyConfig, MongoServiceConfig, NginxSecurityConfig, PostgresServiceConfig,
+    RedisServiceConfig, StoreAppItem,
 };
 
 use crate::db::Database;
@@ -244,9 +244,16 @@ fn probe_binary(bin: &str, args: &[String]) -> (bool, String) {
 }
 
 pub fn install_native_app(app_id: &str) -> Result<String, AppError> {
+    install_native_app_with_proxy(app_id, &DownloadProxyConfig::default())
+}
+
+pub fn install_native_app_with_proxy(
+    app_id: &str,
+    proxy: &DownloadProxyConfig,
+) -> Result<String, AppError> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = app_id;
+        let _ = (app_id, proxy);
         return Err(AppError::BadRequest(
             "软件商店原生包安装仅支持 Debian / Ubuntu / Alpine Linux 服务器".to_string(),
         ));
@@ -258,7 +265,7 @@ pub fn install_native_app(app_id: &str) -> Result<String, AppError> {
             return crate::docker::install_docker_engine();
         }
         if app_id == "python-uv" {
-            return install_uv_linux();
+            return install_uv_linux(proxy);
         }
         let os = detect_os_family();
         let pkg = match (os.as_str(), app_id) {
@@ -328,7 +335,7 @@ pub fn install_native_app(app_id: &str) -> Result<String, AppError> {
 }
 
 #[cfg(target_os = "linux")]
-fn install_uv_linux() -> Result<String, AppError> {
+fn install_uv_linux(proxy: &DownloadProxyConfig) -> Result<String, AppError> {
     use flate2::read::GzDecoder;
     use std::os::unix::fs::PermissionsExt;
 
@@ -349,28 +356,8 @@ fn install_uv_linux() -> Result<String, AppError> {
     let tmp_tar = std::env::temp_dir().join("zmpanel-uv-install.tar.gz");
     let _ = fs::remove_file(&tmp_tar);
 
-    let dl = Command::new("curl")
-        .args([
-            "-fsSL",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "180",
-            "-o",
-            &tmp_tar.to_string_lossy(),
-            &url,
-        ])
-        .output()
-        .map_err(|e| AppError::Internal(format!("调用 curl 下载 uv 失败: {}", e)))?;
-
-    if !dl.status.success() {
-        let _ = fs::remove_file(&tmp_tar);
-        return Err(AppError::BadRequest(format!(
-            "下载 uv 静态包失败 ({}): {}",
-            url,
-            String::from_utf8_lossy(&dl.stderr).trim()
-        )));
-    }
+    let effective_url = crate::updater::curl_download_to_file(&url, &tmp_tar, proxy, 180)?;
+    let _ = effective_url;
 
     let file = fs::File::open(&tmp_tar)
         .map_err(|e| AppError::Internal(format!("打开下载包失败: {}", e)))?;

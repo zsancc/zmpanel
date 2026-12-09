@@ -57,10 +57,12 @@ need_root() {
 }
 
 load_env() {
+  local env_override_proxy="${GH_PROXY:-}"
   if [ -f "$ENV_FILE" ]; then
     # shellcheck disable=SC1090
     . "$ENV_FILE"
   fi
+  [ -n "$env_override_proxy" ] && GH_PROXY="$env_override_proxy"
   if [ ! -x "$DAEMON_BIN" ] && [ -x /usr/local/bin/zmpaneld ]; then
     DAEMON_BIN="/usr/local/bin/zmpaneld"
   fi
@@ -75,6 +77,7 @@ HOST="${HOST}"
 DATA_DIR="${DATA_DIR}"
 SERVICE_NAME="${SERVICE_NAME}"
 REPO="${REPO}"
+GH_PROXY="${GH_PROXY}"
 MASTER_URL="${MASTER_URL}"
 NODE_ID="${NODE_ID}"
 NODE_TOKEN="${NODE_TOKEN}"
@@ -245,7 +248,7 @@ svc_state_text() {
 }
 
 cmd_info() {
-  local ver="" entry="" username="" totp="false"
+  local ver="" entry="" username="" totp="false" db_proxy=""
   if [ -x "$DAEMON_BIN" ] && [ -f "${DATA_DIR}/zmpanel.db" ]; then
     local out
     out="$("$DAEMON_BIN" --data-dir "$DATA_DIR" info 2>/dev/null || true)"
@@ -253,7 +256,9 @@ cmd_info() {
     entry="$(printf '%s\n' "$out" | awk -F= '$1=="ENTRY"{print $2}')"
     username="$(printf '%s\n' "$out" | awk -F= '$1=="USERNAME"{print $2}')"
     totp="$(printf '%s\n' "$out" | awk -F= '$1=="TOTP_ENABLED"{print $2}')"
+    db_proxy="$(printf '%s\n' "$out" | awk -F= '$1=="GH_PROXY"{print substr($0,10)}')"
   fi
+  [ -z "$GH_PROXY" ] && [ -n "$db_proxy" ] && GH_PROXY="$db_proxy"
   [ -z "$ver" ] && [ -x "$DAEMON_BIN" ] && ver="$("$DAEMON_BIN" --version 2>/dev/null | awk '{print $2}' || echo 'unknown')"
 
   local ip
@@ -279,6 +284,7 @@ cmd_info() {
   fi
   echo "  数据目录   : ${DATA_DIR}"
   echo "  服务端程序 : ${DAEMON_BIN}"
+  echo "  GitHub代理 : ${GH_PROXY:-(未配置，直连官方源)}"
   echo "============================================================"
 }
 
@@ -393,13 +399,70 @@ cmd_disable_2fa() {
   "$DAEMON_BIN" --data-dir "$DATA_DIR" disable-2fa
 }
 
+cmd_set_proxy() {
+  need_root
+  local new_proxy="${1:-}"
+  if [ -z "$new_proxy" ]; then
+    echo "当前 GitHub 代理前缀: ${GH_PROXY:-(直连官方源)}"
+    echo "可用开源节点示例："
+    echo "  - https://gh-proxy.com/"
+    echo "  - https://cdn.gh-proxy.com/"
+    echo "  - https://edgeone.gh-proxy.com/"
+    echo "  - https://ghfast.top/"
+    echo "  - 输入 none 关闭代理恢复直连，或输入你自建的代理站前缀"
+    printf "请输入 GitHub 代理前缀: "
+    read -r new_proxy </dev/tty || true
+  fi
+  if [ -z "$new_proxy" ]; then
+    warn "未输入内容，保持不变。"
+    return 0
+  fi
+  case "$new_proxy" in
+    none|NONE|off|OFF|direct|DIRECT)
+      GH_PROXY=""
+      save_env
+      [ -x "$DAEMON_BIN" ] && "$DAEMON_BIN" --data-dir "$DATA_DIR" set-proxy none 2>/dev/null || true
+      ok "已关闭 GitHub 代理前缀，恢复官方直连"
+      ;;
+    http://*|https://*)
+      case "$new_proxy" in
+        *"{url}"*|*"{no_scheme}"*|*"?"*|*"="*|*/) ;;
+        *) new_proxy="${new_proxy}/" ;;
+      esac
+      GH_PROXY="$new_proxy"
+      save_env
+      [ -x "$DAEMON_BIN" ] && "$DAEMON_BIN" --data-dir "$DATA_DIR" set-proxy "$GH_PROXY" 2>/dev/null || true
+      ok "GitHub 加速代理前缀已设置为: ${GH_PROXY}"
+      ;;
+    *)
+      err "代理前缀需以 http:// 或 https:// 开头（或输入 none 关闭）"
+      return 1
+      ;;
+  esac
+}
+
 proxy_url() {
   local url="$1"
-  if [ -n "$GH_PROXY" ]; then
-    echo "${GH_PROXY%/}/${url}"
-  else
+  if [ -z "$GH_PROXY" ]; then
     echo "$url"
+    return
   fi
+  case "$GH_PROXY" in
+    *"{url}"*)
+      echo "${GH_PROXY//\{url\}/$url}"
+      ;;
+    *"{no_scheme}"*)
+      local no_scheme="${url#https://}"
+      no_scheme="${no_scheme#http://}"
+      echo "${GH_PROXY//\{no_scheme\}/$no_scheme}"
+      ;;
+    *"?"|*"="|*"&")
+      echo "${GH_PROXY}${url}"
+      ;;
+    *)
+      echo "${GH_PROXY%/}/${url}"
+      ;;
+  esac
 }
 
 http_download() {
@@ -416,7 +479,10 @@ http_download() {
 
 cmd_upgrade() {
   need_root
-  local target asset base_url bin_url sha_url cli_url tmp_bin tmp_sha
+  if [ -z "$GH_PROXY" ] && [ -x "$DAEMON_BIN" ] && [ -f "${DATA_DIR}/zmpanel.db" ]; then
+    GH_PROXY="$("$DAEMON_BIN" --data-dir "$DATA_DIR" info 2>/dev/null | awk -F= '$1=="GH_PROXY"{print substr($0,10)}' || true)"
+  fi
+  local target asset base_url raw_bin_url raw_sha_url raw_cli_url bin_url sha_url cli_url tmp_bin tmp_sha
   target="$(detect_target)"
   asset="zmpanel-${target}"
   if [ "$VERSION" = "latest" ]; then
@@ -426,16 +492,30 @@ cmd_upgrade() {
     case "$tag" in v*) ;; *) tag="v${tag}" ;; esac
     base_url="https://github.com/${REPO}/releases/download/${tag}"
   fi
-  bin_url="$(proxy_url "${base_url}/${asset}")"
-  sha_url="$(proxy_url "${base_url}/${asset}.sha256")"
-  cli_url="$(proxy_url "https://raw.githubusercontent.com/${REPO}/main/scripts/zmpanel-cli.sh")"
+  raw_bin_url="${base_url}/${asset}"
+  raw_sha_url="${base_url}/${asset}.sha256"
+  raw_cli_url="https://raw.githubusercontent.com/${REPO}/main/scripts/zmpanel-cli.sh"
+  bin_url="$(proxy_url "$raw_bin_url")"
+  sha_url="$(proxy_url "$raw_sha_url")"
+  cli_url="$(proxy_url "$raw_cli_url")"
 
   tmp_bin="$(mktemp /tmp/zmpanel-upgrade.XXXXXX)"
   tmp_sha="${tmp_bin}.sha256"
   trap 'rm -f "$tmp_bin" "$tmp_sha"' RETURN
 
   info "正在下载最新版服务端: ${bin_url}"
-  http_download "$bin_url" "$tmp_bin"
+  if ! http_download "$bin_url" "$tmp_bin"; then
+    if [ -n "$GH_PROXY" ]; then
+      warn "通过代理前缀 (${GH_PROXY}) 下载失败，正在自动回退直连 GitHub..."
+      bin_url="$raw_bin_url"
+      sha_url="$raw_sha_url"
+      cli_url="$raw_cli_url"
+      http_download "$bin_url" "$tmp_bin"
+    else
+      err "下载失败！可先运行 'zmpanel proxy https://gh-proxy.com/' 开启加速后再升级。"
+      exit 1
+    fi
+  fi
   if http_download "$sha_url" "$tmp_sha" 2>/dev/null; then
     local expected actual
     expected="$(awk '{print $1}' "$tmp_sha")"
@@ -757,6 +837,7 @@ zmpanel 面板命令行管理工具（直接运行 `zmpanel` 打开交互式菜�
   zmpanel logs | 11            查看面板运行日志
   zmpanel upgrade | 12         一键升级面板到最新版本
   zmpanel uninstall | 13       卸载向导（支持单卸面板或连同 Nginx/Docker 等卸载）
+  zmpanel proxy [前缀|none]|14 设置 GitHub 下载加速代理前缀（与面板 Web 设置同步）
 EOF
 }
 
@@ -782,9 +863,10 @@ run_interactive_menu() {
     echo "  (11) 查看面板运行日志"
     echo "  (12) 一键升级到最新版"
     echo "  (13) 卸载面板（可选仅卸面板 / 清理数据 / 连同 Nginx、Docker 等卸载）"
+    echo "  (14) 设置 GitHub 加速代理前缀（当前: ${GH_PROXY:-直连}）"
     echo "   (0) 退出"
     echo "============================================================"
-    printf "请输入编号 [0-13]: "
+    printf "请输入编号 [0-14]: "
     local sel=""
     read -r sel </dev/tty || exit 0
     echo ""
@@ -802,6 +884,7 @@ run_interactive_menu() {
       11) cmd_logs ;;
       12) cmd_upgrade ;;
       13) cmd_uninstall ;;
+      14) cmd_set_proxy ;;
       0|q|Q|exit) exit 0 ;;
       *)  warn "无效编号: ${sel}" ;;
     esac
@@ -838,6 +921,7 @@ case "$SUB" in
   11|logs|log)        cmd_logs ;;
   12|upgrade|update)  cmd_upgrade ;;
   13|uninstall)       cmd_uninstall "$@" ;;
+  14|proxy)           cmd_set_proxy "${1:-}" ;;
   -v|--version)       "$DAEMON_BIN" --version ;;
   -h|--help|help)     print_help ;;
   *)

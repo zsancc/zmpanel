@@ -130,7 +130,8 @@ async function checkPanelUpdate() {
       }, 3500)
     }
   } catch (err: any) {
-    errorMsg.value = err?.message || '检查更新失败'
+    const raw = err?.message || '检查更新失败'
+    errorMsg.value = `${raw}（若国内直连 GitHub 慢或超时，可前往「系统设置」一键开启 GitHub 代理前缀加速）`
   } finally {
     checkingUpdate.value = false
   }
@@ -221,14 +222,16 @@ onBeforeUnmount(() => {
       class="zm-card p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
       style="border-color: var(--zm-accent)"
     >
-      <div class="space-y-1">
+      <div class="space-y-1 min-w-0">
         <div class="font-semibold text-sm" style="color: var(--zm-accent)">
           发现新版本 v{{ updateManifest.version }}（当前 v{{ auth.profile?.version }}）
         </div>
         <div class="opacity-80">{{ updateManifest.changelog }}</div>
+        <div class="font-mono text-[10px] opacity-70 break-all">下载源: {{ updateManifest.download_url }}</div>
         <div class="font-mono text-[10px] opacity-60">SHA256: {{ updateManifest.sha256 }}</div>
       </div>
       <div class="flex items-center gap-2">
+        <button class="zm-btn text-xs" :disabled="applyingUpdate" @click="router.push('/settings')">下载代理设置</button>
         <button class="zm-btn text-xs" :disabled="applyingUpdate" @click="updateManifest = null">稍后</button>
         <button class="zm-btn zm-btn-primary text-xs" :disabled="applyingUpdate" @click="applyPanelUpdateNow">
           <Download class="h-3.5 w-3.5" />

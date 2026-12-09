@@ -229,6 +229,11 @@ fn build_inner_router(state: AppState) -> Router {
         .route("/update/check", post(cluster::check_update))
         .route("/update/apply", post(cluster::apply_self_update))
         .route(
+            "/settings/proxy",
+            get(cluster::get_proxy_config).put(cluster::save_proxy_config),
+        )
+        .route("/settings/proxy/test", post(cluster::test_proxy_config))
+        .route(
             "/notify/config",
             get(cluster::get_notify_config).put(cluster::save_notify_config),
         )
