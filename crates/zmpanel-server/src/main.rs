@@ -158,12 +158,13 @@ async fn async_main(cli: Cli, run_mode: RunMode, db: Database) -> Result<()> {
             lock_minutes: 15,
         };
         println!("============================================================");
-        println!("  zmpanel Agent v{} 启动（极简无前端模式，主动反向连接 Master）", env!("CARGO_PKG_VERSION"));
+        println!("  zmpanel Agent v{} 启动（极简无前端模式，主动反向连接 Master，支持全功能安全透传）", env!("CARGO_PKG_VERSION"));
         println!("  数据目录 : {}", cli.data_dir.display());
         println!("  主控地址 : {}", config.master_url.as_deref().unwrap_or("(未配置 --master-url)"));
         println!("============================================================");
-        let db_arc = std::sync::Arc::new(db);
-        cluster::run_agent_loop(config, db_arc).await;
+        let state = AppState::new(config, db);
+        monitor::spawn_monitor_task(state.clone());
+        cluster::run_agent_loop(state).await;
         return Ok(());
     }
 
@@ -217,6 +218,7 @@ async fn async_main(cli: Cli, run_mode: RunMode, db: Database) -> Result<()> {
     cron_jobs::spawn_cron_scheduler(state.clone());
     websites::spawn_website_supervisor(state.clone());
     acme::spawn_acme_renewer(state.clone());
+    state.link.reload(state.clone());
 
     let app = routes::build_app(state.clone());
     let addr: SocketAddr = format!("{}:{}", cli.host, cli.port).parse()?;

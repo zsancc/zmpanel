@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { Bell, Download, Globe, KeyRound, Lock, Palette, Power, RotateCw, ScrollText, Shield, ShieldAlert, ShieldCheck, Zap } from 'lucide-vue-next'
 import { apiRequest, formatTimestamp } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
+import { useNodeStore } from '@/stores/node'
 import { ACCENT_PRESETS, THEME_PRESETS, useThemeStore } from '@/stores/theme'
 
 interface AuditLogItem {
@@ -19,6 +20,7 @@ interface AuditLogItem {
 const router = useRouter()
 const auth = useAuthStore()
 const theme = useThemeStore()
+const nodeStore = useNodeStore()
 
 const securityEntry = ref(auth.profile?.security_entry?.replace(/^\/+/, '') || '')
 const currentPassword = ref('')
@@ -488,6 +490,14 @@ onMounted(() => {
           <Power class="h-3.5 w-3.5" /> 重启服务器
         </button>
       </div>
+    </div>
+
+    <div
+      v-if="nodeStore.isRemote"
+      class="zm-card p-3 text-xs"
+      style="border-color: rgba(245, 158, 11, 0.5); color: #fbbf24"
+    >
+      提示：当前处于远程节点视图。安全入口、修改密码、2FA 与「面板原生 HTTPS」始终只作用于当前登录的主控面板；下方的「GitHub 代理加速」「告警通知」「操作审计日志」将直接作用于所选远程节点。
     </div>
 
     <div v-if="feedback" class="zm-card p-3 text-xs" style="border-color: var(--zm-accent); color: var(--zm-accent)">

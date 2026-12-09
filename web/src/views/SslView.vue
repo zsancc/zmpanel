@@ -2,6 +2,7 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { Copy, Download, Lock, Plus, RefreshCw, ScrollText, ShieldCheck, Trash2, Upload, X } from 'lucide-vue-next'
 import { apiRequest, formatTimestamp } from '@/api/client'
+import { copyTextToClipboard } from '@/utils/clipboard'
 
 interface SslCertificate {
   id: string
@@ -274,7 +275,10 @@ async function deleteCert(c: SslCertificate) {
 }
 
 function copyText(txt: string) {
-  navigator.clipboard.writeText(txt).then(() => showMsg('已复制到剪贴板'))
+  copyTextToClipboard(txt).then((ok) => {
+    if (ok) showMsg('已复制到剪贴板')
+    else errorMsg.value = '复制失败，请手动选中复制'
+  })
 }
 
 onMounted(loadCerts)

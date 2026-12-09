@@ -2,7 +2,7 @@ use std::sync::{Arc, RwLock};
 use zmpanel_core::{PanelConfig, SystemSnapshot};
 
 use crate::auth::LoginRateLimiter;
-use crate::cluster::ClusterHub;
+use crate::cluster::{ClusterHub, ClusterLinkManager};
 use crate::db::Database;
 use crate::panel_tls::PanelTlsState;
 use crate::websites::ProcessSupervisor;
@@ -15,13 +15,17 @@ pub struct AppState {
     pub latest_snapshot: Arc<RwLock<Option<SystemSnapshot>>>,
     pub supervisor: Arc<ProcessSupervisor>,
     pub cluster: Arc<ClusterHub>,
+    pub link: Arc<ClusterLinkManager>,
     pub tls: PanelTlsState,
 }
 
 impl AppState {
     pub fn new(config: PanelConfig, db: Database) -> Self {
+        Self::from_shared(config, Arc::new(db))
+    }
+
+    pub fn from_shared(config: PanelConfig, db_arc: Arc<Database>) -> Self {
         let data_dir = config.data_dir.clone();
-        let db_arc = Arc::new(db);
         let tls = PanelTlsState::new();
         tls.bootstrap_from_db(&db_arc, &data_dir);
         Self {
@@ -31,6 +35,7 @@ impl AppState {
             latest_snapshot: Arc::new(RwLock::new(None)),
             supervisor: ProcessSupervisor::new(),
             cluster: ClusterHub::new(),
+            link: ClusterLinkManager::new(),
             tls,
         }
     }
