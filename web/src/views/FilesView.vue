@@ -20,8 +20,9 @@ import {
   X,
 } from 'lucide-vue-next'
 import CodeEditor from '@/components/CodeEditor.vue'
-import { apiRequest, apiUrl, formatBytes, formatTimestamp, getStoredToken } from '@/api/client'
+import { apiRequest, apiUrl, formatBytes, formatTimestamp, nodeFetchHeaders } from '@/api/client'
 import { useThemeStore } from '@/stores/theme'
+import { copyTextToClipboard } from '@/utils/clipboard'
 
 interface FileEntry {
   name: string
@@ -154,11 +155,11 @@ async function saveEditor() {
 }
 
 async function copyAllEditorContent() {
-  try {
-    await navigator.clipboard.writeText(editingContent.value)
+  const ok = await copyTextToClipboard(editingContent.value)
+  if (ok) {
     copySuccess.value = true
     setTimeout(() => (copySuccess.value = false), 1800)
-  } catch {
+  } else {
     errorMsg.value = '浏览器剪贴板写入失败，请使用编辑器内 Ctrl+A / Ctrl+C'
   }
 }
@@ -284,11 +285,11 @@ async function handleUpload(ev: Event) {
 }
 
 function downloadItem(entry: FileEntry) {
-  const token = getStoredToken()
-  const url = `${apiUrl('/files/download')}?path=${encodeURIComponent(entry.path)}`
-  // Use authenticated fetch -> blob to support Bearer auth cleanly
+  const path = '/files/download'
+  const url = `${apiUrl(path)}?path=${encodeURIComponent(entry.path)}`
+  // Use authenticated fetch -> blob to support Bearer auth & X-Target-Node remote tunneling cleanly
   fetch(url, {
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    headers: nodeFetchHeaders(path),
     credentials: 'include',
   })
     .then((r) => {

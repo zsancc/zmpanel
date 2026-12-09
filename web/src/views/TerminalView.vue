@@ -8,13 +8,18 @@ import {
   Bookmark,
   ClipboardCopy,
   ClipboardPaste,
+  Eraser,
+  MousePointerClick,
   Play,
   Plus,
+  RefreshCw,
   Trash2,
   X,
 } from 'lucide-vue-next'
-import { apiRequest, getStoredToken, wsUrl } from '@/api/client'
+import { apiRequest, getActiveNodeId, getStoredToken, wsUrl } from '@/api/client'
+import { useNodeStore } from '@/stores/node'
 import { useThemeStore } from '@/stores/theme'
+import { copyTextToClipboard, readTextFromClipboard } from '@/utils/clipboard'
 
 interface CommandSnippet {
   id: string
@@ -34,26 +39,59 @@ interface TermTab {
   ws: WebSocket | null
 }
 
+interface ContextMenuState {
+  visible: boolean
+  x: number
+  y: number
+  hasSelection: boolean
+  hint: string
+}
+
 const route = useRoute()
 const theme = useThemeStore()
+const nodeStore = useNodeStore()
+
+const PREF_COPY_ON_SELECT = 'zmpanel_term_copy_on_select'
+const PREF_RIGHT_CLICK_SMART = 'zmpanel_term_right_click_smart'
 
 const tabs = ref<TermTab[]>([])
 const activeTabId = ref('')
 const containerRefs = new Map<string, HTMLElement>()
-const copyOnSelect = ref(false)
+const copyOnSelect = ref(localStorage.getItem(PREF_COPY_ON_SELECT) === '1')
+// Default ON: right-click copies when text is selected, pastes when nothing is selected (Xshell / Windows Terminal style)
+// Hold Shift + Right-Click or turn this off to open the full terminal context menu.
+const rightClickSmart = ref(localStorage.getItem(PREF_RIGHT_CLICK_SMART) !== '0')
 const snippetsOpen = ref(true)
 const snippets = ref<CommandSnippet[]>([])
 const toastMsg = ref('')
+
+const ctxMenu = ref<ContextMenuState>({
+  visible: false,
+  x: 0,
+  y: 0,
+  hasSelection: false,
+  hint: '',
+})
 
 // Add snippet modal
 const addModal = ref(false)
 const newSnippet = ref({ name: '', category: 'Docker', command: '', description: '' })
 
+watch(copyOnSelect, (v) => localStorage.setItem(PREF_COPY_ON_SELECT, v ? '1' : '0'))
+watch(rightClickSmart, (v) => localStorage.setItem(PREF_RIGHT_CLICK_SMART, v ? '1' : '0'))
+
 function showToast(msg: string) {
   toastMsg.value = msg
   setTimeout(() => {
     if (toastMsg.value === msg) toastMsg.value = ''
-  }, 2200)
+  }, 2400)
+}
+
+function closeContextMenu() {
+  if (ctxMenu.value.visible) {
+    ctxMenu.value.visible = false
+    ctxMenu.value.hint = ''
+  }
 }
 
 function getTermColors() {
@@ -79,9 +117,11 @@ function setContainerRef(id: string, el: any) {
 
 async function createTab(cwd = '') {
   const id = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+  const nodePrefix = nodeStore.isRemote && nodeStore.activeNode ? `${nodeStore.activeNode.name} · ` : ''
+  const baseTitle = cwd ? cwd.split('/').filter(Boolean).pop() || '终端' : `终端 ${tabs.value.length + 1}`
   const tab: TermTab = {
     id,
-    title: cwd ? cwd.split('/').filter(Boolean).pop() || '终端' : `终端 ${tabs.value.length + 1}`,
+    title: `${nodePrefix}${baseTitle}`,
     cwd,
     connected: false,
     term: null,
@@ -95,63 +135,20 @@ async function createTab(cwd = '') {
   mountTab(tab)
 }
 
-function mountTab(tab: TermTab) {
-  const el = containerRefs.get(tab.id)
-  if (!el) return
-
-  const term = new Terminal({
-    cursorBlink: true,
-    fontSize: 14,
-    fontFamily: '"JetBrains Mono", "Fira Code", Consolas, monospace',
-    scrollback: 5000,
-    theme: getTermColors(),
-  })
-  const fit = new FitAddon()
-  term.loadAddon(fit)
-  term.loadAddon(new WebLinksAddon())
-  term.open(el)
-  fit.fit()
-
-  // Fix Baota's infamous terminal copy/paste bug:
-  // Support Ctrl+Shift+C / Ctrl+Shift+V & Ctrl+C (when text selected) & Ctrl+V
-  term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
-    if (ev.type !== 'keydown') return true
-    const isCopy = (ev.ctrlKey && ev.shiftKey && ev.code === 'KeyC') || (ev.ctrlKey && !ev.shiftKey && ev.code === 'KeyC' && term.hasSelection())
-    if (isCopy) {
-      const sel = term.getSelection()
-      if (sel) {
-        navigator.clipboard.writeText(sel).then(() => showToast('已复制选中内容'))
-      }
-      return false
-    }
-    const isPaste = (ev.ctrlKey && ev.shiftKey && ev.code === 'KeyV') || (ev.ctrlKey && !ev.shiftKey && ev.code === 'KeyV')
-    if (isPaste) {
-      pasteToActive()
-      return false
-    }
-    return true
-  })
-
-  term.onSelectionChange(() => {
-    if (copyOnSelect.value) {
-      const sel = term.getSelection()
-      if (sel) {
-        navigator.clipboard.writeText(sel).catch(() => {})
-      }
-    }
-  })
+function connectTabSocket(tab: TermTab, term: Terminal) {
+  tab.ws?.close()
 
   const token = getStoredToken()
+  const activeNodeId = getActiveNodeId()
   const params = new URLSearchParams({
     cols: String(term.cols),
     rows: String(term.rows),
   })
   if (tab.cwd) params.set('cwd', tab.cwd)
   if (token) params.set('token', token)
+  if (activeNodeId && activeNodeId !== 'local') params.set('node_id', activeNodeId)
 
   const ws = new WebSocket(`${wsUrl('/terminal/ws')}?${params.toString()}`)
-  tab.term = term
-  tab.fit = fit
   tab.ws = ws
 
   ws.onopen = () => {
@@ -178,16 +175,105 @@ function mountTab(tab: TermTab) {
   ws.onclose = () => {
     tab.connected = false
   }
+}
+
+function mountTab(tab: TermTab) {
+  const el = containerRefs.get(tab.id)
+  if (!el) return
+
+  const term = new Terminal({
+    cursorBlink: true,
+    fontSize: 14,
+    fontFamily: '"JetBrains Mono", "Fira Code", Consolas, monospace',
+    scrollback: 5000,
+    rightClickSelectsWord: false,
+    theme: getTermColors(),
+  })
+  const fit = new FitAddon()
+  term.loadAddon(fit)
+  term.loadAddon(new WebLinksAddon())
+  term.open(el)
+  fit.fit()
+
+  // Native-feeling keyboard shortcuts (Windows Terminal / Xshell / macOS Terminal parity):
+  // - Ctrl+C (when text selected), Ctrl+Shift+C, Cmd+C, Ctrl+Insert => Copy (with HTTP fallback)
+  // - Ctrl+C (no selection) => pass through as SIGINT (^C)
+  // - Ctrl+V / Cmd+V => return false WITHOUT preventDefault so browser fires native `paste` directly
+  //   into xterm's textarea (works on HTTP & self-signed HTTPS, zero permission prompt, never double-pastes!)
+  // - Ctrl+Shift+V / Shift+Insert => preventDefault + explicit clipboard read via term.paste()
+  term.attachCustomKeyEventHandler((ev: KeyboardEvent) => {
+    if (ev.type !== 'keydown') return true
+
+    const key = ev.key.toLowerCase()
+    const isPrimaryCtrl = (ev.ctrlKey && !ev.altKey) || (ev.metaKey && !ev.altKey)
+
+    // Copy: Ctrl+Shift+C | Cmd+C (with selection) | Ctrl+C (with selection) | Ctrl+Insert
+    const isExplicitCopy =
+      (ev.ctrlKey && ev.shiftKey && !ev.altKey && (ev.code === 'KeyC' || key === 'c')) ||
+      (ev.ctrlKey && !ev.shiftKey && !ev.altKey && ev.code === 'Insert')
+    const isSmartCopy =
+      isPrimaryCtrl && !ev.shiftKey && (ev.code === 'KeyC' || key === 'c') && term.hasSelection()
+
+    if (isExplicitCopy || isSmartCopy) {
+      ev.preventDefault()
+      const sel = term.getSelection()
+      if (sel) {
+        copyTextToClipboard(sel).then((ok) => {
+          term.focus()
+          if (ok) {
+            term.clearSelection()
+            showToast('已复制选中内容')
+          } else {
+            showToast('复制失败，请重试')
+          }
+        })
+      }
+      return false
+    }
+
+    // Native Ctrl+V / Cmd+V: let browser emit genuine ClipboardEvent('paste') to xterm's textarea!
+    // Never call preventDefault() or navigator.clipboard.readText() here to prevent permission errors & double paste.
+    if (isPrimaryCtrl && !ev.shiftKey && (ev.code === 'KeyV' || key === 'v')) {
+      return false
+    }
+
+    // Ctrl+Shift+V or Shift+Insert: prevent default and invoke clipboard paste explicitly
+    const isShiftPaste =
+      (ev.ctrlKey && ev.shiftKey && !ev.altKey && (ev.code === 'KeyV' || key === 'v')) ||
+      (ev.shiftKey && !ev.ctrlKey && !ev.altKey && ev.code === 'Insert')
+    if (isShiftPaste) {
+      ev.preventDefault()
+      pasteToActive()
+      return false
+    }
+
+    return true
+  })
+
+  term.onSelectionChange(() => {
+    if (copyOnSelect.value) {
+      const sel = term.getSelection()
+      if (sel) {
+        copyTextToClipboard(sel).then((ok) => {
+          if (ok) showToast('已自动复制选中内容')
+        })
+      }
+    }
+  })
+
+  tab.term = term
+  tab.fit = fit
+  connectTabSocket(tab, term)
 
   term.onData((data) => {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'input', data }))
+    if (tab.ws && tab.ws.readyState === WebSocket.OPEN) {
+      tab.ws.send(JSON.stringify({ type: 'input', data }))
     }
   })
 
   term.onResize(({ cols, rows }) => {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'resize', cols, rows }))
+    if (tab.ws && tab.ws.readyState === WebSocket.OPEN) {
+      tab.ws.send(JSON.stringify({ type: 'resize', cols, rows }))
     }
   })
 }
@@ -196,35 +282,125 @@ function getActiveTab(): TermTab | undefined {
   return tabs.value.find((t) => t.id === activeTabId.value)
 }
 
-function sendInputToActive(text: string) {
+function sendInputToActive(text: string, useBracketedPaste = false) {
   const tab = getActiveTab()
   if (!tab || !tab.ws || tab.ws.readyState !== WebSocket.OPEN) {
     showToast('当前终端未连接')
     return
   }
-  tab.ws.send(JSON.stringify({ type: 'input', data: text }))
+  if (useBracketedPaste && tab.term) {
+    tab.term.paste(text)
+  } else {
+    tab.ws.send(JSON.stringify({ type: 'input', data: text }))
+  }
   tab.term?.focus()
 }
 
-function copySelectionFromActive() {
+async function copySelectionFromActive() {
+  closeContextMenu()
   const tab = getActiveTab()
   const sel = tab?.term?.getSelection()
   if (!sel) {
     showToast('请先在终端中拖拽选中文本')
+    tab?.term?.focus()
     return
   }
-  navigator.clipboard.writeText(sel).then(() => showToast('已复制到剪贴板'))
+  const ok = await copyTextToClipboard(sel)
+  tab?.term?.focus()
+  if (ok) {
+    tab?.term?.clearSelection()
+    showToast('已复制到剪贴板')
+  } else {
+    showToast('复制失败，请尝试 Ctrl+C')
+  }
 }
 
-async function pasteToActive() {
-  try {
-    const text = await navigator.clipboard.readText()
-    if (text) {
-      sendInputToActive(text)
-    }
-  } catch {
-    showToast('无法读取剪贴板，请确认浏览器已授予剪贴板权限')
+async function pasteToActive(openMenuOnDenied?: { x: number; y: number }) {
+  closeContextMenu()
+  const tab = getActiveTab()
+  if (!tab || !tab.ws || tab.ws.readyState !== WebSocket.OPEN) {
+    showToast('当前终端未连接')
+    return
   }
+  const res = await readTextFromClipboard()
+  if (res.ok) {
+    if (res.text) {
+      if (tab.term) {
+        tab.term.paste(res.text)
+      } else {
+        tab.ws.send(JSON.stringify({ type: 'input', data: res.text }))
+      }
+    }
+    tab.term?.focus()
+    return
+  }
+  const msg = res.reason || '请直接按 Ctrl+V 粘贴'
+  showToast(msg)
+  if (openMenuOnDenied) {
+    openCustomContextMenu(openMenuOnDenied.x, openMenuOnDenied.y, !!tab.term?.hasSelection(), msg)
+  }
+  tab.term?.focus()
+}
+
+function openCustomContextMenu(clientX: number, clientY: number, hasSelection: boolean, hint = '') {
+  const menuW = 220
+  const menuH = hint ? 290 : 230
+  const x = Math.min(clientX, Math.max(8, window.innerWidth - menuW - 8))
+  const y = Math.min(clientY, Math.max(8, window.innerHeight - menuH - 8))
+  ctxMenu.value = { visible: true, x, y, hasSelection, hint }
+}
+
+async function handleTerminalContextMenu(ev: MouseEvent, tab: TermTab) {
+  ev.preventDefault()
+  ev.stopPropagation()
+  activeTabId.value = tab.id
+
+  const term = tab.term
+  const hasSel = !!term?.hasSelection()
+
+  // Smart right-click mode (Xshell / Windows Terminal style) unless Shift is held to force menu
+  if (rightClickSmart.value && !ev.shiftKey) {
+    if (hasSel && term) {
+      const sel = term.getSelection()
+      const ok = await copyTextToClipboard(sel)
+      term.focus()
+      if (ok) {
+        term.clearSelection()
+        showToast('右键已复制选中内容')
+      } else {
+        showToast('复制失败，请尝试 Ctrl+C')
+      }
+      return
+    }
+    await pasteToActive({ x: ev.clientX, y: ev.clientY })
+    return
+  }
+
+  openCustomContextMenu(ev.clientX, ev.clientY, hasSel)
+}
+
+function selectAllActive() {
+  closeContextMenu()
+  const tab = getActiveTab()
+  tab?.term?.selectAll()
+  tab?.term?.focus()
+}
+
+function clearActiveScreen() {
+  closeContextMenu()
+  const tab = getActiveTab()
+  if (tab?.ws && tab.ws.readyState === WebSocket.OPEN) {
+    tab.ws.send(JSON.stringify({ type: 'input', data: '\x0c' }))
+  }
+  tab?.term?.focus()
+}
+
+function reconnectActiveTab() {
+  closeContextMenu()
+  const tab = getActiveTab()
+  if (!tab || !tab.term) return
+  tab.term.writeln('\r\n\x1b[36m[正在重新连接终端会话...]\x1b[0m')
+  connectTabSocket(tab, tab.term)
 }
 
 function closeTab(id: string) {
@@ -289,10 +465,12 @@ onMounted(() => {
   const initCwd = typeof route.query.cwd === 'string' ? route.query.cwd : ''
   createTab(initCwd)
   window.addEventListener('resize', fitActive)
+  window.addEventListener('click', closeContextMenu)
 })
 
 onBeforeUnmount(() => {
   window.removeEventListener('resize', fitActive)
+  window.removeEventListener('click', closeContextMenu)
   for (const t of tabs.value) {
     t.ws?.close()
     t.term?.dispose()
@@ -329,18 +507,29 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2.5">
         <span v-if="toastMsg" class="text-xs font-medium" style="color: var(--zm-accent)">
           {{ toastMsg }}
         </span>
-        <label class="flex items-center gap-1.5 text-xs cursor-pointer">
+        <label
+          class="flex items-center gap-1.5 text-xs cursor-pointer select-none"
+          title="开启后：有选中时右键立即复制，无选中时右键立即粘贴（按住 Shift+右键 或关闭此项可弹出终端右键菜单）"
+        >
+          <input v-model="rightClickSmart" type="checkbox" />
+          <MousePointerClick class="h-3.5 w-3.5 opacity-75" />
+          右键复制/粘贴
+        </label>
+        <label
+          class="flex items-center gap-1.5 text-xs cursor-pointer select-none"
+          title="拖拽选中文本后自动写入剪贴板"
+        >
           <input v-model="copyOnSelect" type="checkbox" />
           选中即复制
         </label>
-        <button class="zm-btn !py-1 !px-2 text-xs" title="复制选中文本 (Ctrl+Shift+C)" @click="copySelectionFromActive">
+        <button class="zm-btn !py-1 !px-2 text-xs" title="复制选中文本 (Ctrl+C / Ctrl+Shift+C)" @click="copySelectionFromActive">
           <ClipboardCopy class="h-3.5 w-3.5" /> 复制
         </button>
-        <button class="zm-btn !py-1 !px-2 text-xs" title="粘贴剪贴板 (Ctrl+Shift+V)" @click="pasteToActive">
+        <button class="zm-btn !py-1 !px-2 text-xs" title="粘贴剪贴板 (Ctrl+V / Ctrl+Shift+V)" @click="pasteToActive()">
           <ClipboardPaste class="h-3.5 w-3.5" /> 粘贴
         </button>
         <button class="zm-btn !py-1 !px-2 text-xs" @click="snippetsOpen = !snippetsOpen">
@@ -354,6 +543,7 @@ onBeforeUnmount(() => {
       <div
         class="flex-1 min-w-0 rounded-xl overflow-hidden border p-2 relative"
         style="background: var(--zm-term-bg); border-color: var(--zm-border)"
+        @contextmenu.prevent
       >
         <div
           v-for="tab in tabs"
@@ -361,6 +551,7 @@ onBeforeUnmount(() => {
           v-show="activeTabId === tab.id"
           :ref="(el) => setContainerRef(tab.id, el)"
           class="h-full w-full"
+          @contextmenu="handleTerminalContextMenu($event, tab)"
         />
         <div
           v-if="tabs.length === 0"
@@ -402,7 +593,7 @@ onBeforeUnmount(() => {
             <div class="flex items-center justify-between pt-1">
               <button
                 class="zm-btn !py-0.5 !px-2 text-[11px]"
-                @click="sendInputToActive(s.command)"
+                @click="sendInputToActive(s.command, true)"
               >
                 填入命令
               </button>
@@ -421,6 +612,70 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
+    </div>
+
+    <!-- Custom Terminal Context Menu (never shows browser's View Source / Save As menu) -->
+    <div
+      v-if="ctxMenu.visible"
+      class="fixed z-50 w-56 zm-card p-1.5 shadow-2xl text-xs space-y-0.5"
+      :style="{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px` }"
+      @click.stop
+      @contextmenu.prevent
+    >
+      <div
+        v-if="ctxMenu.hint"
+        class="px-2.5 py-1.5 mb-1 rounded text-[11px] leading-snug"
+        style="background: rgba(245, 158, 11, 0.14); color: #fbbf24"
+      >
+        {{ ctxMenu.hint }}
+      </div>
+      <button
+        type="button"
+        class="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-white/10 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+        :disabled="!ctxMenu.hasSelection"
+        @click="copySelectionFromActive"
+      >
+        <span class="flex items-center gap-2"><ClipboardCopy class="h-3.5 w-3.5" /> 复制</span>
+        <span class="text-[10px] opacity-60 font-mono">Ctrl+C</span>
+      </button>
+      <button
+        type="button"
+        class="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-white/10 transition cursor-pointer"
+        @click="pasteToActive()"
+      >
+        <span class="flex items-center gap-2"><ClipboardPaste class="h-3.5 w-3.5" /> 粘贴</span>
+        <span class="text-[10px] opacity-60 font-mono">Ctrl+V</span>
+      </button>
+      <div class="my-1 border-t" style="border-color: var(--zm-border)" />
+      <button
+        type="button"
+        class="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-white/10 transition cursor-pointer"
+        @click="selectAllActive"
+      >
+        <span>全选终端内容</span>
+      </button>
+      <button
+        type="button"
+        class="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-white/10 transition cursor-pointer"
+        @click="clearActiveScreen"
+      >
+        <span class="flex items-center gap-2"><Eraser class="h-3.5 w-3.5" /> 清屏</span>
+        <span class="text-[10px] opacity-60 font-mono">Ctrl+L</span>
+      </button>
+      <button
+        type="button"
+        class="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-white/10 transition cursor-pointer"
+        @click="closeContextMenu(); createTab()"
+      >
+        <span class="flex items-center gap-2"><Plus class="h-3.5 w-3.5" /> 新建终端标签</span>
+      </button>
+      <button
+        type="button"
+        class="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-white/10 transition cursor-pointer"
+        @click="reconnectActiveTab"
+      >
+        <span class="flex items-center gap-2"><RefreshCw class="h-3.5 w-3.5" /> 重新连接</span>
+      </button>
     </div>
 
     <!-- Add Snippet Modal -->

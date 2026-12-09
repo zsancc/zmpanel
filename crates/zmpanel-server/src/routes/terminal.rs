@@ -10,6 +10,7 @@ use uuid::Uuid;
 use zmpanel_core::{ApiResponse, AppError, CommandSnippet};
 
 use crate::auth::{AuthUser, ClientIp, authenticate_token, extract_token_from_headers};
+use crate::cluster;
 use crate::error::ServerResult;
 use crate::state::AppState;
 use crate::terminal;
@@ -20,6 +21,7 @@ pub struct TerminalWsQuery {
     pub cols: Option<u16>,
     pub rows: Option<u16>,
     pub token: Option<String>,
+    pub node_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -46,6 +48,29 @@ pub async fn ws_terminal(
     let cwd = query.cwd.clone();
     let cols = query.cols.unwrap_or(120);
     let rows = query.rows.unwrap_or(32);
+    let target_node = query
+        .node_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "local");
+
+    if let Some(nid) = target_node {
+        if !state.cluster.is_online(&nid) {
+            return Err(AppError::BadRequest(format!("节点 {} 当前离线，无法打开远程终端", nid)).into());
+        }
+        let _ = state.db.write_audit(
+            &auth.user.username,
+            &auth.client_ip,
+            "terminal.remote_open",
+            &nid,
+            cwd.as_deref().unwrap_or("default"),
+        );
+        let st = state.clone();
+        let actor = auth.user.username;
+        let client_ip = auth.client_ip;
+        return Ok(ws.on_upgrade(move |socket| {
+            cluster::bridge_remote_terminal_socket(st, nid, socket, cwd, cols, rows, actor, client_ip)
+        }));
+    }
 
     let _ = state.db.write_audit(
         &auth.user.username,

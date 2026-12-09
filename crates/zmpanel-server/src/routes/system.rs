@@ -225,27 +225,35 @@ pub async fn list_nodes(
             NodeSummary {
                 id: "local".to_string(),
                 name: format!("本机 ({})", s.hostname),
+                group_name: "本机".to_string(),
                 mode: format!("{:?}", cfg.mode).to_lowercase(),
                 status: "online".to_string(),
                 os_name: format!("{} {}", s.os_name, s.os_version),
                 arch: s.arch,
+                version: env!("CARGO_PKG_VERSION").to_string(),
                 cpu_usage: s.cpu_usage,
                 mem_used_pct: mem_pct,
                 last_seen: s.timestamp,
                 is_local: true,
+                panel_url: String::new(),
+                access_scope: "full".to_string(),
             }
         }
         None => NodeSummary {
             id: "local".to_string(),
             name: "本机节点".to_string(),
+            group_name: "本机".to_string(),
             mode: format!("{:?}", cfg.mode).to_lowercase(),
             status: "online".to_string(),
             os_name: std::env::consts::OS.to_string(),
             arch: std::env::consts::ARCH.to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
             cpu_usage: 0.0,
             mem_used_pct: 0.0,
             last_seen: Utc::now().timestamp(),
             is_local: true,
+            panel_url: String::new(),
+            access_scope: "full".to_string(),
         },
     };
     let mut all_nodes = vec![local];
@@ -258,8 +266,13 @@ pub async fn list_nodes(
             };
             all_nodes.push(NodeSummary {
                 id: n.id,
-                name: format!("[{}] {}", n.group_name, n.name),
-                mode: "agent".to_string(),
+                name: n.name,
+                group_name: n.group_name,
+                mode: if n.panel_url.is_empty() {
+                    "agent".to_string()
+                } else {
+                    "panel".to_string()
+                },
                 status,
                 os_name: if n.os_name.is_empty() {
                     "等待接入".to_string()
@@ -267,10 +280,17 @@ pub async fn list_nodes(
                     n.os_name
                 },
                 arch: if n.arch.is_empty() { "-".to_string() } else { n.arch },
+                version: n.agent_version,
                 cpu_usage: n.cpu_usage,
                 mem_used_pct: n.mem_used_pct,
                 last_seen: n.last_seen,
                 is_local: false,
+                panel_url: n.panel_url,
+                access_scope: if n.access_scope.is_empty() {
+                    "full".to_string()
+                } else {
+                    n.access_scope
+                },
             });
         }
     }

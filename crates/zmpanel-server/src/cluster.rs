@@ -1,4 +1,9 @@
-use axum::extract::ws::{Message, WebSocket};
+use axum::{
+    Router,
+    body::Body,
+    extract::ws::{Message, WebSocket},
+    http::{HeaderName, HeaderValue, Method, Request, StatusCode, Uri},
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
@@ -11,18 +16,27 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use sysinfo::{Networks, Pid, ProcessesToUpdate, System};
 use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tower::ServiceExt;
 use tracing::{info, warn};
 use uuid::Uuid;
 use zmpanel_core::{
-    AgentToMasterMsg, AppError, BackupItem, ClusterJobResult, MasterBackupRecord,
-    MasterToAgentMsg, PanelConfig,
+    AgentToMasterMsg, AppError, BackupItem, ClusterJobResult, ClusterLinkConfig, ClusterLinkStatus,
+    MasterBackupRecord, MasterToAgentMsg, PanelConfig,
 };
 
+use crate::auth::TunnelTrustedAuth;
 use crate::backup::{self, CreateBackupRequest};
 use crate::db::Database;
 use crate::files;
+use crate::panel_tls;
+use crate::routes;
 use crate::state::AppState;
+use crate::terminal::{self, ClientMsg as TermClientMsg, PtyEvent, PtySessionHandle, ServerMsg as TermServerMsg};
 use crate::updater;
+
+pub const SETTING_CLUSTER_LINK: &str = "cluster_link_config";
+pub const MAX_TUNNEL_HTTP_BYTES: usize = 32 * 1024 * 1024; // 32 MiB bounded cap for 256MB NAT VPS safety
 
 #[derive(Debug, Clone)]
 pub struct PendingResult {
@@ -34,13 +48,28 @@ pub struct PendingResult {
     pub archive_summary: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ProxiedHttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteTerminalEvent {
+    pub event_type: String,
+    pub data: String,
+}
+
 const STREAM_CHUNK_BYTES: usize = 256 * 1024; // 256 KiB per WS frame (<1MB peak RAM)
 
-/// Master-side connection hub for outbound-connected NAT Agent nodes.
+/// Master-side connection hub for outbound-connected Agent & dual-role full panel nodes.
 #[derive(Default)]
 pub struct ClusterHub {
     agents: Mutex<HashMap<String, mpsc::Sender<MasterToAgentMsg>>>,
     pending: Mutex<HashMap<String, oneshot::Sender<PendingResult>>>,
+    http_pending: Mutex<HashMap<String, (String, oneshot::Sender<ProxiedHttpResponse>)>>,
+    terminal_sessions: Mutex<HashMap<String, (String, mpsc::Sender<RemoteTerminalEvent>)>>,
     chunk_sinks: Mutex<HashMap<String, PathBuf>>,
 }
 
@@ -61,6 +90,156 @@ impl ClusterHub {
             .lock()
             .expect("hub lock poisoned")
             .remove(node_id);
+
+        // Immediately fail in-flight tunneled HTTP requests targeting the disconnected node
+        {
+            let mut hp = self.http_pending.lock().expect("http_pending poisoned");
+            hp.retain(|_, (nid, _)| nid != node_id);
+        }
+
+        // Notify and clean up all active remote terminal sessions on the disconnected node
+        let stale_terms: Vec<mpsc::Sender<RemoteTerminalEvent>> = {
+            let mut ts = self
+                .terminal_sessions
+                .lock()
+                .expect("terminal_sessions poisoned");
+            let mut removed = Vec::new();
+            let keys: Vec<String> = ts
+                .iter()
+                .filter(|(_, (nid, _))| nid == node_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in keys {
+                if let Some((_, tx)) = ts.remove(&k) {
+                    removed.push(tx);
+                }
+            }
+            removed
+        };
+        for tx in stale_terms {
+            let _ = tx.try_send(RemoteTerminalEvent {
+                event_type: "exit".to_string(),
+                data: "与目标节点的隧道连接已断开".to_string(),
+            });
+        }
+    }
+
+    pub fn complete_http_proxy(&self, req_id: &str, resp: ProxiedHttpResponse) {
+        if let Some((_, tx)) = self
+            .http_pending
+            .lock()
+            .expect("http_pending poisoned")
+            .remove(req_id)
+        {
+            let _ = tx.send(resp);
+        }
+    }
+
+    pub async fn proxy_http_request(
+        &self,
+        node_id: &str,
+        method: String,
+        path_and_query: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        actor: String,
+        client_ip: String,
+        timeout_secs: u64,
+    ) -> Result<ProxiedHttpResponse, AppError> {
+        if body.len() > MAX_TUNNEL_HTTP_BYTES {
+            return Err(AppError::BadRequest(format!(
+                "单次隧道请求体超过 {} MB 上限，请点击节点「独立直连 ↗」直传大文件",
+                MAX_TUNNEL_HTTP_BYTES / (1024 * 1024)
+            )));
+        }
+        let tx = self
+            .agents
+            .lock()
+            .expect("hub lock poisoned")
+            .get(node_id)
+            .cloned()
+            .ok_or_else(|| AppError::NotFound(format!("节点 {} 当前离线，无法远程管理", node_id)))?;
+
+        let req_id = Uuid::new_v4().to_string();
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.http_pending
+            .lock()
+            .expect("http_pending poisoned")
+            .insert(req_id.clone(), (node_id.to_string(), resp_tx));
+
+        let msg = MasterToAgentMsg::ProxyHttpReq {
+            request_id: req_id.clone(),
+            method,
+            path_and_query,
+            headers,
+            body_b64: if body.is_empty() {
+                String::new()
+            } else {
+                B64.encode(&body)
+            },
+            actor,
+            client_ip,
+        };
+
+        if tx.send(msg).await.is_err() {
+            self.http_pending
+                .lock()
+                .expect("http_pending poisoned")
+                .remove(&req_id);
+            return Err(AppError::Internal(format!(
+                "向节点 {} 转发请求失败（通道已关闭）",
+                node_id
+            )));
+        }
+
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), resp_rx).await {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(_)) => Err(AppError::Internal(format!(
+                "节点 {} 在请求处理期间断开了连接",
+                node_id
+            ))),
+            Err(_) => {
+                self.http_pending
+                    .lock()
+                    .expect("http_pending poisoned")
+                    .remove(&req_id);
+                Err(AppError::Internal(format!(
+                    "等待节点 {} 响应超时 ({}s)",
+                    node_id, timeout_secs
+                )))
+            }
+        }
+    }
+
+    pub fn register_terminal_session(
+        &self,
+        session_id: &str,
+        node_id: &str,
+        tx: mpsc::Sender<RemoteTerminalEvent>,
+    ) {
+        self.terminal_sessions
+            .lock()
+            .expect("terminal_sessions poisoned")
+            .insert(session_id.to_string(), (node_id.to_string(), tx));
+    }
+
+    pub fn unregister_terminal_session(&self, session_id: &str) {
+        self.terminal_sessions
+            .lock()
+            .expect("terminal_sessions poisoned")
+            .remove(session_id);
+    }
+
+    pub fn push_terminal_event(&self, session_id: &str, event: RemoteTerminalEvent) {
+        let target = self
+            .terminal_sessions
+            .lock()
+            .expect("terminal_sessions poisoned")
+            .get(session_id)
+            .map(|(_, tx)| tx.clone());
+        if let Some(tx) = target {
+            let _ = tx.try_send(event);
+        }
     }
 
     pub fn is_online(&self, node_id: &str) -> bool {
@@ -198,6 +377,8 @@ pub async fn handle_agent_socket(state: AppState, node_id: String, socket: WebSo
                             arch,
                             version,
                             mem_total_bytes,
+                            panel_url,
+                            access_scope,
                             ..
                         } => {
                             let _ = state.db.update_cluster_node_hello(
@@ -207,6 +388,8 @@ pub async fn handle_agent_socket(state: AppState, node_id: String, socket: WebSo
                                 &arch,
                                 &version,
                                 mem_total_bytes,
+                                &panel_url,
+                                &access_scope,
                             );
                         }
                         AgentToMasterMsg::Heartbeat {
@@ -258,6 +441,36 @@ pub async fn handle_agent_socket(state: AppState, node_id: String, socket: WebSo
                                     archive_name,
                                     archive_summary,
                                 },
+                            );
+                        }
+                        AgentToMasterMsg::ProxyHttpResp {
+                            request_id,
+                            status,
+                            headers,
+                            body_b64,
+                        } => {
+                            let body = if body_b64.is_empty() {
+                                Vec::new()
+                            } else {
+                                B64.decode(body_b64.as_bytes()).unwrap_or_default()
+                            };
+                            state.cluster.complete_http_proxy(
+                                &request_id,
+                                ProxiedHttpResponse {
+                                    status,
+                                    headers,
+                                    body,
+                                },
+                            );
+                        }
+                        AgentToMasterMsg::TerminalEvent {
+                            session_id,
+                            event_type,
+                            data,
+                        } => {
+                            state.cluster.push_terminal_event(
+                                &session_id,
+                                RemoteTerminalEvent { event_type, data },
                             );
                         }
                     }
@@ -506,11 +719,401 @@ pub async fn push_restore_to_agent(
     }
 }
 
+/// Bridge an authenticated Master browser WebSocket to a remote node's PTY over the reverse tunnel.
+pub async fn bridge_remote_terminal_socket(
+    state: AppState,
+    node_id: String,
+    socket: WebSocket,
+    cwd: Option<String>,
+    cols: u16,
+    rows: u16,
+    actor: String,
+    client_ip: String,
+) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let session_id = Uuid::new_v4().to_string();
+    let (ev_tx, mut ev_rx) = mpsc::channel::<RemoteTerminalEvent>(128);
+
+    state
+        .cluster
+        .register_terminal_session(&session_id, &node_id, ev_tx);
+
+    if let Err(err) = state
+        .cluster
+        .send_msg(
+            &node_id,
+            MasterToAgentMsg::TerminalOpen {
+                session_id: session_id.clone(),
+                cwd,
+                cols,
+                rows,
+                actor,
+                client_ip,
+            },
+        )
+        .await
+    {
+        state.cluster.unregister_terminal_session(&session_id);
+        let _ = terminal::send_json(
+            &mut ws_tx,
+            &TermServerMsg::Error {
+                message: err.to_string(),
+            },
+        )
+        .await;
+        return;
+    }
+
+    let (out_tx, mut out_rx) = mpsc::channel::<TermServerMsg>(128);
+    let out_tx_ev = out_tx.clone();
+    let forward_ev = tokio::spawn(async move {
+        while let Some(ev) = ev_rx.recv().await {
+            let msg = match ev.event_type.as_str() {
+                "output" => TermServerMsg::Output { data: ev.data },
+                "error" => TermServerMsg::Error { message: ev.data },
+                _ => TermServerMsg::Exit { message: ev.data },
+            };
+            let is_exit = matches!(msg, TermServerMsg::Exit { .. });
+            if out_tx_ev.send(msg).await.is_err() || is_exit {
+                break;
+            }
+        }
+    });
+
+    let write_task = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            if terminal::send_json(&mut ws_tx, &msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(Ok(frame)) = ws_rx.next().await {
+        match frame {
+            Message::Text(txt) => {
+                if let Ok(parsed) = serde_json::from_str::<TermClientMsg>(&txt) {
+                    match parsed {
+                        TermClientMsg::Input { data } => {
+                            if state
+                                .cluster
+                                .send_msg(
+                                    &node_id,
+                                    MasterToAgentMsg::TerminalInput {
+                                        session_id: session_id.clone(),
+                                        data,
+                                    },
+                                )
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        TermClientMsg::Resize { cols, rows } => {
+                            let _ = state
+                                .cluster
+                                .send_msg(
+                                    &node_id,
+                                    MasterToAgentMsg::TerminalResize {
+                                        session_id: session_id.clone(),
+                                        cols,
+                                        rows,
+                                    },
+                                )
+                                .await;
+                        }
+                        TermClientMsg::Ping => {
+                            let _ = out_tx.send(TermServerMsg::Pong).await;
+                        }
+                    }
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    let _ = state
+        .cluster
+        .send_msg(
+            &node_id,
+            MasterToAgentMsg::TerminalClose {
+                session_id: session_id.clone(),
+            },
+        )
+        .await;
+    state.cluster.unregister_terminal_session(&session_id);
+    forward_ev.abort();
+    write_task.abort();
+}
+
+// =========================================================================
+// Dual-Role Outbound Cluster Link Manager (Full Panel + Managed Node)
+// =========================================================================
+
+#[derive(Default)]
+struct ClusterLinkRuntime {
+    handle: Option<JoinHandle<()>>,
+    connected: bool,
+    active_master_url: String,
+    last_error: String,
+}
+
+#[derive(Default)]
+pub struct ClusterLinkManager {
+    inner: Mutex<ClusterLinkRuntime>,
+}
+
+impl ClusterLinkManager {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn set_connected(&self, master_url: &str) {
+        let mut rt = self.inner.lock().expect("link lock poisoned");
+        rt.connected = true;
+        rt.active_master_url = master_url.to_string();
+        rt.last_error.clear();
+    }
+
+    pub fn set_disconnected(&self, err: String) {
+        let mut rt = self.inner.lock().expect("link lock poisoned");
+        rt.connected = false;
+        rt.last_error = err;
+    }
+
+    pub fn status(&self, db: &Database) -> ClusterLinkStatus {
+        let cfg = load_cluster_link_config(db);
+        let rt = self.inner.lock().expect("link lock poisoned");
+        ClusterLinkStatus {
+            config: cfg,
+            connected: rt.connected,
+            active_master_url: rt.active_master_url.clone(),
+            last_error: rt.last_error.clone(),
+        }
+    }
+
+    /// Hot-start, restart, or stop the outbound link task based on persisted SQLite config.
+    pub fn reload(&self, state: AppState) {
+        let cfg = load_cluster_link_config(&state.db);
+        let mut rt = self.inner.lock().expect("link lock poisoned");
+        if let Some(old) = rt.handle.take() {
+            old.abort();
+        }
+        rt.connected = false;
+        rt.active_master_url.clear();
+        rt.last_error.clear();
+
+        if !cfg.enabled || cfg.master_url.trim().is_empty() || cfg.node_token.trim().is_empty() {
+            return;
+        }
+        let st = state.clone();
+        rt.handle = Some(tokio::spawn(async move {
+            run_dual_role_link_loop(st, cfg).await;
+        }));
+    }
+}
+
+pub fn load_cluster_link_config(db: &Database) -> ClusterLinkConfig {
+    if let Ok(Some(raw)) = db.get_setting(SETTING_CLUSTER_LINK)
+        && let Ok(parsed) = serde_json::from_str::<ClusterLinkConfig>(&raw)
+    {
+        return parsed;
+    }
+    ClusterLinkConfig::default()
+}
+
+pub fn normalize_cluster_link_config(
+    mut cfg: ClusterLinkConfig,
+) -> Result<ClusterLinkConfig, AppError> {
+    cfg.master_url = cfg.master_url.trim().to_string();
+    cfg.backup_master_url = cfg.backup_master_url.trim().to_string();
+    cfg.node_id = cfg.node_id.trim().to_string();
+    cfg.node_token = cfg.node_token.trim().to_string();
+    cfg.public_panel_url = cfg.public_panel_url.trim().trim_end_matches('/').to_string();
+    cfg.access_scope = match cfg.access_scope.trim().to_lowercase().as_str() {
+        "monitor_only" => "monitor_only".to_string(),
+        _ => "full".to_string(),
+    };
+
+    if cfg.enabled {
+        if !cfg.master_url.starts_with("ws://") && !cfg.master_url.starts_with("wss://") {
+            return Err(AppError::BadRequest(
+                "主控 WebSocket 地址必须以 ws:// 或 wss:// 开头".to_string(),
+            ));
+        }
+        if !cfg.backup_master_url.is_empty()
+            && !cfg.backup_master_url.starts_with("ws://")
+            && !cfg.backup_master_url.starts_with("wss://")
+        {
+            return Err(AppError::BadRequest(
+                "备用主控地址必须以 ws:// 或 wss:// 开头".to_string(),
+            ));
+        }
+        if cfg.node_id.is_empty() || cfg.node_token.is_empty() {
+            return Err(AppError::BadRequest(
+                "启用接入主控时，节点 ID 与节点令牌 (Token) 不能为空".to_string(),
+            ));
+        }
+    }
+    if !cfg.public_panel_url.is_empty()
+        && !cfg.public_panel_url.starts_with("http://")
+        && !cfg.public_panel_url.starts_with("https://")
+    {
+        return Err(AppError::BadRequest(
+            "本机独立面板访问地址需以 http:// 或 https:// 开头".to_string(),
+        ));
+    }
+    Ok(cfg)
+}
+
+pub fn save_cluster_link_config(
+    db: &Database,
+    input: ClusterLinkConfig,
+) -> Result<ClusterLinkConfig, AppError> {
+    let cfg = normalize_cluster_link_config(input)?;
+    let raw = serde_json::to_string(&cfg).map_err(|e| AppError::Internal(e.to_string()))?;
+    db.set_setting(SETTING_CLUSTER_LINK, &raw)
+        .map_err(|e| AppError::Internal(format!("保存主控接入配置失败: {}", e)))?;
+    Ok(cfg)
+}
+
+/// Optional TLS verifier used ONLY when user explicitly opts in (`allow_insecure_tls = true`)
+/// to connect to a Master running a self-signed pure-IP HTTPS certificate.
+#[derive(Debug)]
+struct SelfSignedMasterCertVerifier;
+
+impl rustls::client::danger::ServerCertVerifier for SelfSignedMasterCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls_pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls_pki_types::CertificateDer<'_>],
+        _server_name: &rustls_pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls_pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls_pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+async fn connect_ws_to_master(
+    full_url: &str,
+    allow_insecure_tls: bool,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    tokio_tungstenite::tungstenite::Error,
+> {
+    panel_tls::ensure_crypto_provider();
+    if allow_insecure_tls && full_url.starts_with("wss://") {
+        let client_cfg = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(SelfSignedMasterCertVerifier))
+            .with_no_client_auth();
+        let connector = tokio_tungstenite::Connector::Rustls(Arc::new(client_cfg));
+        let (ws, _) =
+            tokio_tungstenite::connect_async_tls_with_config(full_url, None, false, Some(connector))
+                .await?;
+        Ok(ws)
+    } else {
+        let (ws, _) = tokio_tungstenite::connect_async(full_url).await?;
+        Ok(ws)
+    }
+}
+
+async fn run_dual_role_link_loop(state: AppState, link_cfg: ClusterLinkConfig) {
+    let mut urls = vec![link_cfg.master_url.clone()];
+    if !link_cfg.backup_master_url.trim().is_empty() {
+        urls.push(link_cfg.backup_master_url.clone());
+    }
+
+    let mut url_idx = 0usize;
+    let mut backoff_secs = 2u64;
+    loop {
+        let target_base = &urls[url_idx % urls.len()];
+        let sep = if target_base.contains('?') { "&" } else { "?" };
+        let full_url = format!(
+            "{}{}node_id={}&token={}",
+            target_base.trim_end_matches('/'),
+            sep,
+            link_cfg.node_id,
+            link_cfg.node_token
+        );
+
+        match connect_ws_to_master(&full_url, link_cfg.allow_insecure_tls).await {
+            Ok(ws_stream) => {
+                info!(
+                    "Dual-role panel node ({}) connected to Master {}",
+                    link_cfg.node_id, target_base
+                );
+                state.link.set_connected(target_base);
+                backoff_secs = 2;
+                run_agent_session_with_state(
+                    &state,
+                    &link_cfg.node_id,
+                    &link_cfg.public_panel_url,
+                    &link_cfg.access_scope,
+                    ws_stream,
+                )
+                .await;
+                state
+                    .link
+                    .set_disconnected(format!("与主控 {} 连接已断开，正在重连...", target_base));
+            }
+            Err(e) => {
+                let err_msg = format!("连接主控 {} 失败: {}", target_base, e);
+                warn!("{} ({}s 后重试)", err_msg, backoff_secs);
+                state.link.set_disconnected(err_msg);
+            }
+        }
+
+        if urls.len() > 1 {
+            url_idx = (url_idx + 1) % urls.len();
+        }
+        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+        backoff_secs = (backoff_secs * 2).min(30);
+    }
+}
+
 // =========================================================================
 // Agent-side Outbound Reverse WebSocket Client (Zero inbound ports, NAT safe)
 // =========================================================================
 
-pub async fn run_agent_loop(config: PanelConfig, db: Arc<Database>) {
+pub async fn run_agent_loop(state: AppState) {
+    let config = state.config_snapshot();
     let Some(master_url) = config.master_url.clone() else {
         warn!("Agent 模式缺少 --master-url 参数");
         return;
@@ -520,32 +1123,50 @@ pub async fn run_agent_loop(config: PanelConfig, db: Arc<Database>) {
         return;
     };
 
+    let allow_insecure = std::env::var("ZMPANEL_INSECURE_TLS")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let access_scope = std::env::var("ZMPANEL_ACCESS_SCOPE")
+        .ok()
+        .filter(|s| s.eq_ignore_ascii_case("monitor_only"))
+        .map(|_| "monitor_only".to_string())
+        .unwrap_or_else(|| "full".to_string());
+
     let node_id = std::env::var("ZMPANEL_NODE_ID")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| db.get_setting("agent_node_id").ok().flatten())
+        .or_else(|| state.db.get_setting("agent_node_id").ok().flatten())
         .unwrap_or_else(|| {
             let id = System::host_name().unwrap_or_else(|| Uuid::new_v4().to_string());
-            let _ = db.set_setting("agent_node_id", &id);
+            let _ = state.db.set_setting("agent_node_id", &id);
             id
         });
 
+    let mut urls = vec![master_url];
+    if let Ok(backup) = std::env::var("ZMPANEL_BACKUP_MASTER_URL")
+        && !backup.trim().is_empty()
+    {
+        urls.push(backup.trim().to_string());
+    }
+
+    let mut url_idx = 0usize;
     let mut backoff_secs = 2u64;
     loop {
-        let sep = if master_url.contains('?') { "&" } else { "?" };
+        let base = &urls[url_idx % urls.len()];
+        let sep = if base.contains('?') { "&" } else { "?" };
         let full_url = format!(
             "{}{}node_id={}&token={}",
-            master_url.trim_end_matches('/'),
+            base.trim_end_matches('/'),
             sep,
             node_id,
             node_token
         );
 
-        match tokio_tungstenite::connect_async(&full_url).await {
-            Ok((ws_stream, _)) => {
+        match connect_ws_to_master(&full_url, allow_insecure).await {
+            Ok(ws_stream) => {
                 info!("Agent ({}) connected to Master successfully", node_id);
                 backoff_secs = 2;
-                run_agent_session(&config, &db, &node_id, ws_stream).await;
+                run_agent_session_with_state(&state, &node_id, "", &access_scope, ws_stream).await;
                 warn!("Agent disconnected from Master, will reconnect...");
             }
             Err(e) => {
@@ -554,6 +1175,9 @@ pub async fn run_agent_loop(config: PanelConfig, db: Arc<Database>) {
                     e, backoff_secs
                 );
             }
+        }
+        if urls.len() > 1 {
+            url_idx = (url_idx + 1) % urls.len();
         }
         tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
         backoff_secs = (backoff_secs * 2).min(30);
@@ -566,23 +1190,192 @@ pub async fn run_agent_once(
     node_id: String,
     full_ws_url: String,
 ) -> anyhow::Result<()> {
-    let (ws_stream, _) = tokio_tungstenite::connect_async(&full_ws_url).await?;
-    run_agent_session(&config, &db, &node_id, ws_stream).await;
+    let state = AppState::from_shared(config, db);
+    run_agent_once_with_state(state, node_id, full_ws_url, String::new(), "full".to_string(), false)
+        .await
+}
+
+pub async fn run_agent_once_with_state(
+    state: AppState,
+    node_id: String,
+    full_ws_url: String,
+    panel_url: String,
+    access_scope: String,
+    allow_insecure_tls: bool,
+) -> anyhow::Result<()> {
+    let ws_stream = connect_ws_to_master(&full_ws_url, allow_insecure_tls).await?;
+    run_agent_session_with_state(&state, &node_id, &panel_url, &access_scope, ws_stream).await;
     Ok(())
 }
 
-async fn run_agent_session<S>(
-    config: &PanelConfig,
-    db: &Arc<Database>,
+/// Strictly enforce which local API routes may be accessed over the Master reverse tunnel.
+/// Enforced locally on the target node so even a compromised Master cannot bypass `monitor_only`.
+pub fn check_tunnel_route_allowed(method: &str, path_and_query: &str, access_scope: &str) -> Result<(), String> {
+    let path = path_and_query.split('?').next().unwrap_or(path_and_query);
+    if !path.starts_with("/api/") {
+        return Err("仅允许转发 /api/* 节点运维接口".to_string());
+    }
+
+    // Always block authentication, panel identity/TLS, and recursive cluster routes from remote tunneling
+    let forbidden_prefixes = [
+        "/api/auth/",
+        "/api/nodes",
+        "/api/cluster/",
+        "/api/agent/",
+        "/api/settings/security",
+        "/api/settings/tls",
+        "/api/terminal/ws",
+    ];
+    if forbidden_prefixes.iter().any(|p| path.starts_with(p) || path == *p) {
+        return Err(format!("安全策略禁止通过主控隧道远程调用 {}", path));
+    }
+
+    if access_scope.eq_ignore_ascii_case("monitor_only") {
+        if !method.eq_ignore_ascii_case("GET") {
+            return Err("该节点本地已设为「仅监控与批量更新」权限，已拒绝主控远程修改操作；如需完整操控请点击独立面板直连或调整节点权限".to_string());
+        }
+        // In monitor_only mode also block reading arbitrary file contents, private SSL keys, or backup downloads
+        let sensitive_get = path.starts_with("/api/files/content")
+            || path.starts_with("/api/files/download")
+            || path.ends_with("/export")
+            || path.ends_with("/download");
+        if sensitive_get {
+            return Err("该节点本地已设为「仅监控」权限，已禁止远程读取文件内容或导出私钥".to_string());
+        }
+    }
+
+    Ok(())
+}
+
+async fn execute_proxied_http(
+    inner_router: Router,
+    access_scope: &str,
+    request_id: String,
+    method_str: String,
+    path_and_query: String,
+    headers: Vec<(String, String)>,
+    body_b64: String,
+    actor: String,
+    client_ip: String,
+) -> AgentToMasterMsg {
+    let make_err = |status: StatusCode, msg: String| {
+        let env = zmpanel_core::ApiResponse::<()>::fail(status.as_u16(), msg);
+        let bytes = serde_json::to_vec(&env).unwrap_or_default();
+        AgentToMasterMsg::ProxyHttpResp {
+            request_id: request_id.clone(),
+            status: status.as_u16(),
+            headers: vec![("content-type".to_string(), "application/json".to_string())],
+            body_b64: B64.encode(bytes),
+        }
+    };
+
+    if let Err(reason) = check_tunnel_route_allowed(&method_str, &path_and_query, access_scope) {
+        return make_err(StatusCode::FORBIDDEN, reason);
+    }
+
+    let Ok(method) = Method::from_bytes(method_str.as_bytes()) else {
+        return make_err(StatusCode::BAD_REQUEST, "无效的 HTTP 方法".to_string());
+    };
+    let Ok(uri) = path_and_query.parse::<Uri>() else {
+        return make_err(StatusCode::BAD_REQUEST, "无效的请求路径".to_string());
+    };
+
+    let body_bytes = if body_b64.is_empty() {
+        Vec::new()
+    } else {
+        match B64.decode(body_b64.as_bytes()) {
+            Ok(b) => b,
+            Err(e) => return make_err(StatusCode::BAD_REQUEST, format!("请求体解码失败: {}", e)),
+        }
+    };
+
+    let mut req_builder = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        let lower = k.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "content-type" | "accept" | "range" | "user-agent"
+        ) && let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(lower.as_bytes()),
+            HeaderValue::from_str(&v),
+        ) {
+            req_builder = req_builder.header(hn, hv);
+        }
+    }
+
+    let Ok(mut req) = req_builder.body(Body::from(body_bytes)) else {
+        return make_err(StatusCode::INTERNAL_SERVER_ERROR, "构造内部请求失败".to_string());
+    };
+    req.extensions_mut().insert(TunnelTrustedAuth {
+        actor: if actor.trim().is_empty() {
+            "master".to_string()
+        } else {
+            format!("master:{}", actor.trim())
+        },
+        client_ip: if client_ip.trim().is_empty() {
+            "127.0.0.1".to_string()
+        } else {
+            client_ip
+        },
+    });
+
+    let resp = match inner_router.oneshot(req).await {
+        Ok(r) => r,
+        Err(_) => return make_err(StatusCode::INTERNAL_SERVER_ERROR, "内部路由执行异常".to_string()),
+    };
+
+    let status = resp.status().as_u16();
+    let mut out_headers = Vec::new();
+    for (k, v) in resp.headers() {
+        let name = k.as_str().to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "content-type" | "content-disposition" | "cache-control"
+        ) && let Ok(val) = v.to_str()
+        {
+            out_headers.push((name, val.to_string()));
+        }
+    }
+
+    match axum::body::to_bytes(resp.into_body(), MAX_TUNNEL_HTTP_BYTES).await {
+        Ok(bytes) => AgentToMasterMsg::ProxyHttpResp {
+            request_id,
+            status,
+            headers: out_headers,
+            body_b64: if bytes.is_empty() {
+                String::new()
+            } else {
+                B64.encode(&bytes)
+            },
+        },
+        Err(_) => make_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "响应体超过隧道单次 {} MB 上限，请通过目标节点「独立直连 ↗」直接下载大文件",
+                MAX_TUNNEL_HTTP_BYTES / (1024 * 1024)
+            ),
+        ),
+    }
+}
+
+async fn run_agent_session_with_state<S>(
+    state: &AppState,
     node_id: &str,
+    panel_url: &str,
+    access_scope: &str,
     ws_stream: tokio_tungstenite::WebSocketStream<S>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let config = state.config_snapshot();
+    let db = state.db.clone();
+    let inner_router = routes::build_inner_router(state.clone());
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
-    let (out_tx, mut out_rx) = mpsc::channel::<AgentToMasterMsg>(32);
+    let (out_tx, mut out_rx) = mpsc::channel::<AgentToMasterMsg>(128);
+    let active_ptys: Arc<Mutex<HashMap<String, Arc<PtySessionHandle>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
 
-    // Send Hello immediately
+    // Send Hello immediately (including optional panel_url & local access_scope)
     let mut sys = System::new();
     sys.refresh_memory();
     let hello = AgentToMasterMsg::Hello {
@@ -598,6 +1391,8 @@ async fn run_agent_session<S>(
         arch: std::env::consts::ARCH.to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         mem_total_bytes: sys.total_memory(),
+        panel_url: panel_url.trim().to_string(),
+        access_scope: access_scope.to_string(),
     };
     let _ = out_tx.send(hello).await;
 
@@ -675,36 +1470,188 @@ async fn run_agent_session<S>(
         if let tokio_tungstenite::tungstenite::Message::Text(txt) = frame
             && let Ok(cmd) = serde_json::from_str::<MasterToAgentMsg>(&txt)
         {
-            // Write streamed restore chunks strictly in arrival order before spawning PushRestore!
-            if let MasterToAgentMsg::PushRestoreChunk {
-                request_id,
-                data_b64,
-                ..
-            } = cmd
-            {
-                let recv_dir = config.data_dir.join("backups");
-                let _ = fs::create_dir_all(&recv_dir);
-                let part_file = recv_dir.join(format!("pushed-part-{}.tmp", request_id));
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(bytes) = B64.decode(data_b64.as_bytes())
-                        && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(part_file)
-                    {
-                        let _ = f.write_all(&bytes);
+            match cmd {
+                // Write streamed restore chunks strictly in arrival order before spawning PushRestore!
+                MasterToAgentMsg::PushRestoreChunk {
+                    request_id,
+                    data_b64,
+                    ..
+                } => {
+                    if access_scope.eq_ignore_ascii_case("monitor_only") {
+                        continue;
                     }
-                })
-                .await;
-                continue;
-            }
-
-            let cfg_c = config.clone();
-            let db_c = db.clone();
-            let tx_c = out_tx.clone();
-            tokio::spawn(async move {
-                if let Some(reply) = handle_master_command(&cfg_c, &db_c, &tx_c, cmd).await {
-                    let _ = tx_c.send(reply).await;
+                    let recv_dir = config.data_dir.join("backups");
+                    let _ = fs::create_dir_all(&recv_dir);
+                    let part_file = recv_dir.join(format!("pushed-part-{}.tmp", request_id));
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(bytes) = B64.decode(data_b64.as_bytes())
+                            && let Ok(mut f) =
+                                OpenOptions::new().create(true).append(true).open(part_file)
+                        {
+                            let _ = f.write_all(&bytes);
+                        }
+                    })
+                    .await;
                 }
-            });
+                MasterToAgentMsg::ProxyHttpReq {
+                    request_id,
+                    method,
+                    path_and_query,
+                    headers,
+                    body_b64,
+                    actor,
+                    client_ip,
+                } => {
+                    let router_c = inner_router.clone();
+                    let scope_c = access_scope.to_string();
+                    let tx_c = out_tx.clone();
+                    tokio::spawn(async move {
+                        let resp = execute_proxied_http(
+                            router_c,
+                            &scope_c,
+                            request_id,
+                            method,
+                            path_and_query,
+                            headers,
+                            body_b64,
+                            actor,
+                            client_ip,
+                        )
+                        .await;
+                        let _ = tx_c.send(resp).await;
+                    });
+                }
+                MasterToAgentMsg::TerminalOpen {
+                    session_id,
+                    cwd,
+                    cols,
+                    rows,
+                    actor,
+                    client_ip,
+                } => {
+                    if access_scope.eq_ignore_ascii_case("monitor_only") {
+                        let _ = out_tx
+                            .send(AgentToMasterMsg::TerminalEvent {
+                                session_id,
+                                event_type: "error".to_string(),
+                                data: "该节点本地已设为「仅监控」权限，已禁止主控打开远程终端".to_string(),
+                            })
+                            .await;
+                        continue;
+                    }
+                    let _ = db.write_audit(
+                        &format!("master:{}", if actor.is_empty() { "admin" } else { &actor }),
+                        if client_ip.is_empty() { "127.0.0.1" } else { &client_ip },
+                        "terminal.remote_open",
+                        cwd.as_deref().unwrap_or("default"),
+                        "主控通过加密隧道打开远程 Web 终端",
+                    );
+                    let (ev_tx, mut ev_rx) = mpsc::channel::<PtyEvent>(128);
+                    match terminal::spawn_pty_session(cwd, cols, rows, ev_tx) {
+                        Ok(handle) => {
+                            let handle = Arc::new(handle);
+                            active_ptys
+                                .lock()
+                                .expect("ptys lock poisoned")
+                                .insert(session_id.clone(), handle);
+                            let sid = session_id.clone();
+                            let tx_c = out_tx.clone();
+                            let ptys_c = active_ptys.clone();
+                            tokio::spawn(async move {
+                                while let Some(ev) = ev_rx.recv().await {
+                                    let (et, data, done) = match ev {
+                                        PtyEvent::Output(d) => ("output".to_string(), d, false),
+                                        PtyEvent::Exit(m) => ("exit".to_string(), m, true),
+                                    };
+                                    let send_err = tx_c
+                                        .send(AgentToMasterMsg::TerminalEvent {
+                                            session_id: sid.clone(),
+                                            event_type: et,
+                                            data,
+                                        })
+                                        .await
+                                        .is_err();
+                                    if send_err || done {
+                                        break;
+                                    }
+                                }
+                                ptys_c.lock().expect("ptys lock poisoned").remove(&sid);
+                            });
+                        }
+                        Err(err) => {
+                            let _ = out_tx
+                                .send(AgentToMasterMsg::TerminalEvent {
+                                    session_id,
+                                    event_type: "error".to_string(),
+                                    data: err,
+                                })
+                                .await;
+                        }
+                    }
+                }
+                MasterToAgentMsg::TerminalInput { session_id, data } => {
+                    let handle = active_ptys
+                        .lock()
+                        .expect("ptys lock poisoned")
+                        .get(&session_id)
+                        .cloned();
+                    if let Some(h) = handle
+                        && let Err(e) = h.write_input(&data)
+                    {
+                        warn!("Remote PTY write failed ({}): {}", session_id, e);
+                        active_ptys
+                            .lock()
+                            .expect("ptys lock poisoned")
+                            .remove(&session_id);
+                    }
+                }
+                MasterToAgentMsg::TerminalResize {
+                    session_id,
+                    cols,
+                    rows,
+                } => {
+                    let handle = active_ptys
+                        .lock()
+                        .expect("ptys lock poisoned")
+                        .get(&session_id)
+                        .cloned();
+                    if let Some(h) = handle {
+                        h.resize(cols, rows);
+                    }
+                }
+                MasterToAgentMsg::TerminalClose { session_id } => {
+                    if let Some(h) = active_ptys
+                        .lock()
+                        .expect("ptys lock poisoned")
+                        .remove(&session_id)
+                    {
+                        h.kill();
+                    }
+                }
+                other => {
+                    let cfg_c = config.clone();
+                    let db_c = db.clone();
+                    let tx_c = out_tx.clone();
+                    let scope_c = access_scope.to_string();
+                    tokio::spawn(async move {
+                        if let Some(reply) =
+                            handle_master_command(&cfg_c, &db_c, &tx_c, &scope_c, other).await
+                        {
+                            let _ = tx_c.send(reply).await;
+                        }
+                    });
+                }
+            }
         }
+    }
+
+    // Kill and drop every active remote PTY immediately when tunnel disconnects (no zombie shells)
+    let drained: Vec<Arc<PtySessionHandle>> = {
+        let mut map = active_ptys.lock().expect("ptys lock poisoned");
+        map.drain().map(|(_, h)| h).collect()
+    };
+    for h in drained {
+        h.kill();
     }
 
     hb_task.abort();
@@ -732,14 +1679,32 @@ async fn handle_master_command(
     config: &PanelConfig,
     db: &Arc<Database>,
     out_tx: &mpsc::Sender<AgentToMasterMsg>,
+    access_scope: &str,
     cmd: MasterToAgentMsg,
 ) -> Option<AgentToMasterMsg> {
     match cmd {
-        MasterToAgentMsg::Ping | MasterToAgentMsg::PushRestoreChunk { .. } => None,
+        MasterToAgentMsg::Ping
+        | MasterToAgentMsg::PushRestoreChunk { .. }
+        | MasterToAgentMsg::ProxyHttpReq { .. }
+        | MasterToAgentMsg::TerminalOpen { .. }
+        | MasterToAgentMsg::TerminalInput { .. }
+        | MasterToAgentMsg::TerminalResize { .. }
+        | MasterToAgentMsg::TerminalClose { .. } => None,
         MasterToAgentMsg::ExecCommand {
             request_id,
             command,
         } => {
+            if access_scope.eq_ignore_ascii_case("monitor_only") {
+                return Some(AgentToMasterMsg::TaskResult {
+                    request_id,
+                    success: false,
+                    output: "该节点已设为「仅监控与批量更新」权限，已拒绝主控远程执行自定义命令".to_string(),
+                    archive_b64: None,
+                    archive_sha256: None,
+                    archive_name: None,
+                    archive_summary: None,
+                });
+            }
             let res = tokio::task::spawn_blocking(move || exec_agent_command(&command)).await;
             let (success, output) = match res {
                 Ok(Ok(o)) => (true, o),
@@ -920,6 +1885,17 @@ async fn handle_master_command(
             archive_b64,
             restore_dir,
         } => {
+            if access_scope.eq_ignore_ascii_case("monitor_only") {
+                return Some(AgentToMasterMsg::TaskResult {
+                    request_id,
+                    success: false,
+                    output: "该节点已设为「仅监控与批量更新」权限，已拒绝主控覆盖恢复".to_string(),
+                    archive_b64: None,
+                    archive_sha256: None,
+                    archive_name: None,
+                    archive_summary: None,
+                });
+            }
             let data_dir = config.data_dir.clone();
             let db_c = db.clone();
             let req_id_for_part = request_id.clone();

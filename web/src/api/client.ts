@@ -11,6 +11,17 @@ export interface ApiEnvelope<T> {
 }
 
 const TOKEN_STORAGE_KEY = 'zmpanel_token'
+const ACTIVE_NODE_STORAGE_KEY = 'zmpanel_active_node'
+
+const MASTER_ONLY_PREFIXES = [
+  '/auth/',
+  '/nodes',
+  '/cluster/',
+  '/agent/',
+  '/settings/security',
+  '/settings/tls',
+  '/terminal/ws',
+]
 
 export function getBasePath(): string {
   const injected = window.__ZMPANEL_BASE__
@@ -32,6 +43,37 @@ export function setStoredToken(token: string) {
   }
 }
 
+export function getActiveNodeId(): string {
+  return sessionStorage.getItem(ACTIVE_NODE_STORAGE_KEY) || 'local'
+}
+
+export function setActiveNodeId(nodeId: string) {
+  const clean = (nodeId || '').trim() || 'local'
+  if (clean === 'local') {
+    sessionStorage.removeItem(ACTIVE_NODE_STORAGE_KEY)
+  } else {
+    sessionStorage.setItem(ACTIVE_NODE_STORAGE_KEY, clean)
+  }
+}
+
+export function shouldForwardPathToRemoteNode(path: string): boolean {
+  const clean = path.startsWith('/') ? path : `/${path}`
+  return !MASTER_ONLY_PREFIXES.some((p) => clean === p || clean.startsWith(p))
+}
+
+export function nodeFetchHeaders(path: string): Record<string, string> {
+  const out: Record<string, string> = {}
+  const token = getStoredToken()
+  if (token) {
+    out['Authorization'] = `Bearer ${token}`
+  }
+  const activeNode = getActiveNodeId()
+  if (activeNode !== 'local' && shouldForwardPathToRemoteNode(path)) {
+    out['X-Target-Node'] = activeNode
+  }
+  return out
+}
+
 export function apiUrl(path: string): string {
   const clean = path.startsWith('/') ? path : `/${path}`
   return `${getBasePath()}/api${clean}`
@@ -50,6 +92,14 @@ export async function apiRequest<T>(
   const token = getStoredToken()
   if (token && !headers.has('Authorization')) {
     headers.set('Authorization', `Bearer ${token}`)
+  }
+  const activeNode = getActiveNodeId()
+  if (
+    activeNode !== 'local' &&
+    !headers.has('X-Target-Node') &&
+    shouldForwardPathToRemoteNode(path)
+  ) {
+    headers.set('X-Target-Node', activeNode)
   }
   if (!(options.body instanceof FormData) && options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
