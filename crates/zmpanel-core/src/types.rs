@@ -221,6 +221,9 @@ pub struct WebsiteRecord {
     pub auto_restart: bool,
     #[serde(default = "default_true")]
     pub desired_running: bool,
+    /// Optional per-site upload body limit in MB (`None` = inherit global `http_security.conf`).
+    #[serde(default)]
+    pub client_max_body_mb: Option<u32>,
     pub custom_nginx: Option<String>,
     pub remark: String,
     pub created_at: i64,

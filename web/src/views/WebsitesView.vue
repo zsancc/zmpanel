@@ -37,6 +37,8 @@ interface WebsiteWithRuntime {
   ssl_cert_id?: string | null
   force_https: boolean
   auto_restart: boolean
+  client_max_body_mb?: number | null
+  custom_nginx?: string | null
   remark: string
   runtime_status: string
   pid?: number | null
@@ -102,6 +104,9 @@ const form = ref({
   ssl_cert_id: '',
   force_https: false,
   auto_restart: true,
+  client_max_body_mb: '' as number | string,
+  has_custom_nginx: false,
+  reset_custom_nginx: false,
   remark: '',
 })
 
@@ -169,6 +174,9 @@ function openCreate(kind?: WebsiteKind) {
     ssl_cert_id: '',
     force_https: false,
     auto_restart: true,
+    client_max_body_mb: '',
+    has_custom_nginx: false,
+    reset_custom_nginx: false,
     remark: '',
   }
   modalOpen.value = true
@@ -191,6 +199,9 @@ function openEdit(site: WebsiteWithRuntime) {
     ssl_cert_id: site.ssl_cert_id || '',
     force_https: site.force_https,
     auto_restart: site.auto_restart,
+    client_max_body_mb: site.client_max_body_mb ?? '',
+    has_custom_nginx: Boolean(site.custom_nginx && site.custom_nginx.trim()),
+    reset_custom_nginx: false,
     remark: site.remark,
   }
   modalOpen.value = true
@@ -202,6 +213,8 @@ async function saveSite() {
     .split(/[\n,\s]+/)
     .map((d) => d.trim())
     .filter(Boolean)
+  const bodyMbNum = Number(form.value.client_max_body_mb)
+  const clientMaxBodyMb = Number.isFinite(bodyMbNum) && bodyMbNum > 0 ? Math.round(bodyMbNum) : null
   try {
     await apiRequest('/websites', {
       method: 'POST',
@@ -221,6 +234,8 @@ async function saveSite() {
         ssl_cert_id: form.value.ssl_cert_id || null,
         force_https: form.value.force_https,
         auto_restart: form.value.auto_restart,
+        client_max_body_mb: clientMaxBodyMb,
+        reset_custom_nginx: form.value.reset_custom_nginx,
         remark: form.value.remark,
       }),
     })
@@ -274,9 +289,25 @@ async function saveNginxConfig() {
       body: JSON.stringify({ content: nginxContent.value }),
     })
     nginxModalOpen.value = false
-    showMsg('已保存自定义 Nginx 站点配置')
+    showMsg('已保存自定义 Nginx 站点配置并热重载生效')
+    await loadAll()
   } catch (err: any) {
     errorMsg.value = err?.message || '保存 Nginx 配置失败'
+  }
+}
+
+async function resetNginxConfig() {
+  if (!window.confirm('确定清除手写自定义配置，恢复为面板按站点参数自动生成的标准 Nginx 配置吗？')) return
+  try {
+    await apiRequest(`/websites/${nginxSiteId.value}/nginx`, {
+      method: 'PUT',
+      body: JSON.stringify({ content: '' }),
+    })
+    nginxModalOpen.value = false
+    showMsg('已恢复为标准自动生成 Nginx 配置并热重载生效')
+    await loadAll()
+  } catch (err: any) {
+    errorMsg.value = err?.message || '恢复默认配置失败'
   }
 }
 
@@ -372,7 +403,23 @@ onMounted(loadAll)
               style="border-color: var(--zm-border)"
             >
               <td class="py-2.5 px-3">
-                <div class="font-semibold">{{ s.name }}</div>
+                <div class="font-semibold flex items-center gap-1.5 flex-wrap">
+                  <span>{{ s.name }}</span>
+                  <span
+                    v-if="s.client_max_body_mb"
+                    class="rounded px-1.5 py-0.2 text-[10px] font-mono opacity-80"
+                    style="background: var(--zm-surface-elevated); border: 1px solid var(--zm-border)"
+                  >
+                    上传≤{{ s.client_max_body_mb }}M
+                  </span>
+                  <span
+                    v-if="s.custom_nginx && s.custom_nginx.trim()"
+                    class="rounded px-1.5 py-0.2 text-[10px]"
+                    style="background: rgba(245, 158, 11, 0.14); color: var(--zm-warning)"
+                  >
+                    自定义Nginx
+                  </span>
+                </div>
                 <div class="font-mono text-[11px] opacity-75">{{ s.domains.join(', ') }}</div>
               </td>
               <td class="py-2.5 px-2">
@@ -526,7 +573,18 @@ onMounted(loadAll)
               </option>
             </select>
           </div>
-          <div class="flex flex-wrap items-center gap-4 pt-5">
+          <div>
+            <label class="block mb-1 opacity-75">单站点上传上限 (MB，留空继承全局设置)</label>
+            <input
+              v-model="form.client_max_body_mb"
+              type="number"
+              min="0"
+              max="4096"
+              class="zm-input font-mono"
+              placeholder="留空继承 Nginx 全局上限 (默认 50MB)"
+            />
+          </div>
+          <div class="sm:col-span-2 flex flex-wrap items-center gap-4 pt-1">
             <label class="flex items-center gap-1.5 cursor-pointer">
               <input v-model="form.force_https" type="checkbox" /> 强制 HTTPS
             </label>
@@ -535,6 +593,19 @@ onMounted(loadAll)
             </label>
             <label v-if="form.kind === 'static'" class="flex items-center gap-1.5 cursor-pointer">
               <input v-model="form.spa_fallback" type="checkbox" /> SPA 路由回退
+            </label>
+          </div>
+          <div
+            v-if="form.has_custom_nginx"
+            class="sm:col-span-2 rounded-lg p-3 space-y-1.5"
+            style="background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35)"
+          >
+            <div class="font-medium" style="color: var(--zm-warning)">
+              当前站点正在使用手动编辑的「自定义 Nginx 配置」
+            </div>
+            <label class="flex items-center gap-2 cursor-pointer opacity-90">
+              <input v-model="form.reset_custom_nginx" type="checkbox" />
+              <span>按上方表单参数重新生成标准 Nginx 配置（取消勾选则保留您手写的自定义配置）</span>
             </label>
           </div>
         </div>
@@ -552,6 +623,7 @@ onMounted(loadAll)
         <div class="flex items-center justify-between px-4 py-2.5 border-b" style="border-color: var(--zm-border)">
           <span class="text-xs font-semibold">Nginx 站点配置 · {{ nginxSiteName }}</span>
           <div class="flex gap-2">
+            <button class="zm-btn !py-1 text-xs" @click="resetNginxConfig">恢复默认生成配置</button>
             <button class="zm-btn zm-btn-primary !py-1 text-xs" @click="saveNginxConfig">保存配置</button>
             <button class="zm-btn !py-1 text-xs" @click="nginxModalOpen = false">关闭</button>
           </div>

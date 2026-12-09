@@ -21,6 +21,9 @@ pub struct NginxOverviewResponse {
     pub config: NginxSecurityConfig,
     pub rendered_conf: String,
     pub conf_path: String,
+    pub conf_exists: bool,
+    pub bridge_mounted: bool,
+    pub bridge_path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,9 +76,19 @@ pub async fn install_app(
     Path(id): Path<String>,
 ) -> ServerResult<Json<ApiResponse<String>>> {
     let app_id = id.clone();
-    let out = tokio::task::spawn_blocking(move || store::install_native_app(&app_id))
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))??;
+    let st_for_sync = state.clone();
+    let out = tokio::task::spawn_blocking(move || -> Result<String, AppError> {
+        let mut msg = store::install_native_app(&app_id)?;
+        if app_id == "nginx" {
+            match crate::websites::reconcile_all_nginx_configs(&st_for_sync) {
+                Ok(()) => msg.push_str("\n[zmpanel] 已自动初始化并挂载 00-zmpanel.conf 与全局安全规则"),
+                Err(e) => msg.push_str(&format!("\n[zmpanel] 挂载 Nginx 配置提示: {}", e)),
+            }
+        }
+        Ok(msg)
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
     let _ = state.db.write_audit(
         &auth.user.username,
         &auth.client_ip,
@@ -90,19 +103,32 @@ pub async fn get_nginx_security(
     State(state): State<AppState>,
     _auth: AuthUser,
 ) -> ServerResult<Json<ApiResponse<NginxOverviewResponse>>> {
-    let cfg: NginxSecurityConfig = state
-        .db
-        .get_setting("nginx_security_config")?
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
-    let nginx_dir = state.config_snapshot().nginx_dir();
-    let rendered = store::render_nginx_security_conf(&cfg);
-    let conf_path = files::normalize_display_path(&nginx_dir.join("http_security.conf"));
-    Ok(Json(ApiResponse::success(NginxOverviewResponse {
-        config: cfg,
-        rendered_conf: rendered,
-        conf_path,
-    })))
+    let st = state.clone();
+    let resp = tokio::task::spawn_blocking(move || -> Result<NginxOverviewResponse, AppError> {
+        let cfg = store::load_nginx_security_config(&st.db);
+        let nginx_dir = st.config_snapshot().nginx_dir();
+        let _ = store::ensure_nginx_security_files(&nginx_dir, &st.db);
+        let (mut conf_exists, mut bridge_mounted, mut bridge_path) =
+            crate::websites::inspect_nginx_bridge_status(&nginx_dir);
+        if !bridge_mounted {
+            let _ = crate::websites::sync_and_reload_system_nginx(&nginx_dir);
+            (conf_exists, bridge_mounted, bridge_path) =
+                crate::websites::inspect_nginx_bridge_status(&nginx_dir);
+        }
+        let rendered = store::render_nginx_security_conf(&cfg);
+        let conf_path = files::normalize_display_path(&nginx_dir.join("http_security.conf"));
+        Ok(NginxOverviewResponse {
+            config: cfg,
+            rendered_conf: rendered,
+            conf_path,
+            conf_exists,
+            bridge_mounted,
+            bridge_path,
+        })
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
+    Ok(Json(ApiResponse::success(resp)))
 }
 
 pub async fn save_nginx_security(
@@ -112,23 +138,40 @@ pub async fn save_nginx_security(
 ) -> ServerResult<Json<ApiResponse<NginxOverviewResponse>>> {
     let json_str = serde_json::to_string(&payload)
         .map_err(|e| AppError::Internal(format!("序列化配置失败: {}", e)))?;
-    state.db.set_setting("nginx_security_config", &json_str)?;
 
-    let nginx_dir = state.config_snapshot().nginx_dir();
-    let conf_path = store::write_nginx_security_conf(&nginx_dir, &payload)?;
-    let rendered = store::render_nginx_security_conf(&payload);
+    let st = state.clone();
+    let payload_for_write = payload.clone();
+    let (conf_path, rendered, conf_exists, bridge_mounted, bridge_path) =
+        tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+            let nginx_dir = st.config_snapshot().nginx_dir();
+            // Validate & apply on disk + nginx -t BEFORE persisting to DB so broken custom_rules never poison DB!
+            let path = store::write_nginx_security_conf(&nginx_dir, &payload_for_write)?;
+            st.db
+                .set_setting("nginx_security_config", &json_str)
+                .map_err(|e| AppError::Internal(format!("保存配置到数据库失败: {}", e)))?;
+            // Also refresh managed site configs so legacy sites immediately include server_waf.conf
+            let _ = crate::websites::reconcile_all_nginx_configs(&st);
+            let rendered = store::render_nginx_security_conf(&payload_for_write);
+            let (ce, bm, bp) = crate::websites::inspect_nginx_bridge_status(&nginx_dir);
+            Ok((path, rendered, ce, bm, bp))
+        })
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
 
     let _ = state.db.write_audit(
         &auth.user.username,
         &auth.client_ip,
         "store.nginx_security",
         "nginx",
-        "更新 Nginx 性能与轻量安全防护配置",
+        "更新 Nginx 性能与轻量安全防护配置并挂载热重载",
     );
     Ok(Json(ApiResponse::success(NginxOverviewResponse {
         config: payload,
         rendered_conf: rendered,
         conf_path: files::normalize_display_path(&conf_path),
+        conf_exists,
+        bridge_mounted,
+        bridge_path,
     })))
 }
 
@@ -138,9 +181,14 @@ pub async fn nginx_control(
     Json(payload): Json<NginxControlRequest>,
 ) -> ServerResult<Json<ApiResponse<String>>> {
     let act = payload.action.clone();
-    let out = tokio::task::spawn_blocking(move || store::nginx_control(&act))
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))??;
+    let st = state.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let nginx_dir = st.config_snapshot().nginx_dir();
+        let _ = store::ensure_nginx_security_files(&nginx_dir, &st.db);
+        store::nginx_control(&act, Some(&nginx_dir))
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
     let _ = state.db.write_audit(
         &auth.user.username,
         &auth.client_ip,

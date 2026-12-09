@@ -492,16 +492,40 @@ stop_and_remove_unit() {
 }
 
 cleanup_panel_system_resources() {
+  local removed_nginx_bridge=0
+  for bridge in /etc/nginx/conf.d/00-zmpanel.conf /etc/nginx/http.d/00-zmpanel.conf; do
+    if [ -f "$bridge" ]; then
+      rm -f "$bridge"
+      removed_nginx_bridge=1
+      ok "已移除 Nginx 挂载桥接文件: ${bridge}"
+    fi
+  done
+  if [ "$removed_nginx_bridge" -eq 1 ] && command -v nginx >/dev/null 2>&1; then
+    nginx -t >/dev/null 2>&1 && nginx -s reload >/dev/null 2>&1 || true
+  fi
+
   if command -v nft >/dev/null 2>&1; then
     if nft list table inet zmpanel >/dev/null 2>&1; then
       nft delete table inet zmpanel 2>/dev/null || true
       ok "已清理面板创建的 nftables 规则表 (inet zmpanel)"
     fi
   fi
+  for ipt in iptables ip6tables; do
+    if command -v "$ipt" >/dev/null 2>&1; then
+      for chain in ZMPANEL_BAN ZMPANEL_RULES; do
+        "$ipt" -D INPUT -j "$chain" 2>/dev/null || true
+        "$ipt" -F "$chain" 2>/dev/null || true
+        "$ipt" -X "$chain" 2>/dev/null || true
+      done
+    fi
+  done
   if [ -f /swapfile.zmpanel ]; then
     swapoff /swapfile.zmpanel 2>/dev/null || true
     rm -f /swapfile.zmpanel
-    ok "已关闭并删除面板创建的 /swapfile.zmpanel"
+    if [ -f /etc/fstab ]; then
+      sed -i '\|/swapfile\.zmpanel|d' /etc/fstab 2>/dev/null || true
+    fi
+    ok "已关闭并删除面板创建的 /swapfile.zmpanel 及 /etc/fstab 挂载项"
   fi
 }
 

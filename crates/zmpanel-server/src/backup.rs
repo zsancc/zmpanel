@@ -336,8 +336,12 @@ pub fn restore_backup_archive(
             }
         }
 
-        // 2. Restore websites source files and regenerate Nginx configs
-        let nginx_sites_dir = data_dir.join("nginx").join("sites");
+        // 2. Restore websites source files and regenerate Nginx configs (with global security files initialized first)
+        let nginx_dir = data_dir.join("nginx");
+        let nginx_sites_dir = nginx_dir.join("sites");
+        if in_place_migration {
+            let _ = crate::store::ensure_nginx_security_files(&nginx_dir, db);
+        }
         for mut w in meta.websites {
             if in_place_migration {
                 let src_files = canon_root.join("websites").join(&w.id).join("files");
@@ -359,7 +363,10 @@ pub fn restore_backup_archive(
                     let cert = w
                         .ssl_cert_id
                         .as_deref()
-                        .and_then(|cid| db.get_ssl_cert(cid).ok().flatten());
+                        .and_then(|cid| db.get_ssl_cert(cid).ok().flatten())
+                        .filter(|c| {
+                            Path::new(&c.cert_path).is_file() && Path::new(&c.key_path).is_file()
+                        });
                     let _ = crate::websites::write_site_nginx_conf(&nginx_sites_dir, &w, cert.as_ref());
                 }
                 imported_sites += 1;
@@ -495,6 +502,7 @@ mod tests {
             force_https: false,
             auto_restart: true,
             desired_running: false,
+            client_max_body_mb: None,
             custom_nginx: None,
             remark: String::new(),
             created_at: 1,

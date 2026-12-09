@@ -108,6 +108,9 @@ const nginxCfg = ref<NginxSecurityConfig>({
 const blockedIpsText = ref('')
 const nginxRendered = ref('')
 const nginxConfPath = ref('')
+const nginxConfExists = ref(false)
+const nginxBridgeMounted = ref(false)
+const nginxBridgePath = ref('')
 
 // uv state
 const uvInstalled = ref(false)
@@ -136,7 +139,14 @@ async function loadAll() {
   try {
     const [a, n, u, r, p, m, dk] = await Promise.all([
       apiRequest<StoreAppItem[]>('/store/apps'),
-      apiRequest<{ config: NginxSecurityConfig; rendered_conf: string; conf_path: string }>('/store/nginx/security'),
+      apiRequest<{
+        config: NginxSecurityConfig
+        rendered_conf: string
+        conf_path: string
+        conf_exists?: boolean
+        bridge_mounted?: boolean
+        bridge_path?: string
+      }>('/store/nginx/security'),
       apiRequest<{ installed: boolean; version: string; installed_pythons: string; venvs: PythonVenvItem[] }>('/store/uv/overview'),
       apiRequest<{ config: typeof redisCfg.value; rendered_compose: string }>('/store/services/redis'),
       apiRequest<{ config: typeof pgCfg.value; rendered_compose: string }>('/store/services/postgresql'),
@@ -155,6 +165,9 @@ async function loadAll() {
     blockedIpsText.value = (n.config.blocked_ips || []).join('\n')
     nginxRendered.value = n.rendered_conf
     nginxConfPath.value = n.conf_path
+    nginxConfExists.value = Boolean(n.conf_exists)
+    nginxBridgeMounted.value = Boolean(n.bridge_mounted)
+    nginxBridgePath.value = n.bridge_path || ''
     uvInstalled.value = u.installed
     uvVersion.value = u.version
     uvPythons.value = u.installed_pythons
@@ -227,13 +240,27 @@ async function saveNginxSecurity() {
       .filter(Boolean),
   }
   try {
-    const res = await apiRequest<{ config: NginxSecurityConfig; rendered_conf: string; conf_path: string }>(
+    const res = await apiRequest<{
+      config: NginxSecurityConfig
+      rendered_conf: string
+      conf_path: string
+      conf_exists?: boolean
+      bridge_mounted?: boolean
+      bridge_path?: string
+    }>(
       '/store/nginx/security',
       { method: 'PUT', body: JSON.stringify(payload) },
     )
     nginxRendered.value = res.rendered_conf
     nginxConfPath.value = res.conf_path
-    showMsg(`已保存 Nginx 性能与轻量安全规则至 ${res.conf_path}`)
+    nginxConfExists.value = Boolean(res.conf_exists)
+    nginxBridgeMounted.value = Boolean(res.bridge_mounted)
+    nginxBridgePath.value = res.bridge_path || ''
+    showMsg(
+      res.bridge_mounted
+        ? `已保存并挂载至系统 Nginx (${res.bridge_path})，已通过 nginx -t 校验并完成热重载`
+        : `已保存 Nginx 性能与轻量安全规则至 ${res.conf_path}`,
+    )
   } catch (err: any) {
     errorMsg.value = err?.message || '保存 Nginx 设置失败'
   }
@@ -511,13 +538,28 @@ onMounted(loadAll)
         </div>
 
         <button class="zm-btn zm-btn-primary text-xs" @click="saveNginxSecurity">
-          <CheckCircle2 class="h-3.5 w-3.5" /> 保存并生成 security.conf
+          <CheckCircle2 class="h-3.5 w-3.5" /> 保存并应用到 Nginx（自动挂载 & 热重载）
         </button>
       </div>
 
       <div class="zm-card p-5 flex flex-col gap-2">
-        <div class="text-xs font-semibold">生成的安全配置预览</div>
-        <div class="text-[11px] font-mono opacity-70 truncate">{{ nginxConfPath }}</div>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="text-xs font-semibold">生成的安全配置预览</div>
+          <span
+            class="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+            :style="
+              nginxBridgeMounted
+                ? { background: 'var(--zm-accent-soft)', color: 'var(--zm-accent)' }
+                : { background: 'rgba(245, 158, 11, 0.15)', color: 'var(--zm-warning)' }
+            "
+          >
+            {{ nginxBridgeMounted ? '● 已挂载生效' : '⚠ 待挂载同步' }}
+          </span>
+        </div>
+        <div class="text-[11px] font-mono opacity-70 truncate">配置文件: {{ nginxConfPath }}</div>
+        <div v-if="nginxBridgePath" class="text-[11px] font-mono opacity-70 truncate">
+          系统桥接: {{ nginxBridgePath }} ({{ nginxConfExists && nginxBridgeMounted ? '已接入 http 全局层' : '点击左侧保存立即挂载' }})
+        </div>
         <pre
           class="flex-1 overflow-auto rounded-lg p-3 text-xs font-mono m-0"
           style="background: var(--zm-term-bg); color: var(--zm-term-fg)"

@@ -1,4 +1,5 @@
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,6 +9,7 @@ use zmpanel_core::{
     StoreAppItem,
 };
 
+use crate::db::Database;
 use crate::files;
 use crate::runtime_env;
 
@@ -303,6 +305,21 @@ pub fn install_native_app(app_id: &str) -> Result<String, AppError> {
         .trim()
         .to_string();
         if out.status.success() {
+            let svc_name = match (os.as_str(), app_id) {
+                ("alpine", "redis") => Some("redis"),
+                (_, "redis") => Some("redis-server"),
+                (_, "nginx") => Some("nginx"),
+                (_, "postgresql") => Some("postgresql"),
+                _ => None,
+            };
+            if let Some(svc) = svc_name {
+                if os == "alpine" {
+                    let _ = Command::new("rc-update").args(["add", svc, "default"]).output();
+                    let _ = Command::new("rc-service").args([svc, "start"]).output();
+                } else {
+                    let _ = Command::new("systemctl").args(["enable", "--now", svc]).output();
+                }
+            }
             Ok(combined)
         } else {
             Err(AppError::BadRequest(format!("安装失败:\n{}", combined)))
@@ -410,54 +427,252 @@ fn find_uv_bin() -> String {
 
 // ---------- Nginx Security & Config Engine ----------
 
-fn system_nginx_conf_has_directive(directive_prefix: &str) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(raw) = fs::read_to_string("/etc/nginx/nginx.conf") {
-            for line in raw.lines() {
-                let t = line.trim();
-                if t.starts_with('#') || t.is_empty() {
+#[derive(Debug, Clone)]
+pub struct NginxMainConfAnalysis {
+    /// Directives already defined directly at the `http {}` top level (depth 1 inside `http {}`).
+    pub top_http_directives: HashSet<String>,
+    /// Whether `http {}` includes `/etc/nginx/conf.d/*.conf` (or `conf.d/*.conf`).
+    pub includes_conf_d: bool,
+    /// Whether `http {}` includes `/etc/nginx/http.d/*.conf` (or `http.d/*.conf`).
+    pub includes_http_d: bool,
+    /// Whether `http {}` already directly includes `00-zmpanel.conf`.
+    pub includes_zmpanel_directly: bool,
+    /// Normalized `/etc/nginx/nginx.conf` content (only differs if conflicting `http`-level
+    /// `client_max_body_size` needed commenting out or missing drop-in `include` needed injection).
+    pub normalized_content: String,
+    pub modified: bool,
+}
+
+fn strip_nginx_comment(line: &str) -> &str {
+    // Strip `#` comments outside quotes
+    let mut in_single = false;
+    let mut in_double = false;
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'#' if !in_single && !in_double => {
+                if i == 0 || bytes[i - 1].is_ascii_whitespace() || matches!(bytes[i - 1], b';' | b'{' | b'}') {
+                    return &line[..i];
+                }
+            }
+            _ => {}
+        }
+    }
+    line
+}
+
+/// Brace-aware parser and surgical normalizer for `/etc/nginx/nginx.conf`.
+/// - Accurately detects directives at `http {}` depth 1 (handles spaces, tabs, and multi-block files,
+///   ignoring nested `server {}` / `location {}` directives).
+/// - Neutralizes hardcoded `http`-level `client_max_body_size` (e.g. Alpine's default `client_max_body_size 1m;`)
+///   so `http_security.conf` never triggers `"client_max_body_size" directive is duplicate`.
+/// - Injects `include <preferred_dropin>/*.conf;` into `http {}` if neither `conf.d` nor `http.d` is included.
+pub fn analyze_and_prepare_nginx_conf(raw: &str, preferred_fallback_dropin: &str) -> NginxMainConfAnalysis {
+    let mut top_http_directives = HashSet::new();
+    let mut includes_conf_d = false;
+    let mut includes_http_d = false;
+    let mut includes_zmpanel_directly = false;
+
+    let mut lines_out: Vec<String> = Vec::new();
+    let mut modified = false;
+
+    let mut depth: i32 = 0;
+    let mut pending_http_open = false;
+    let mut http_enter_depth: Option<i32> = None;
+    let mut http_closing_line_idx: Option<usize> = None;
+
+    for orig_line in raw.lines() {
+        let code = strip_nginx_comment(orig_line).trim();
+        let in_top_http_before = http_enter_depth == Some(depth);
+
+        let mut replace_line: Option<String> = None;
+
+        if !code.is_empty() && in_top_http_before {
+            // Inspect semicolon-delimited statements on this line before any `{`
+            let before_brace = code.split('{').next().unwrap_or("").trim();
+            for stmt in before_brace.split(';') {
+                let st = stmt.trim();
+                if st.is_empty() {
                     continue;
                 }
-                if t.starts_with(directive_prefix) {
-                    return true;
+                let mut parts = st.split_whitespace();
+                if let Some(dir) = parts.next() {
+                    if dir == "include" {
+                        let rest: String = parts.collect::<Vec<_>>().join(" ");
+                        if rest.contains("00-zmpanel.conf") {
+                            includes_zmpanel_directly = true;
+                        }
+                        if rest.contains("conf.d/") && rest.contains("*.conf") {
+                            includes_conf_d = true;
+                        }
+                        if rest.contains("http.d/") && rest.contains("*.conf") {
+                            includes_http_d = true;
+                        }
+                    } else if dir == "client_max_body_size" {
+                        // Comment out hardcoded http-level client_max_body_size so zmpanel's
+                        // http_security.conf controls it dynamically without duplicate directive error.
+                        if !code.contains('{') && !code.contains('}') {
+                            let indent: String = orig_line
+                                .chars()
+                                .take_while(|c| c.is_whitespace())
+                                .collect();
+                            replace_line = Some(format!(
+                                "{}# [zmpanel managed in http_security.conf] {}",
+                                indent,
+                                orig_line.trim()
+                            ));
+                            modified = true;
+                        } else {
+                            top_http_directives.insert(dir.to_string());
+                        }
+                    } else {
+                        top_http_directives.insert(dir.to_string());
+                    }
                 }
             }
         }
+
+        // Advance brace depth across `code`
+        let mut tok_buf = String::new();
+        for ch in code.chars() {
+            match ch {
+                '{' => {
+                    let kw = tok_buf.split_whitespace().last().unwrap_or("");
+                    if depth == 0 && (kw == "http" || pending_http_open) {
+                        http_enter_depth = Some(depth + 1);
+                    }
+                    pending_http_open = false;
+                    tok_buf.clear();
+                    depth += 1;
+                }
+                '}' => {
+                    pending_http_open = false;
+                    tok_buf.clear();
+                    if http_enter_depth == Some(depth) {
+                        http_closing_line_idx = Some(lines_out.len());
+                        http_enter_depth = None;
+                    }
+                    depth = (depth - 1).max(0);
+                }
+                ';' => {
+                    pending_http_open = false;
+                    tok_buf.clear();
+                }
+                _ => tok_buf.push(ch),
+            }
+        }
+        if depth == 0 && tok_buf.split_whitespace().last() == Some("http") {
+            pending_http_open = true;
+        }
+
+        lines_out.push(replace_line.unwrap_or_else(|| orig_line.to_string()));
     }
-    #[cfg(not(target_os = "linux"))]
+
+    if !includes_conf_d
+        && !includes_http_d
+        && !includes_zmpanel_directly
+        && let Some(close_idx) = http_closing_line_idx
     {
-        let _ = directive_prefix;
+        let dropin = preferred_fallback_dropin.trim_end_matches('/');
+        lines_out.insert(close_idx, format!("    include {}/*.conf;", dropin));
+        if dropin.ends_with("http.d") {
+            includes_http_d = true;
+        } else {
+            includes_conf_d = true;
+        }
+        modified = true;
     }
-    false
+
+    let mut normalized_content = lines_out.join("\n");
+    if raw.ends_with('\n') || modified {
+        normalized_content.push('\n');
+    }
+
+    NginxMainConfAnalysis {
+        top_http_directives,
+        includes_conf_d,
+        includes_http_d,
+        includes_zmpanel_directly,
+        normalized_content,
+        modified,
+    }
+}
+
+fn collect_system_top_http_directives() -> HashSet<String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = fs::read_to_string("/etc/nginx/nginx.conf") {
+            let analysis = analyze_and_prepare_nginx_conf(&raw, "/etc/nginx/conf.d");
+            return analysis.top_http_directives;
+        }
+    }
+    HashSet::new()
+}
+
+pub fn load_nginx_security_config(db: &Database) -> NginxSecurityConfig {
+    db.get_setting("nginx_security_config")
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// Ensure `http_security.conf` and `server_waf.conf` exist on disk (initializing from DB or defaults if missing).
+pub fn ensure_nginx_security_files(nginx_dir: &Path, db: &Database) -> Result<(), AppError> {
+    fs::create_dir_all(nginx_dir.join("sites"))
+        .map_err(|e| AppError::Internal(format!("创建 Nginx 配置目录失败: {}", e)))?;
+    let cfg = load_nginx_security_config(db);
+    let http_path = nginx_dir.join("http_security.conf");
+    let waf_path = nginx_dir.join("server_waf.conf");
+    if !http_path.is_file() {
+        fs::write(&http_path, render_nginx_http_conf(&cfg))
+            .map_err(|e| AppError::Forbidden(format!("初始化 http_security.conf 失败: {}", e)))?;
+    }
+    if !waf_path.is_file() {
+        fs::write(&waf_path, render_nginx_server_waf_conf(&cfg))
+            .map_err(|e| AppError::Forbidden(format!("初始化 server_waf.conf 失败: {}", e)))?;
+    }
+    Ok(())
 }
 
 /// Render pure `http {}`-level directives (`http_security.conf`).
 /// Never emits `location` or `if ($http_...)` blocks here so `include` inside `http {}` is 100% valid.
 pub fn render_nginx_http_conf(cfg: &NginxSecurityConfig) -> String {
+    let existing = collect_system_top_http_directives();
+    render_nginx_http_conf_with_existing(cfg, &existing)
+}
+
+pub fn render_nginx_http_conf_with_existing(
+    cfg: &NginxSecurityConfig,
+    existing_top_directives: &HashSet<String>,
+) -> String {
     let mut s = String::from("# Generated by zmpanel (HTTP-level global directives)\n\n");
-    if cfg.hide_version && !system_nginx_conf_has_directive("server_tokens ") {
+    if cfg.hide_version && !existing_top_directives.contains("server_tokens") {
         s.push_str("server_tokens off;\n");
     }
-    s.push_str(&format!(
-        "client_max_body_size {}m;\n\n",
-        cfg.client_max_body_mb.clamp(1, 2048)
-    ));
+    if !existing_top_directives.contains("client_max_body_size") {
+        s.push_str(&format!(
+            "client_max_body_size {}m;\n\n",
+            cfg.client_max_body_mb.clamp(1, 2048)
+        ));
+    }
 
     if cfg.gzip_enabled {
-        if !system_nginx_conf_has_directive("gzip ") {
+        if !existing_top_directives.contains("gzip") {
             s.push_str("gzip on;\n");
         }
-        if !system_nginx_conf_has_directive("gzip_vary ") {
+        if !existing_top_directives.contains("gzip_vary") {
             s.push_str("gzip_vary on;\n");
         }
-        if !system_nginx_conf_has_directive("gzip_min_length ") {
+        if !existing_top_directives.contains("gzip_min_length") {
             s.push_str("gzip_min_length 1024;\n");
         }
-        if !system_nginx_conf_has_directive("gzip_comp_level ") {
+        if !existing_top_directives.contains("gzip_comp_level") {
             s.push_str("gzip_comp_level 5;\n");
         }
-        if !system_nginx_conf_has_directive("gzip_types ") {
+        if !existing_top_directives.contains("gzip_types") {
             s.push_str("gzip_types text/plain text/css application/json application/javascript text/xml application/xml image/svg+xml;\n");
         }
         s.push('\n');
@@ -530,6 +745,10 @@ pub fn render_nginx_security_conf(cfg: &NginxSecurityConfig) -> String {
 pub fn write_nginx_security_conf(nginx_dir: &Path, cfg: &NginxSecurityConfig) -> Result<PathBuf, AppError> {
     fs::create_dir_all(nginx_dir.join("sites"))
         .map_err(|e| AppError::Internal(format!("创建 Nginx 配置目录失败: {}", e)))?;
+    // Normalize /etc/nginx/nginx.conf first on Linux so conflicting hardcoded client_max_body_size
+    // is commented out BEFORE we inspect existing top-level directives!
+    let _ = crate::websites::ensure_system_nginx_main_prepared();
+
     let http_path = nginx_dir.join("http_security.conf");
     let waf_path = nginx_dir.join("server_waf.conf");
     let prev_http = fs::read_to_string(&http_path).ok();
@@ -558,13 +777,28 @@ pub fn write_nginx_security_conf(nginx_dir: &Path, cfg: &NginxSecurityConfig) ->
                 let _ = fs::remove_file(&waf_path);
             }
         }
+        // Refresh bridge file so it never points at a rolled-back/deleted file
+        let _ = crate::websites::refresh_system_nginx_bridge_only(nginx_dir);
         return Err(err);
     }
 
     Ok(http_path)
 }
 
-pub fn nginx_control(action: &str) -> Result<String, AppError> {
+pub fn nginx_control(action: &str, nginx_dir: Option<&Path>) -> Result<String, AppError> {
+    if let Some(nd) = nginx_dir
+        && matches!(action, "test" | "reload" | "start")
+    {
+        if action == "reload" || action == "start" {
+            crate::websites::sync_and_reload_system_nginx(nd)?;
+            if action == "reload" {
+                return Ok("已同步挂载 00-zmpanel.conf 并完成 Nginx 配置校验与热重载".to_string());
+            }
+        } else {
+            crate::websites::refresh_system_nginx_bridge_only(nd)?;
+        }
+    }
+
     let args: Vec<&str> = match action {
         "test" => vec!["-t"],
         "reload" => vec!["-s", "reload"],
@@ -835,4 +1069,96 @@ pub fn write_service_file(store_dir: &Path, sub: &str, filename: &str, content: 
     fs::write(&p, content)
         .map_err(|e| AppError::Forbidden(format!("写入服务配置失败: {}", e)))?;
     Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debian13_nginx_conf_stays_untouched_and_deduplicates_tab_directives() {
+        let debian13_conf = "\
+user www-data;
+worker_processes auto;
+events {
+    worker_connections 768;
+}
+http {
+    sendfile on;
+    server_tokens off;
+    gzip\ton;
+    include /etc/nginx/conf.d/*.conf;
+    include /etc/nginx/sites-enabled/*;
+}
+";
+        let plan = analyze_and_prepare_nginx_conf(debian13_conf, "/etc/nginx/conf.d");
+        assert!(!plan.modified, "Debian 13 default nginx.conf should not be modified");
+        assert!(plan.includes_conf_d);
+        assert!(!plan.includes_http_d);
+        assert!(plan.top_http_directives.contains("server_tokens"));
+        assert!(plan.top_http_directives.contains("gzip"));
+
+        let rendered = render_nginx_http_conf_with_existing(
+            &NginxSecurityConfig::default(),
+            &plan.top_http_directives,
+        );
+        assert!(rendered.contains("client_max_body_size 50m;"));
+        assert!(!rendered.contains("server_tokens off;"));
+        assert!(!rendered.contains("gzip on;"));
+        assert!(rendered.contains("gzip_vary on;"));
+    }
+
+    #[test]
+    fn alpine_nginx_conf_neutralizes_hardcoded_1m_limit_and_picks_http_d() {
+        let alpine_conf = "\
+worker_processes auto;
+events { worker_connections 1024; }
+http {
+    include /etc/nginx/mime.types;
+    server_tokens off;
+    client_max_body_size 1m;
+    gzip on;
+    gzip_vary on;
+    include /etc/nginx/http.d/*.conf;
+}
+";
+        let plan = analyze_and_prepare_nginx_conf(alpine_conf, "/etc/nginx/http.d");
+        assert!(plan.modified);
+        assert!(plan.includes_http_d);
+        assert!(!plan.top_http_directives.contains("client_max_body_size"));
+        assert!(
+            plan.normalized_content
+                .contains("# [zmpanel managed in http_security.conf] client_max_body_size 1m;")
+        );
+
+        let rendered = render_nginx_http_conf_with_existing(
+            &NginxSecurityConfig::default(),
+            &plan.top_http_directives,
+        );
+        assert!(rendered.contains("client_max_body_size 50m;"));
+    }
+
+    #[test]
+    fn custom_nginx_conf_injects_missing_include_and_ignores_nested_server_directives() {
+        let custom_conf = "\
+events { worker_connections 512; }
+http {
+    default_type application/octet-stream;
+    server {
+        listen 80;
+        server_tokens off;
+        client_max_body_size 100m;
+    }
+}
+";
+        let plan = analyze_and_prepare_nginx_conf(custom_conf, "/etc/nginx/conf.d");
+        assert!(plan.modified);
+        assert!(plan.includes_conf_d);
+        assert!(plan.normalized_content.contains("include /etc/nginx/conf.d/*.conf;"));
+        // Nested server-block directives must NOT suppress global http_security.conf directives!
+        assert!(!plan.top_http_directives.contains("server_tokens"));
+        assert!(!plan.top_http_directives.contains("client_max_body_size"));
+        // And nested server-block client_max_body_size 100m must remain untouched!
+        assert!(plan.normalized_content.contains("        client_max_body_size 100m;"));
+    }
 }

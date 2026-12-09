@@ -338,25 +338,41 @@ fn run_backup_job(state: &AppState, job: &CronJobItem) -> Result<String, AppErro
 fn run_cleanup_job(state: &AppState) -> Result<String, AppError> {
     let cfg = state.config_snapshot();
     let _ = files::empty_trash(&cfg.trash_dir(), &state.db);
-    // Truncate site logs larger than 10MB
+    // Truncate managed logs (process stdout/stderr, per-site Nginx access/error logs, acme.log) larger than 10MB
     let mut truncated = 0usize;
-    let site_logs = cfg.logs_dir().join("sites");
-    if let Ok(rd) = std::fs::read_dir(&site_logs) {
-        for entry in rd.flatten() {
-            if let Ok(meta) = entry.metadata()
-                && meta.len() > 10 * 1024 * 1024
-                && std::fs::OpenOptions::new()
-                    .write(true)
-                    .truncate(true)
-                    .open(entry.path())
-                    .is_ok()
-            {
-                truncated += 1;
+    let logs_root = cfg.logs_dir();
+    for sub in ["sites", "nginx"] {
+        let dir = logs_root.join(sub);
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                if let Ok(meta) = entry.metadata()
+                    && meta.is_file()
+                    && meta.len() > 10 * 1024 * 1024
+                    && std::fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(entry.path())
+                        .is_ok()
+                {
+                    truncated += 1;
+                }
             }
         }
     }
+    let acme_log = logs_root.join("acme.log");
+    if let Ok(meta) = std::fs::metadata(&acme_log)
+        && meta.is_file()
+        && meta.len() > 10 * 1024 * 1024
+        && std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&acme_log)
+            .is_ok()
+    {
+        truncated += 1;
+    }
     Ok(format!(
-        "定时清理完成：已清空回收站，截断超过 10MB 的站点日志 {} 个",
+        "定时清理完成：已清空回收站，截断超过 10MB 的站点/Nginx/ACME 日志 {} 个",
         truncated
     ))
 }

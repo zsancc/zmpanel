@@ -30,7 +30,9 @@ pub struct UpsertWebsiteRequest {
     pub ssl_cert_id: Option<String>,
     pub force_https: Option<bool>,
     pub auto_restart: Option<bool>,
+    pub client_max_body_mb: Option<u32>,
     pub custom_nginx: Option<String>,
+    pub reset_custom_nginx: Option<bool>,
     pub remark: Option<String>,
 }
 
@@ -103,6 +105,34 @@ pub async fn upsert_website(
         .as_deref()
         .and_then(|id| state.db.get_website(id).ok().flatten());
 
+    let resolved_custom_nginx = if payload.reset_custom_nginx.unwrap_or(false) {
+        None
+    } else if payload.custom_nginx.is_some() {
+        payload.custom_nginx.filter(|s| !s.trim().is_empty())
+    } else {
+        existing.as_ref().and_then(|e| e.custom_nginx.clone())
+    };
+
+    let requested_ssl_id = payload.ssl_cert_id.filter(|s| !s.trim().is_empty());
+    let ssl_cert = if let Some(ref cid) = requested_ssl_id {
+        let cert = state
+            .db
+            .get_ssl_cert(cid)?
+            .ok_or_else(|| AppError::BadRequest("所选 SSL 证书不存在".to_string()))?;
+        if !std::path::Path::new(&cert.cert_path).is_file()
+            || !std::path::Path::new(&cert.key_path).is_file()
+        {
+            return Err(AppError::BadRequest(
+                "所选 SSL 证书尚未完成签发（证书文件不存在），请先前往「SSL 证书」点击立即签发后再绑定"
+                    .to_string(),
+            )
+            .into());
+        }
+        Some(cert)
+    } else {
+        None
+    };
+
     let site = WebsiteRecord {
         id: existing
             .as_ref()
@@ -119,23 +149,24 @@ pub async fn upsert_website(
         proxy_target: payload.proxy_target.filter(|s| !s.trim().is_empty()),
         websocket_enabled: payload.websocket_enabled.unwrap_or(true),
         spa_fallback: payload.spa_fallback.unwrap_or(false),
-        ssl_cert_id: payload.ssl_cert_id.filter(|s| !s.trim().is_empty()),
+        ssl_cert_id: requested_ssl_id,
         force_https: payload.force_https.unwrap_or(false),
         auto_restart: payload.auto_restart.unwrap_or(true),
         desired_running: existing.as_ref().map(|e| e.desired_running).unwrap_or(true),
-        custom_nginx: payload.custom_nginx.filter(|s| !s.trim().is_empty()),
+        client_max_body_mb: payload.client_max_body_mb.filter(|&v| v > 0),
+        custom_nginx: resolved_custom_nginx,
         remark: payload.remark.unwrap_or_default(),
         created_at: existing.as_ref().map(|e| e.created_at).unwrap_or(now),
         updated_at: now,
     };
 
-    let ssl_cert = site
-        .ssl_cert_id
-        .as_deref()
-        .and_then(|cid| state.db.get_ssl_cert(cid).ok().flatten());
-    let nginx_dir = state.config_snapshot().nginx_sites_dir();
+    let cfg_snap = state.config_snapshot();
+    let nginx_main_dir = cfg_snap.nginx_dir();
+    let nginx_dir = cfg_snap.nginx_sites_dir();
+    let db_for_sec = state.db.clone();
     let site_for_conf = site.clone();
     let conf_path = tokio::task::spawn_blocking(move || {
+        let _ = crate::store::ensure_nginx_security_files(&nginx_main_dir, &db_for_sec);
         websites::write_site_nginx_conf(&nginx_dir, &site_for_conf, ssl_cert.as_ref())
     })
     .await
@@ -264,12 +295,26 @@ pub async fn save_site_nginx(
         .db
         .get_website(&id)?
         .ok_or_else(|| AppError::NotFound("网站不存在".to_string()))?;
-    site.custom_nginx = Some(payload.content);
+    let trimmed = payload.content.trim();
+    site.custom_nginx = if trimmed.is_empty() {
+        None
+    } else {
+        Some(payload.content)
+    };
     site.updated_at = Utc::now().timestamp();
-    let nginx_dir = state.config_snapshot().nginx_sites_dir();
+    let ssl_cert = site
+        .ssl_cert_id
+        .as_deref()
+        .and_then(|cid| state.db.get_ssl_cert(cid).ok().flatten());
+    let cfg_snap = state.config_snapshot();
+    let nginx_main_dir = cfg_snap.nginx_dir();
+    let nginx_dir = cfg_snap.nginx_sites_dir();
+    let db_for_sec = state.db.clone();
     let site_for_conf = site.clone();
+    let is_reset = site.custom_nginx.is_none();
     tokio::task::spawn_blocking(move || {
-        websites::write_site_nginx_conf(&nginx_dir, &site_for_conf, None)
+        let _ = crate::store::ensure_nginx_security_files(&nginx_main_dir, &db_for_sec);
+        websites::write_site_nginx_conf(&nginx_dir, &site_for_conf, ssl_cert.as_ref())
     })
     .await
     .map_err(|e| AppError::Internal(e.to_string()))??;
@@ -279,7 +324,11 @@ pub async fn save_site_nginx(
         &auth.client_ip,
         "websites.nginx_edit",
         &site.name,
-        "自定义保存网站 Nginx 配置",
+        if is_reset {
+            "恢复网站默认生成的 Nginx 配置"
+        } else {
+            "自定义保存网站 Nginx 配置"
+        },
     );
     Ok(Json(ApiResponse::success(true)))
 }
