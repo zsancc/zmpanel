@@ -187,7 +187,11 @@ pub async fn create_acme_cert(
         .upsert_ssl_cert(&cert, payload.dns_credentials_json.as_deref())?;
     if issue_now && std::path::Path::new(&cert.cert_path).is_file() {
         let st = state.clone();
-        let _ = tokio::task::spawn_blocking(move || crate::websites::reconcile_all_nginx_configs(&st)).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::websites::reconcile_all_nginx_configs(&st);
+            let _ = st.tls.reload_from_db(&st.db, &st.config_snapshot().data_dir);
+        })
+        .await;
     }
     let _ = state.db.write_audit(
         &auth.user.username,
@@ -229,7 +233,11 @@ pub async fn renew_cert(
         Ok(msg) => {
             state.db.upsert_ssl_cert(&updated_cert, None)?;
             let st = state.clone();
-            let _ = tokio::task::spawn_blocking(move || crate::websites::reconcile_all_nginx_configs(&st)).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = crate::websites::reconcile_all_nginx_configs(&st);
+                let _ = st.tls.reload_from_db(&st.db, &st.config_snapshot().data_dir);
+            })
+            .await;
             let _ = state.db.write_audit(
                 &auth.user.username,
                 &auth.client_ip,
@@ -281,6 +289,17 @@ pub async fn delete_cert(
             "无法删除证书：正被网站「{}」绑定使用，请先在网站管理中解绑或更换证书",
             bound_sites.join("、")
         ))
+        .into());
+    }
+    let panel_tls_cfg = crate::panel_tls::load_tls_config(&state.db);
+    if panel_tls_cfg.enabled
+        && panel_tls_cfg.mode == "ssl_cert"
+        && panel_tls_cfg.ssl_cert_id.as_deref() == Some(id.as_str())
+    {
+        return Err(AppError::BadRequest(
+            "无法删除证书：正被「面板原生 HTTPS」绑定使用，请先前往系统设置更换证书或关闭面板 HTTPS"
+                .to_string(),
+        )
         .into());
     }
 

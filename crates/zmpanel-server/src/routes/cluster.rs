@@ -12,7 +12,8 @@ use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 use zmpanel_core::{
     ApiResponse, AppError, ClusterJobRecord, ClusterNodeRecord, DownloadProxyConfig,
-    MasterBackupRecord, MasterToAgentMsg, NotifyConfig, ProxyTestResult, UpdateManifest,
+    MasterBackupRecord, MasterToAgentMsg, NotifyConfig, PanelTlsConfig, PanelTlsStatus,
+    ProxyTestResult, UpdateManifest,
 };
 
 use crate::auth::{AuthUser, generate_alnum, generate_random_token, sha256_hex};
@@ -489,6 +490,100 @@ pub async fn save_proxy_config(
         .as_str(),
     );
     Ok(Json(ApiResponse::success(saved)))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SavePanelTlsRequest {
+    pub enabled: bool,
+    pub mode: String,
+    #[serde(default)]
+    pub ssl_cert_id: Option<String>,
+    #[serde(default)]
+    pub self_signed_hosts: Vec<String>,
+    #[serde(default = "default_true_req")]
+    pub force_https: bool,
+    #[serde(default)]
+    pub bind_domain: String,
+    #[serde(default)]
+    pub hsts: bool,
+    #[serde(default)]
+    pub manual_cert_pem: Option<String>,
+    #[serde(default)]
+    pub manual_key_pem: Option<String>,
+    #[serde(default)]
+    pub regenerate_self_signed: bool,
+}
+
+fn default_true_req() -> bool {
+    true
+}
+
+pub async fn get_panel_tls(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+) -> ServerResult<Json<ApiResponse<PanelTlsStatus>>> {
+    let data_dir = state.config_snapshot().data_dir;
+    let status = state.tls.status(&state.db, &data_dir);
+    Ok(Json(ApiResponse::success(status)))
+}
+
+pub async fn save_panel_tls(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(payload): Json<SavePanelTlsRequest>,
+) -> ServerResult<Json<ApiResponse<PanelTlsStatus>>> {
+    let data_dir = state.config_snapshot().data_dir;
+    let tls = state.tls.clone();
+    let db = state.db.clone();
+    let cfg = PanelTlsConfig {
+        enabled: payload.enabled,
+        mode: payload.mode,
+        ssl_cert_id: payload.ssl_cert_id,
+        self_signed_hosts: payload.self_signed_hosts,
+        force_https: payload.force_https,
+        bind_domain: payload.bind_domain,
+        hsts: payload.hsts,
+    };
+    let manual_cert = payload.manual_cert_pem;
+    let manual_key = payload.manual_key_pem;
+    let regen = payload.regenerate_self_signed;
+
+    let status = tokio::task::spawn_blocking(move || {
+        tls.apply_config(
+            &db,
+            &data_dir,
+            cfg,
+            manual_cert.as_deref(),
+            manual_key.as_deref(),
+            regen,
+        )
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
+
+    let detail = if status.config.enabled {
+        format!(
+            "enabled=true, mode={}, force_https={}, bind_domain={}, hsts={}",
+            status.config.mode,
+            status.config.force_https,
+            if status.config.bind_domain.is_empty() {
+                "(不限)"
+            } else {
+                &status.config.bind_domain
+            },
+            status.config.hsts
+        )
+    } else {
+        "已关闭面板原生 HTTPS，回退为 HTTP".to_string()
+    };
+    let _ = state.db.write_audit(
+        &auth.user.username,
+        &auth.client_ip,
+        "settings.panel_tls",
+        "panel_https",
+        &detail,
+    );
+    Ok(Json(ApiResponse::success(status)))
 }
 
 pub async fn test_proxy_config(

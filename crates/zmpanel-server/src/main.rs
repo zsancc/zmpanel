@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 use zmpanel_core::{PanelConfig, RunMode};
 use zmpanel_server::{
-    acme, auth, cluster, cron_jobs, db::Database, monitor, routes, security, state::AppState,
-    updater, vuln, websites,
+    acme, auth, cluster, cron_jobs, db::Database, monitor, panel_tls, routes, security,
+    state::AppState, updater, vuln, websites,
 };
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -55,6 +55,9 @@ enum AdminCmd {
         /// 代理站前缀（如 https://gh-proxy.com/ 或 none）
         prefix: String,
     },
+    /// 应急关闭面板原生 HTTPS 并解除访问域名绑定（恢复为 HTTP 访问）
+    #[command(name = "disable-ssl")]
+    DisableSsl,
 }
 
 #[derive(Debug, Parser)]
@@ -215,31 +218,50 @@ async fn async_main(cli: Cli, run_mode: RunMode, db: Database) -> Result<()> {
     websites::spawn_website_supervisor(state.clone());
     acme::spawn_acme_renewer(state.clone());
 
-    let app = routes::build_app(state);
+    let app = routes::build_app(state.clone());
     let addr: SocketAddr = format!("{}:{}", cli.host, cli.port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
 
-    let display_host = if cli.host == "0.0.0.0" {
+    let tls_cfg = state.tls.config_snapshot();
+    let tls_active = state.tls.is_active();
+    let scheme = if tls_active { "https" } else { "http" };
+    let display_host = if !tls_cfg.bind_domain.is_empty() {
+        tls_cfg.bind_domain.as_str()
+    } else if cli.host == "0.0.0.0" {
         "127.0.0.1"
     } else {
         &cli.host
     };
     println!("============================================================");
     println!("  zmpanel v{} 已启动 ({:?})", env!("CARGO_PKG_VERSION"), cli.mode);
-    println!("  访问地址 : http://{}:{}{}", display_host, cli.port, security_entry);
+    println!("  访问地址 : {}://{}:{}{}", scheme, display_host, cli.port, security_entry);
+    println!(
+        "  传输安全 : {}",
+        if tls_active {
+            format!(
+                "原生 HTTPS 已启用 (模式: {}, 强制跳转: {})",
+                tls_cfg.mode,
+                if tls_cfg.force_https { "开" } else { "关" }
+            )
+        } else {
+            "HTTP 明文（建议前往「系统设置 → 面板 HTTPS」一键开启 TLS）".to_string()
+        }
+    );
+    if !tls_cfg.bind_domain.is_empty() {
+        println!("  绑定域名 : {}（非该域名访问将返回伪装 404）", tls_cfg.bind_domain);
+    }
     println!("  数据目录 : {}", cli.data_dir.display());
     if let Some((user, pass)) = initial_password_notice {
         println!("  初始账号 : {}", user);
         println!("  初始密码 : {}  (请登录后尽快修改并开启 2FA)", pass);
     }
     println!("  安全提示 : 访问非安全入口路径将直接返回 404 伪装响应");
+    if tls_active {
+        println!("  应急恢复 : 若证书异常导致无法打开面板，可在终端执行 zmpanel ssl off");
+    }
     println!("============================================================");
 
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    panel_tls::serve_with_dynamic_tls(listener, app, state).await?;
     Ok(())
 }
 
@@ -259,10 +281,14 @@ fn run_admin_command(data_dir: &std::path::Path, cmd: AdminCmd) -> Result<()> {
                 .get_setting("security_entry")?
                 .unwrap_or_default();
             let gh_proxy = updater::load_proxy_config(&db).github_proxy_prefix;
+            let tls_cfg = panel_tls::load_tls_config(&db);
             let admin = db.find_primary_admin()?;
             println!("VERSION={}", env!("CARGO_PKG_VERSION"));
             println!("ENTRY={}", entry);
             println!("GH_PROXY={}", gh_proxy);
+            println!("HTTPS_ENABLED={}", if tls_cfg.enabled { "true" } else { "false" });
+            println!("TLS_MODE={}", tls_cfg.mode);
+            println!("BIND_DOMAIN={}", tls_cfg.bind_domain);
             match admin {
                 Some(u) => {
                     println!("USERNAME={}", u.username);
@@ -371,6 +397,18 @@ fn run_admin_command(data_dir: &std::path::Path, cmd: AdminCmd) -> Result<()> {
             } else {
                 println!("GitHub 加速代理前缀已更新为: {}", saved.github_proxy_prefix);
             }
+        }
+        AdminCmd::DisableSsl => {
+            let _ = panel_tls::disable_tls_in_db(&db)
+                .map_err(|e| anyhow::anyhow!("{}", e))?;
+            let _ = db.write_audit(
+                "cli",
+                "127.0.0.1",
+                "cli.disable_ssl",
+                "panel_https",
+                "通过命令行应急关闭面板 HTTPS 并解除域名绑定",
+            );
+            println!("已关闭面板原生 HTTPS 并清除访问域名绑定（重启面板服务后立即恢复 HTTP 访问）");
         }
     }
     Ok(())
