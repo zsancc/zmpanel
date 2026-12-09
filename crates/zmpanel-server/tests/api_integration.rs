@@ -1639,6 +1639,54 @@ async fn test_nginx_auto_materialization_custom_preserve_ssl_guard_and_per_site_
     assert_eq!(banned, 1);
     let bans = state.db.list_security_bans().unwrap();
     assert!(bans.iter().any(|b| b.ip == "203.0.113.77" && b.category == "web"));
+
+    // 7. Download acceleration proxy settings persist and propagate to cluster node onboarding
+    let save_proxy_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/zm_secret/api/settings/proxy")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::from(
+                    json!({
+                        "github_proxy_prefix": "https://gh-proxy.com",
+                        "http_proxy": "",
+                        "fallback_direct": true
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save_proxy_resp.status(), StatusCode::OK);
+    let saved_proxy_json = read_json(save_proxy_resp).await;
+    assert_eq!(
+        saved_proxy_json["data"]["github_proxy_prefix"],
+        "https://gh-proxy.com/"
+    );
+
+    let node_onboard_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/cluster/nodes")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::from(json!({"name": "cn-nat-node"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(node_onboard_resp.status(), StatusCode::OK);
+    let onboard_json = read_json(node_onboard_resp).await;
+    assert_eq!(
+        onboard_json["data"]["github_proxy_prefix"],
+        "https://gh-proxy.com/"
+    );
 }
 
 

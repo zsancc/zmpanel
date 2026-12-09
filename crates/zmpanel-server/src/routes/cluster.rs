@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 use zmpanel_core::{
-    ApiResponse, AppError, ClusterJobRecord, ClusterNodeRecord, MasterBackupRecord,
-    MasterToAgentMsg, NotifyConfig, UpdateManifest,
+    ApiResponse, AppError, ClusterJobRecord, ClusterNodeRecord, DownloadProxyConfig,
+    MasterBackupRecord, MasterToAgentMsg, NotifyConfig, ProxyTestResult, UpdateManifest,
 };
 
 use crate::auth::{AuthUser, generate_alnum, generate_random_token, sha256_hex};
@@ -41,6 +41,7 @@ pub struct CreateNodeResponse {
     pub node: ClusterNodeRecord,
     pub node_token: String,
     pub agent_ws_path: String,
+    pub github_proxy_prefix: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -175,10 +176,12 @@ pub async fn create_node(
         &node.name,
         &format!("id={}", node.id),
     );
+    let github_proxy_prefix = updater::load_proxy_config(&state.db).github_proxy_prefix;
     Ok(Json(ApiResponse::success(CreateNodeResponse {
         node,
         node_token: raw_token,
         agent_ws_path,
+        github_proxy_prefix,
     })))
 }
 
@@ -287,7 +290,8 @@ pub async fn batch_self_update(
     if payload.node_ids.is_empty() {
         return Err(AppError::BadRequest("请至少选择一个目标节点".to_string()).into());
     }
-    let url = payload.download_url.clone();
+    let proxy = updater::load_proxy_config(&state.db);
+    let url = updater::apply_github_proxy_prefix(&payload.download_url, &proxy.github_proxy_prefix);
     let sha = payload.sha256.clone();
     let ver = payload.target_version.clone();
 
@@ -441,15 +445,73 @@ pub async fn delete_master_backup(
     Ok(Json(ApiResponse::success(true)))
 }
 
-// ---------- Self-Update & Notification Settings ----------
+// ---------- Self-Update, GitHub Proxy Acceleration & Notification Settings ----------
+
+pub async fn get_proxy_config(
+    State(state): State<AppState>,
+    _auth: AuthUser,
+) -> ServerResult<Json<ApiResponse<DownloadProxyConfig>>> {
+    Ok(Json(ApiResponse::success(updater::load_proxy_config(&state.db))))
+}
+
+pub async fn save_proxy_config(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(payload): Json<DownloadProxyConfig>,
+) -> ServerResult<Json<ApiResponse<DownloadProxyConfig>>> {
+    let db = state.db.clone();
+    let saved = tokio::task::spawn_blocking(move || updater::save_proxy_config(&db, payload))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+    let _ = state.db.write_audit(
+        &auth.user.username,
+        &auth.client_ip,
+        "settings.download_proxy",
+        "github_proxy",
+        if saved.github_proxy_prefix.is_empty() && saved.http_proxy.is_empty() {
+            "恢复直连官方 GitHub 源".to_string()
+        } else {
+            format!(
+                "prefix={}, http_proxy={}, fallback={}",
+                if saved.github_proxy_prefix.is_empty() {
+                    "(直连)"
+                } else {
+                    &saved.github_proxy_prefix
+                },
+                if saved.http_proxy.is_empty() {
+                    "(无)"
+                } else {
+                    &saved.http_proxy
+                },
+                saved.fallback_direct
+            )
+        }
+        .as_str(),
+    );
+    Ok(Json(ApiResponse::success(saved)))
+}
+
+pub async fn test_proxy_config(
+    _auth: AuthUser,
+    Json(payload): Json<DownloadProxyConfig>,
+) -> ServerResult<Json<ApiResponse<ProxyTestResult>>> {
+    let res = tokio::task::spawn_blocking(move || updater::test_proxy_connectivity(payload))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+    Ok(Json(ApiResponse::success(res)))
+}
 
 pub async fn check_update(
+    State(state): State<AppState>,
     _auth: AuthUser,
     Json(payload): Json<CheckUpdateRequest>,
 ) -> ServerResult<Json<ApiResponse<UpdateManifest>>> {
-    let manifest = tokio::task::spawn_blocking(move || updater::fetch_manifest(&payload.manifest_url))
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))??;
+    let proxy = updater::load_proxy_config(&state.db);
+    let manifest = tokio::task::spawn_blocking(move || {
+        updater::fetch_manifest_with_proxy(&payload.manifest_url, &proxy)
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
     Ok(Json(ApiResponse::success(manifest)))
 }
 
@@ -459,13 +521,15 @@ pub async fn apply_self_update(
     Json(payload): Json<ApplySelfUpdateRequest>,
 ) -> ServerResult<Json<ApiResponse<String>>> {
     let updates_dir = state.config_snapshot().updates_dir();
+    let proxy = updater::load_proxy_config(&state.db);
     let ver = payload.target_version.clone();
     let msg = tokio::task::spawn_blocking(move || {
-        updater::perform_self_update(
+        updater::perform_self_update_with_proxy(
             &updates_dir,
             &payload.download_url,
             &payload.sha256,
             &payload.target_version,
+            &proxy,
         )
     })
     .await

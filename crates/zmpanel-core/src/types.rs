@@ -665,6 +665,40 @@ pub struct UpdateManifest {
     pub sha256: String,
 }
 
+/// Download acceleration & proxy settings for GitHub releases / raw assets (zero background telemetry).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadProxyConfig {
+    /// Prefix prepended to GitHub URLs, e.g. `https://gh-proxy.com/` or custom `https://gh.example.com/`
+    /// Also supports `{url}` or `{no_scheme}` placeholders for custom self-hosted proxy servers.
+    #[serde(default)]
+    pub github_proxy_prefix: String,
+    /// Optional outbound HTTP/HTTPS/SOCKS5 proxy passed to `curl -x`, e.g. `http://127.0.0.1:7890`
+    #[serde(default)]
+    pub http_proxy: String,
+    /// Automatically retry direct GitHub connection once if the configured proxy prefix fails
+    #[serde(default = "default_true")]
+    pub fallback_direct: bool,
+}
+
+impl Default for DownloadProxyConfig {
+    fn default() -> Self {
+        Self {
+            github_proxy_prefix: String::new(),
+            http_proxy: String::new(),
+            fallback_direct: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyTestResult {
+    pub reachable: bool,
+    pub elapsed_ms: u64,
+    pub tested_url: String,
+    pub detected_version: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotifyConfig {
     pub enabled: bool,
