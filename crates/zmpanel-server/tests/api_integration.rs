@@ -797,6 +797,53 @@ async fn test_stage3_firewall_security_ips_logs_cron_and_db_store() {
         .unwrap();
     assert_eq!(allow_443.status(), StatusCode::OK);
 
+    // Switching default inbound policy to strict whitelist (`drop`) persists and reflects in overview
+    let set_drop = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/zm_secret/api/firewall/policy")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::from(json!({"default_policy": "drop"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(set_drop.status(), StatusCode::OK);
+
+    let fw_ov = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/zm_secret/api/firewall/overview")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fw_ov.status(), StatusCode::OK);
+    let fw_ov_json = read_json(fw_ov).await;
+    assert_eq!(fw_ov_json["data"]["status"]["default_policy"], "drop");
+
+    let bad_policy = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/zm_secret/api/firewall/policy")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::from(json!({"default_policy": "invalid"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_policy.status(), StatusCode::BAD_REQUEST);
+
     // 2. Security Center: Whitelist + SSH brute force + Port scan + Web scan detection
     let wl_resp = app
         .clone()

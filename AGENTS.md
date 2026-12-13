@@ -50,8 +50,9 @@
 ## 5. 本地构建与运行约定
 > 当前 Windows 开发环境沙箱中 `USERPROFILE` 被重定向且存在未启用的系统代理，需显式指定环境变量：
 ```powershell
-$env:RUSTUP_HOME="$env:USERPROFILE\.rustup"
+$env:RUSTUP_HOME="D:\Rust\rustup"
 $env:CARGO_HOME="E:\multi-cli-data\home\cargo"
+$env:PATH="D:\Rust\cargo\bin;$env:PATH"
 $env:NO_PROXY="*"
 ```
 - **前端开发/构建**：
@@ -78,8 +79,9 @@ $env:NO_PROXY="*"
 - [x] **全链路 GitHub 下载加速与代理前缀系统 v0.1.8（已完成）**：新增 `DownloadProxyConfig`（内置实测可用的开源 `gh-proxy.com` / `cdn.gh-proxy.com` / `edgeone.gh-proxy.com` / `hk.gh-proxy.com` / `ghfast.top` 一键切换，并支持任意自建代理站前缀及 `{url}`、`{no_scheme}` 路由模板、可选通用 HTTP/SOCKS5 出站代理、代理故障自动回退直连与实时延迟测速 `/api/settings/proxy/test`）；统一覆盖面板检查更新、二进制下载、多节点集群批量升级 Agent、接入命令生成、软件商店安装 `uv` 以及命令行 `zmpanel proxy` / `zmpanel upgrade` 双向同步（全程保持 64 位 SHA256 强制校验防篡改）。
 - [x] **面板原生 HTTPS（TLS 加密访问）v0.1.9（已完成）**：基于已有 `rustls (ring)` + `tokio-rustls` + `hyper-util` 实现不依赖 Nginx 的同端口动态热重载 TLS 引擎（[panel_tls.rs](crates/zmpanel-server/src/panel_tls.rs)），支持 3 种证书模式（关联 SSL 证书中心域名/泛域名证书且 ACME 续期自动热重载、纯 IP/域名带 IP SAN 一键自签名、手动 PEM 严格配对校验），同端口明文 HTTP 自动 308 强制跳转 HTTPS、HTTPS 登录 Cookie 自动附加 `Secure` 属性、可选绑定访问域名防 IP 扫描（非匹配 Host 返回伪装 404）与在用证书防误删保护，并补齐命令行应急恢复开关 `zmpanel ssl off` / `disable-ssl`。
 - [x] **终极多机统一架构（单主控花名册 + 全能独立节点 + 反向隧道全功能透传）v0.2.0（已完成）**：解除 Standalone/Master 与 Agent 的模式互斥——任意完整独立面板可在「节点集群 → 接入上级主控」通过 `zmlink://` 一键接入码热挂入主控（支持主/备双主控故障切换、`allow_insecure_tls` 兼容纯 IP 自签 HTTPS 主控、上报独立直连 URL），同时保留自身独立 Web UI 与 HTTPS（主控宕机零失联）；主控通过 `X-Target-Node` 透明将全部节点运维 HTTP API 与 WebSocket PTY 终端经加密反向长连接透传至目标节点（256MB NAT 纯 Agent 同步解锁完整文件/终端/Docker/网站界面，0 端口暴露）；支持被管端本地强制执行的 `full` / `monitor_only` 安全权限分级；顶部切换器升级为支持 50+ 台服务器的「实时搜索 + 分组折叠」弹层并自带「独立直连 ↗」入口。
+- [x] **原生 `nftables` 防火墙独占管控与 UFW/firewalld 冲突一键接管 v0.2.1（已完成）**：彻底移除双前端兼容历史包袱（清理 `ufw` 同步与状态文件），统一独占操作原生 `nftables`（`table inet zmpanel`，极端无 `nft` 环境回退 `iptables`）；新增 `accept`/`drop` 默认入站策略切换（严格白名单模式下自动保底放行 `lo`、`established,related`、`icmp/icmpv6`、SSH 与面板端口且不干扰 Docker 转发）；自动检测并存的 `ufw`/`firewalld` 或外部 `policy drop` 入站表并在界面高亮预警，提供「一键导入现有端口并停用 UFW/firewalld」零中断安全接管与内核生效规则实时只读预览。
 
 ## 7. 踩过的坑与注意事项
-- Windows 沙箱下 `wsl` 会返回 `Wsl/E_ACCESSDENIED`；Rust 工具链在 `%USERPROFILE%\.rustup`（只读），`CARGO_HOME` 必须指向可写目录 `E:\multi-cli-data\home\cargo`；Cargo 拉取 crates.io 需设 `NO_PROXY="*"` 绕过失效的本地 `127.0.0.1` 代理。
+- Windows 沙箱下 `wsl` 会返回 `Wsl/E_ACCESSDENIED`；Rust 工具链位于 `D:\Rust\rustup` 与 `D:\Rust\cargo\bin`（只读），`CARGO_HOME` 必须指向可写目录 `E:\multi-cli-data\home\cargo`；Cargo 拉取 crates.io 需设 `NO_PROXY="*"` 绕过失效的本地 `127.0.0.1` 代理；前端构建可用 `npm --prefix web run build`。
 - `web/.npmrc` 配置了 `node-linker=hoisted`，避免 Windows 沙箱下 pnpm 符号链接导致 Vite 找不到嵌套依赖（如 `picomatch`）。
 - 前端路由使用 `createWebHashHistory()`，与后端动态修改安全入口完全兼容，无需重启服务。

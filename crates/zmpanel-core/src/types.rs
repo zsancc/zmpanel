@@ -408,12 +408,28 @@ pub struct BackupManifest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FirewallStatus {
-    pub backend: String, // nftables / ufw / iptables / unsupported
+    pub backend: String, // nftables / iptables / local-rules / none
     pub active: bool,
+    /// Inbound default policy of zmpanel table: `accept` (permissive) | `drop` (strict whitelist)
+    #[serde(default = "default_fw_policy")]
+    pub default_policy: String,
     pub protected_ports: Vec<u16>,
     pub ssh_port: u16,
     pub panel_port: u16,
     pub message: String,
+    /// Name of detected conflicting system firewall frontend if active: `ufw` | `firewalld` | `external_drop` | ""
+    #[serde(default)]
+    pub conflict_firewall: String,
+    /// Human-readable conflict warning shown in UI when another firewall may block zmpanel rules
+    #[serde(default)]
+    pub conflict_warning: String,
+    /// Read-only snapshot of active kernel firewall rules
+    #[serde(default)]
+    pub system_rules_preview: String,
+}
+
+fn default_fw_policy() -> String {
+    "accept".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
