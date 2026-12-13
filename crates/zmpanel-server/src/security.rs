@@ -49,7 +49,7 @@ pub fn spawn_security_engine(state: AppState) {
     });
 }
 
-/// Re-apply persisted firewall rules and unexpired IP bans after panel or OS reboot.
+/// Re-apply persisted firewall rules, policy and unexpired IP bans after panel or OS reboot.
 pub fn bootstrap_firewall_state(state: &AppState) {
     let now = Utc::now().timestamp();
     let _ = state.db.purge_expired_bans(now);
@@ -63,7 +63,8 @@ pub fn bootstrap_firewall_state(state: &AppState) {
         .list_security_bans()
         .map(|bs| !bs.is_empty())
         .unwrap_or(false);
-    if has_rules || has_bans {
+    let strict_policy = firewall::load_default_policy(&state.db) == "drop";
+    if has_rules || has_bans || strict_policy {
         let _ = resync_firewall(state);
     }
 }
@@ -196,7 +197,14 @@ pub fn resync_firewall(state: &AppState) -> String {
         .into_iter()
         .map(|b| b.ip)
         .collect();
-    firewall::sync_system_firewall(&rules, &bans)
+    let policy = firewall::load_default_policy(&state.db);
+    let ssh_port = firewall::detect_ssh_port();
+    let panel_port = state.config_snapshot().port;
+    let mut protected = vec![ssh_port];
+    if panel_port != ssh_port {
+        protected.push(panel_port);
+    }
+    firewall::sync_system_firewall_with_policy(&rules, &bans, &policy, &protected)
 }
 
 /// Pure Rust SSH brute-force detector (zero regex crate overhead).
@@ -483,8 +491,9 @@ pub fn ensure_ssh_port_allowed_in_firewall(state: &AppState, port: u16) {
         let _ = state.db.upsert_firewall_rule(&rule);
     }
     let _ = resync_firewall(state);
+    // Anti-lockout safety net only if legacy UFW is still active before the user clicks Takeover
     #[cfg(target_os = "linux")]
-    {
+    if firewall::detect_conflict_firewall().0 == "ufw" {
         let _ = Command::new("ufw")
             .args(["allow", &format!("{}/tcp", port)])
             .output();

@@ -1,15 +1,19 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { Plus, RefreshCw, ShieldAlert, ShieldCheck, Trash2, X } from 'lucide-vue-next'
+import { AlertTriangle, ChevronDown, ChevronUp, Plus, RefreshCw, ShieldAlert, ShieldCheck, Trash2, X, Zap } from 'lucide-vue-next'
 import { apiRequest, formatTimestamp } from '@/api/client'
 
 interface FirewallStatus {
   backend: string
   active: boolean
+  default_policy: 'accept' | 'drop'
   protected_ports: number[]
   ssh_port: number
   panel_port: number
   message: string
+  conflict_firewall: string
+  conflict_warning: string
+  system_rules_preview: string
 }
 
 interface FirewallRule {
@@ -27,6 +31,8 @@ const status = ref<FirewallStatus | null>(null)
 const rules = ref<FirewallRule[]>([])
 const notice = ref('')
 const errorMsg = ref('')
+const busy = ref(false)
+const showKernelPreview = ref(false)
 const modalOpen = ref(false)
 const form = ref({
   port: '',
@@ -75,11 +81,58 @@ async function removeRule(r: FirewallRule) {
   }
 }
 
+async function changePolicy(nextPolicy: 'accept' | 'drop') {
+  if (status.value?.default_policy === nextPolicy) return
+  if (nextPolicy === 'drop') {
+    const ok = window.confirm(
+      '切换为「严格白名单 (policy drop)」后，仅放行下方规则列表中的端口（系统会自动保底放行本机回环、已建立连接、SSH 与面板端口，不影响 Docker 容器转发）。请确认你的业务端口（如 80、443 等）已添加到规则表中，确定切换吗？',
+    )
+    if (!ok) return
+  }
+  busy.value = true
+  errorMsg.value = ''
+  notice.value = ''
+  try {
+    const msg = await apiRequest<string>('/firewall/policy', {
+      method: 'PUT',
+      body: JSON.stringify({ default_policy: nextPolicy }),
+    })
+    notice.value = msg
+    await loadOverview()
+  } catch (err: any) {
+    errorMsg.value = err?.message || '切换默认策略失败'
+  } finally {
+    busy.value = false
+  }
+}
+
+async function takeoverFirewall() {
+  const fwName = (status.value?.conflict_firewall || '外部防火墙').toUpperCase()
+  const ok = window.confirm(
+    `确定由 zmpanel 一键安全接管防火墙并停用 ${fwName} 吗？\n\n执行步骤（零断网、零裸奔）：\n1. 自动导入 ${fwName} 中现有的全部放行/拒绝端口到 zmpanel；\n2. 自动保底放行 SSH 与面板端口，先原子下发原生 nftables 严格白名单 (policy drop)；\n3. 停用并禁用 ${fwName}（保留 Docker 网络链不受影响）。`,
+  )
+  if (!ok) return
+
+  busy.value = true
+  errorMsg.value = ''
+  notice.value = ''
+  try {
+    const msg = await apiRequest<string>('/firewall/takeover', { method: 'POST' })
+    notice.value = msg
+    await loadOverview()
+  } catch (err: any) {
+    errorMsg.value = err?.message || '一键接管防火墙失败'
+  } finally {
+    busy.value = false
+  }
+}
+
 async function syncNow() {
   errorMsg.value = ''
   try {
     const msg = await apiRequest<string>('/firewall/sync', { method: 'POST' })
     notice.value = msg
+    await loadOverview()
   } catch (err: any) {
     errorMsg.value = err?.message || '同步失败'
   }
@@ -97,11 +150,11 @@ onMounted(loadOverview)
           防火墙管理
         </h1>
         <p class="text-xs mt-0.5" style="color: var(--zm-text-muted)">
-          优先原生操作 nftables（兼容 iptables / ufw），内置 SSH 与面板端口防自锁保护
+          纯粹原生 nftables (table inet zmpanel) 独占管控，内置 SSH 与面板防自锁保护、Docker 转发零干扰
         </p>
       </div>
       <div class="flex flex-wrap gap-2">
-        <button class="zm-btn text-xs" @click="syncNow">
+        <button class="zm-btn text-xs" :disabled="busy" @click="syncNow">
           <RefreshCw class="h-3.5 w-3.5" /> 立即同步至系统
         </button>
         <button class="zm-btn zm-btn-primary text-xs" @click="modalOpen = true">
@@ -110,27 +163,99 @@ onMounted(loadOverview)
       </div>
     </div>
 
-    <!-- Status Banner -->
-    <div v-if="status" class="zm-card p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
-      <div class="space-y-1">
-        <div class="flex items-center gap-2 font-semibold">
-          <span>底层引擎：</span>
-          <span class="rounded px-2 py-0.5 font-mono" style="background: var(--zm-accent-soft); color: var(--zm-accent)">
-            {{ status.backend }}
+    <!-- Conflict Warning Banner (UFW / firewalld / external policy drop) -->
+    <div
+      v-if="status?.conflict_warning"
+      class="zm-card p-4 flex flex-wrap items-center justify-between gap-3 text-xs"
+      style="border-color: rgba(245, 158, 11, 0.7); background: rgba(245, 158, 11, 0.1)"
+    >
+      <div class="flex items-start gap-2.5 min-w-0 flex-1">
+        <AlertTriangle class="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+        <div class="space-y-1">
+          <div class="font-semibold text-amber-300">
+            检测到系统防火墙冲突（{{ status.conflict_firewall.toUpperCase() }} 与原生 nftables 并存）
+          </div>
+          <div class="opacity-90 leading-relaxed">{{ status.conflict_warning }}</div>
+        </div>
+      </div>
+      <button
+        v-if="status.conflict_firewall === 'ufw' || status.conflict_firewall === 'firewalld'"
+        class="zm-btn zm-btn-primary text-xs shrink-0"
+        :disabled="busy"
+        @click="takeoverFirewall"
+      >
+        <Zap class="h-3.5 w-3.5" />
+        {{ busy ? '安全接管中...' : `一键导入端口并停用 ${status.conflict_firewall.toUpperCase()}` }}
+      </button>
+    </div>
+
+    <!-- Status & Policy Banner -->
+    <div v-if="status" class="zm-card p-4 space-y-3 text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="space-y-1">
+          <div class="flex flex-wrap items-center gap-2 font-semibold">
+            <span>底层引擎：</span>
+            <span class="rounded px-2 py-0.5 font-mono" style="background: var(--zm-accent-soft); color: var(--zm-accent)">
+              {{ status.backend }}
+            </span>
+            <span
+              class="rounded px-2 py-0.5 text-[11px] font-semibold"
+              :style="
+                status.default_policy === 'drop'
+                  ? { background: 'rgba(16, 185, 129, 0.15)', color: '#10b981' }
+                  : { background: 'var(--zm-surface-elevated)', color: 'var(--zm-text-muted)' }
+              "
+            >
+              {{ status.default_policy === 'drop' ? '严格白名单 (policy drop)' : '宽松模式 (policy accept)' }}
+            </span>
+          </div>
+          <div style="color: var(--zm-text-muted)">{{ status.message }}</div>
+        </div>
+        <div
+          class="flex items-center gap-2 rounded-lg px-3 py-2"
+          style="background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.3)"
+        >
+          <ShieldAlert class="h-4 w-4 text-emerald-400 shrink-0" />
+          <div>
+            <div class="font-semibold text-emerald-400">防自锁保护已生效</div>
+            <div class="opacity-80 font-mono">
+              保底放行: SSH {{ status.ssh_port }} / 面板 {{ status.panel_port }}
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Default Inbound Policy Switcher -->
+      <div
+        class="pt-3 border-t flex flex-wrap items-center justify-between gap-2"
+        style="border-color: var(--zm-border)"
+      >
+        <div style="color: var(--zm-text-muted)">
+          默认入站策略：
+          <span v-if="status.default_policy === 'drop'">
+            仅放行规则列表内端口（自动放行本机回环、已建立连接、ICMP、SSH 与面板端口）
+          </span>
+          <span v-else>
+            未列出的端口默认放行，仅拦截显式 DENY 端口与安全中心黑名单 IP（适合未录全端口的新机）
           </span>
         </div>
-        <div style="color: var(--zm-text-muted)">{{ status.message }}</div>
-      </div>
-      <div
-        class="flex items-center gap-2 rounded-lg px-3 py-2"
-        style="background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.3)"
-      >
-        <ShieldAlert class="h-4 w-4 text-emerald-400 shrink-0" />
-        <div>
-          <div class="font-semibold text-emerald-400">防自锁保护已生效</div>
-          <div class="opacity-80 font-mono">
-            受保护端口: SSH {{ status.ssh_port }} / 面板 {{ status.panel_port }}
-          </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button
+            class="zm-btn !py-1 !px-2.5 text-[11px]"
+            :class="{ 'zm-btn-primary': status.default_policy === 'accept' }"
+            :disabled="busy"
+            @click="changePolicy('accept')"
+          >
+            宽松模式 (accept)
+          </button>
+          <button
+            class="zm-btn !py-1 !px-2.5 text-[11px]"
+            :class="{ 'zm-btn-primary': status.default_policy === 'drop' }"
+            :disabled="busy"
+            @click="changePolicy('drop')"
+          >
+            严格白名单 (drop)
+          </button>
         </div>
       </div>
     </div>
@@ -188,6 +313,24 @@ onMounted(loadOverview)
           </tbody>
         </table>
       </div>
+    </div>
+
+    <!-- Read-only Kernel Rules Preview -->
+    <div v-if="status?.system_rules_preview" class="zm-card overflow-hidden text-xs">
+      <button
+        type="button"
+        class="w-full px-4 py-2.5 flex items-center justify-between font-medium hover:bg-white/5 transition cursor-pointer"
+        @click="showKernelPreview = !showKernelPreview"
+      >
+        <span>内核当前生效规则预览 ({{ status.backend }})</span>
+        <ChevronUp v-if="showKernelPreview" class="h-4 w-4 opacity-70" />
+        <ChevronDown v-else class="h-4 w-4 opacity-70" />
+      </button>
+      <pre
+        v-if="showKernelPreview"
+        class="p-3.5 text-[11px] font-mono overflow-x-auto m-0 border-t"
+        style="background: var(--zm-term-bg); color: var(--zm-term-fg); border-color: var(--zm-border)"
+      >{{ status.system_rules_preview }}</pre>
     </div>
 
     <!-- Add Rule Modal -->

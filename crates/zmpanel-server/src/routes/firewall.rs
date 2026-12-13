@@ -30,12 +30,18 @@ pub struct UpsertRuleRequest {
     pub enabled: Option<bool>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SetPolicyRequest {
+    pub default_policy: String, // accept | drop
+}
+
 pub async fn overview(
     State(state): State<AppState>,
     _auth: AuthUser,
 ) -> ServerResult<Json<ApiResponse<FirewallOverviewResponse>>> {
     let panel_port = state.config_snapshot().port;
-    let status = tokio::task::spawn_blocking(move || firewall::get_status(panel_port))
+    let db = state.db.clone();
+    let status = tokio::task::spawn_blocking(move || firewall::get_status(&db, panel_port))
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
     let rules = state.db.list_firewall_rules()?;
@@ -43,6 +49,56 @@ pub async fn overview(
         status,
         rules,
     })))
+}
+
+pub async fn set_policy(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Json(payload): Json<SetPolicyRequest>,
+) -> ServerResult<Json<ApiResponse<String>>> {
+    let norm = firewall::save_default_policy(&state.db, &payload.default_policy)?;
+    let sync_msg = {
+        let st = state.clone();
+        tokio::task::spawn_blocking(move || security::resync_firewall(&st))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+    };
+    let _ = state.db.write_audit(
+        &auth.user.username,
+        &auth.client_ip,
+        "firewall.set_policy",
+        &norm,
+        &sync_msg,
+    );
+    Ok(Json(ApiResponse::success(sync_msg)))
+}
+
+pub async fn takeover_firewall(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> ServerResult<Json<ApiResponse<String>>> {
+    let db = state.db.clone();
+    let panel_port = state.config_snapshot().port;
+    let bans: Vec<String> = state
+        .db
+        .list_security_bans()?
+        .into_iter()
+        .map(|b| b.ip)
+        .collect();
+    let msg = tokio::task::spawn_blocking(move || {
+        firewall::takeover_conflicting_firewall(&db, panel_port, &bans)
+    })
+    .await
+    .map_err(|e| AppError::Internal(e.to_string()))??;
+
+    let _ = state.db.write_audit(
+        &auth.user.username,
+        &auth.client_ip,
+        "firewall.takeover",
+        "nftables",
+        &msg,
+    );
+    Ok(Json(ApiResponse::success(msg)))
 }
 
 pub async fn upsert_rule(
