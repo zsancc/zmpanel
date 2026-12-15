@@ -504,8 +504,8 @@ cmd_upgrade() {
   raw_sha_url="${base_url}/${asset}.sha256"
   raw_cli_url="https://raw.githubusercontent.com/${REPO}/main/scripts/zmpanel-cli.sh"
   bin_url="$(proxy_url "$raw_bin_url")"
-  sha_url="$(proxy_url "$raw_sha_url")"
-  cli_url="$(proxy_url "$raw_cli_url")"
+  sha_url="$raw_sha_url"
+  cli_url="$raw_cli_url"
 
   tmp_bin="$(mktemp /tmp/zmpanel-upgrade.XXXXXX)"
   tmp_sha="${tmp_bin}.sha256"
@@ -516,29 +516,29 @@ cmd_upgrade() {
     if [ -n "$GH_PROXY" ]; then
       warn "通过代理前缀 (${GH_PROXY}) 下载失败，正在自动回退直连 GitHub..."
       bin_url="$raw_bin_url"
-      sha_url="$raw_sha_url"
-      cli_url="$raw_cli_url"
       http_download "$bin_url" "$tmp_bin"
     else
       err "下载失败！可先运行 'zmpanel proxy https://gh-proxy.com/' 开启加速后再升级。"
       exit 1
     fi
   fi
-  if http_download "$sha_url" "$tmp_sha" 2>/dev/null; then
-    local expected actual
-    expected="$(awk '{print $1}' "$tmp_sha")"
-    if command -v sha256sum >/dev/null 2>&1 && [ -n "$expected" ]; then
-      actual="$(sha256sum "$tmp_bin" | awk '{print $1}')"
-      if [ "$actual" != "$expected" ]; then
-        err "SHA256 校验失败！期望 ${expected}，实际 ${actual}"
-        exit 1
-      fi
-      ok "SHA256 校验通过"
-    fi
+  if ! http_download "$sha_url" "$tmp_sha" || ! command -v sha256sum >/dev/null 2>&1; then
+    err "无法从 GitHub 独立获取或校验 SHA256，已中止升级。"
+    exit 1
   fi
-
+  local expected actual probe
+  expected="$(awk '{print $1}' "$tmp_sha")"
+  actual="$(sha256sum "$tmp_bin" | awk '{print $1}')"
+  if [[ ! "$expected" =~ ^[a-f0-9]{64}$ || "$actual" != "$expected" ]]; then
+    err "SHA256 校验失败，已中止升级。"
+    exit 1
+  fi
   chmod 0755 "$tmp_bin"
-  "$tmp_bin" --version
+  probe="$("$tmp_bin" --version)"
+  if [[ ! "$probe" =~ ^zmpanel\ [0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$VERSION" != latest && "$probe" != "zmpanel ${VERSION#v}" ]]; then
+    err "程序版本自检失败，已中止升级。"
+    exit 1
+  fi
   mkdir -p "$(dirname "$DAEMON_BIN")"
   [ -f "$DAEMON_BIN" ] && cp "$DAEMON_BIN" "${DAEMON_BIN}.bak"
   mv "$tmp_bin" "$DAEMON_BIN"

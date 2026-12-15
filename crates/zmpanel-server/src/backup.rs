@@ -1,12 +1,12 @@
 use chrono::Utc;
-use flate2::{Compression, read::GzDecoder, write::GzEncoder};
+use flate2::{Compression, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use sysinfo::System;
-use tar::{Archive as TarArchive, Builder as TarBuilder, Header};
+use tar::{Builder as TarBuilder, Header};
 use uuid::Uuid;
 use zmpanel_core::{
     AppError, BackupItem, BackupManifest, DockerProject, SslCertificate, WebsiteRecord,
@@ -34,6 +34,10 @@ struct BackupBundleMeta {
     ssl_certs: Vec<SslCertificate>,
 }
 
+fn backup_error(err: impl std::fmt::Display) -> AppError {
+    AppError::Internal(format!("备份或恢复失败: {err}"))
+}
+
 pub fn create_backup_archive(
     data_dir: &Path,
     db: &Database,
@@ -45,21 +49,27 @@ pub fn create_backup_archive(
 
     let mut websites = Vec::new();
     for id in &req.website_ids {
-        if let Ok(Some(w)) = db.get_website(id) {
-            websites.push(w);
-        }
+        let w = db
+            .get_website(id)
+            .map_err(backup_error)?
+            .ok_or_else(|| AppError::NotFound(format!("备份所选网站不存在: {id}")))?;
+        websites.push(w);
     }
     let mut docker_projects = Vec::new();
     for id in &req.docker_project_ids {
-        if let Ok(Some(d)) = db.get_docker_project(id) {
-            docker_projects.push(d);
-        }
+        let d = db
+            .get_docker_project(id)
+            .map_err(backup_error)?
+            .ok_or_else(|| AppError::NotFound(format!("备份所选Docker 工作区不存在: {id}")))?;
+        docker_projects.push(d);
     }
     let mut ssl_certs = Vec::new();
     for id in &req.ssl_cert_ids {
-        if let Ok(Some(c)) = db.get_ssl_cert(id) {
-            ssl_certs.push(c);
-        }
+        let c = db
+            .get_ssl_cert(id)
+            .map_err(backup_error)?
+            .ok_or_else(|| AppError::NotFound(format!("备份所选SSL 证书不存在: {id}")))?;
+        ssl_certs.push(c);
     }
 
     let mut scopes = Vec::new();
@@ -106,6 +116,23 @@ pub fn create_backup_archive(
         .collect();
     let archive_path = backups_dir.join(format!("{}-{}.tar.gz", safe_filename, &id[..8]));
 
+    let custom_paths = req
+        .custom_dirs
+        .iter()
+        .map(|raw| {
+            if raw.trim().is_empty() {
+                return Err(AppError::BadRequest("自定义备份路径不能为空".into()));
+            }
+            let path = files::resolve_safe_path(raw)?;
+            let meta = fs::metadata(&path).map_err(backup_error)?;
+            if !meta.is_file() && !meta.is_dir() {
+                return Err(AppError::BadRequest(format!("仅支持普通文件和目录: {raw}")));
+            }
+            Ok((path, meta.is_file()))
+        })
+        .collect::<Result<Vec<_>, AppError>>()?;
+    let custom_is_file = custom_paths.iter().map(|(_, is_file)| *is_file).collect();
+
     let manifest = BackupManifest {
         format_version: 1,
         created_at: now.timestamp(),
@@ -116,6 +143,7 @@ pub fn create_backup_archive(
         docker_project_ids: docker_projects.iter().map(|d| d.id.clone()).collect(),
         ssl_cert_ids: ssl_certs.iter().map(|c| c.id.clone()).collect(),
         custom_dirs: req.custom_dirs.clone(),
+        custom_is_file,
         include_panel_db: req.include_panel_db,
     };
 
@@ -129,10 +157,9 @@ pub fn create_backup_archive(
     let meta_bytes = serde_json::to_vec_pretty(&bundle_meta)
         .map_err(|e| AppError::Internal(format!("序列化备份清单失败: {}", e)))?;
 
+    let mut archive = tempfile::NamedTempFile::new_in(&backups_dir).map_err(backup_error)?;
     {
-        let out_file = File::create(&archive_path)
-            .map_err(|e| AppError::Forbidden(format!("创建备份归档失败: {}", e)))?;
-        let gz = GzEncoder::new(out_file, Compression::default());
+        let gz = GzEncoder::new(archive.as_file_mut(), Compression::default());
         let mut tar = TarBuilder::new(gz);
 
         // 1. Write manifest.json
@@ -143,11 +170,16 @@ pub fn create_backup_archive(
             let root = PathBuf::from(&w.root_dir);
             if root.is_dir() {
                 let target_prefix = format!("websites/{}/files", w.id);
-                let _ = tar.append_dir_all(&target_prefix, &root);
+                tar.append_dir_all(&target_prefix, &root)
+                    .map_err(backup_error)?;
             }
-            let conf = data_dir.join("nginx").join("sites").join(format!("{}.conf", w.id));
+            let conf = data_dir
+                .join("nginx")
+                .join("sites")
+                .join(format!("{}.conf", w.id));
             if conf.is_file() {
-                let _ = tar.append_path_with_name(&conf, format!("websites/{}/nginx.conf", w.id));
+                tar.append_path_with_name(&conf, format!("websites/{}/nginx.conf", w.id))
+                    .map_err(backup_error)?;
             }
         }
 
@@ -156,7 +188,8 @@ pub fn create_backup_archive(
             let work = PathBuf::from(&d.work_dir);
             if work.is_dir() {
                 let target_prefix = format!("docker/{}", d.id);
-                let _ = tar.append_dir_all(&target_prefix, &work);
+                tar.append_dir_all(&target_prefix, &work)
+                    .map_err(backup_error)?;
             }
         }
 
@@ -165,42 +198,35 @@ pub fn create_backup_archive(
             let cp = PathBuf::from(&c.cert_path);
             let kp = PathBuf::from(&c.key_path);
             if cp.is_file() {
-                let _ = tar.append_path_with_name(&cp, format!("ssl/{}/fullchain.pem", c.id));
+                tar.append_path_with_name(&cp, format!("ssl/{}/fullchain.pem", c.id))
+                    .map_err(backup_error)?;
             }
             if kp.is_file() {
-                let _ = tar.append_path_with_name(&kp, format!("ssl/{}/privkey.pem", c.id));
+                tar.append_path_with_name(&kp, format!("ssl/{}/privkey.pem", c.id))
+                    .map_err(backup_error)?;
             }
         }
 
         // 5. Custom directories
-        for (idx, raw) in req.custom_dirs.iter().enumerate() {
-            if let Ok(p) = files::resolve_safe_path(raw)
-                && p.exists()
-            {
-                if p.is_dir() {
-                    let _ = tar.append_dir_all(format!("custom/{}", idx), &p);
-                } else {
-                    let fname = p
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("file.bin");
-                    let _ = tar.append_path_with_name(&p, format!("custom/{}/{}", idx, fname));
-                }
+        for (idx, (p, is_file)) in custom_paths.iter().enumerate() {
+            if !is_file {
+                tar.append_dir_all(format!("custom/{idx}"), p)
+                    .map_err(backup_error)?;
+            } else {
+                let name = p
+                    .file_name()
+                    .ok_or_else(|| backup_error("无效的自定义文件名"))?;
+                tar.append_path_with_name(p, PathBuf::from(format!("custom/{idx}")).join(name))
+                    .map_err(backup_error)?;
             }
         }
 
-        // 6. Optional panel database snapshot (WAL-consistent via SQLite VACUUM INTO)
         if req.include_panel_db {
-            let snap_file = backups_dir.join(format!("db-snap-{}.sqlite", &id[..8]));
-            if db.snapshot_to_file(&snap_file).is_ok() && snap_file.is_file() {
-                let _ = tar.append_path_with_name(&snap_file, "panel/zmpanel.db");
-                let _ = fs::remove_file(&snap_file);
-            } else {
-                let db_file = data_dir.join("zmpanel.db");
-                if db_file.is_file() {
-                    let _ = tar.append_path_with_name(&db_file, "panel/zmpanel.db");
-                }
-            }
+            let temp = tempfile::tempdir_in(&backups_dir).map_err(backup_error)?;
+            let snap_file = temp.path().join("zmpanel.db");
+            db.snapshot_to_file(&snap_file).map_err(backup_error)?;
+            tar.append_path_with_name(&snap_file, "panel/zmpanel.db")
+                .map_err(backup_error)?;
         }
 
         let gz = tar
@@ -210,8 +236,11 @@ pub fn create_backup_archive(
             .map_err(|e| AppError::Internal(format!("完成 gzip 压缩失败: {}", e)))?;
     }
 
-    let size_bytes = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
-    let sha256 = compute_file_sha256(&archive_path)?;
+    let size_bytes = archive.as_file().metadata().map_err(backup_error)?.len();
+    let sha256 = compute_file_sha256(archive.path())?;
+    archive
+        .persist_noclobber(&archive_path)
+        .map_err(backup_error)?;
 
     let item = BackupItem {
         id,
@@ -258,163 +287,171 @@ pub fn restore_backup_archive(
         .filter(|s| !s.is_empty());
     let in_place_migration = explicit_override.is_none();
 
+    let staging;
     let extract_root = match explicit_override {
         Some(dir) => files::resolve_safe_path(dir)?,
-        None => data_dir.join("restored").join(format!("staging-{}", &backup.id[..8.min(backup.id.len())])),
+        None => {
+            let restored = data_dir.join("restored");
+            fs::create_dir_all(&restored).map_err(backup_error)?;
+            staging = tempfile::tempdir_in(restored).map_err(backup_error)?;
+            staging.path().to_path_buf()
+        }
     };
-    fs::create_dir_all(&extract_root)
-        .map_err(|e| AppError::Forbidden(format!("创建恢复目录失败: {}", e)))?;
-    let canon_root = fs::canonicalize(&extract_root)
-        .map_err(|e| AppError::Internal(format!("规范化恢复目录失败: {}", e)))?;
-
-    let file = File::open(&archive_path)
-        .map_err(|e| AppError::Forbidden(format!("打开备份包失败: {}", e)))?;
-    let gz = GzDecoder::new(file);
-    let mut tar = TarArchive::new(gz);
-
-    for entry_res in tar
-        .entries()
-        .map_err(|e| AppError::BadRequest(format!("读取备份包失败: {}", e)))?
-    {
-        let mut entry = entry_res.map_err(|e| AppError::Internal(e.to_string()))?;
-        let rel = entry
-            .path()
-            .map_err(|e| AppError::BadRequest(e.to_string()))?
-            .into_owned();
-        if rel.is_absolute()
-            || rel
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-        {
-            if in_place_migration {
-                let _ = fs::remove_dir_all(&canon_root);
-            }
-            return Err(AppError::Forbidden(
-                "备份包包含非法路径穿越条目，已中止恢复".to_string(),
-            ));
-        }
-        let dst = canon_root.join(&rel);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent).map_err(|e| AppError::Internal(e.to_string()))?;
-        }
-        entry
-            .unpack(&dst)
-            .map_err(|e| AppError::Internal(format!("解压备份条目失败: {}", e)))?;
-    }
+    fs::create_dir_all(&extract_root).map_err(backup_error)?;
+    let canon_root = fs::canonicalize(&extract_root).map_err(backup_error)?;
+    files::safe_extract_tar_gz(&archive_path, &canon_root)?;
 
     // Re-import metadata records and relocate files in-place when migrating across servers
     let manifest_path = canon_root.join("manifest.json");
     let mut imported_sites = 0usize;
     let mut imported_docker = 0usize;
     let mut imported_ssl = 0usize;
+    let mut imported_custom = 0usize;
 
-    if manifest_path.is_file()
-        && let Ok(raw) = fs::read(&manifest_path)
-        && let Ok(meta) = serde_json::from_slice::<BackupBundleMeta>(&raw)
-    {
-        // 1. Restore SSL certificates first so websites referencing them find valid local cert paths
-        for mut c in meta.ssl_certs {
-            if in_place_migration {
-                let src_ssl = canon_root.join("ssl").join(&c.id);
-                let dst_ssl = data_dir.join("ssl").join(&c.id);
-                if src_ssl.is_dir() && fs::create_dir_all(&dst_ssl).is_ok() {
-                    let cp = dst_ssl.join("fullchain.pem");
-                    let kp = dst_ssl.join("privkey.pem");
-                    if src_ssl.join("fullchain.pem").is_file() {
-                        let _ = fs::copy(src_ssl.join("fullchain.pem"), &cp);
-                        c.cert_path = files::normalize_display_path(&cp);
-                    }
-                    if src_ssl.join("privkey.pem").is_file() {
-                        let _ = fs::copy(src_ssl.join("privkey.pem"), &kp);
-                        crate::ssl::restrict_key_permissions_pub(&kp);
-                        c.key_path = files::normalize_display_path(&kp);
-                    }
-                }
-            }
-            if db.upsert_ssl_cert(&c, None).is_ok() {
-                imported_ssl += 1;
-            }
-        }
-
-        // 2. Restore websites source files and regenerate Nginx configs (with global security files initialized first)
-        let nginx_dir = data_dir.join("nginx");
-        let nginx_sites_dir = nginx_dir.join("sites");
+    let raw = fs::read(&manifest_path).map_err(backup_error)?;
+    let meta: BackupBundleMeta = serde_json::from_slice(&raw).map_err(backup_error)?;
+    // 1. Restore SSL certificates first so websites referencing them find valid local cert paths
+    for mut c in meta.ssl_certs {
         if in_place_migration {
-            let _ = crate::store::ensure_nginx_security_files(&nginx_dir, db);
-        }
-        for mut w in meta.websites {
-            if in_place_migration {
-                let src_files = canon_root.join("websites").join(&w.id).join("files");
-                if src_files.is_dir() {
-                    let preferred = PathBuf::from(&w.root_dir);
-                    let target_root = if fs::create_dir_all(&preferred).is_ok() {
-                        preferred
-                    } else {
-                        let fallback = data_dir.join("www").join(&w.id);
-                        let _ = fs::create_dir_all(&fallback);
-                        w.root_dir = files::normalize_display_path(&fallback);
-                        fallback
-                    };
-                    copy_dir_overwrite(&src_files, &target_root);
+            let src_ssl = canon_root.join("ssl").join(&c.id);
+            let dst_ssl = data_dir.join("ssl").join(&c.id);
+            if src_ssl.is_dir() {
+                fs::create_dir_all(&dst_ssl).map_err(backup_error)?;
+                let cp = dst_ssl.join("fullchain.pem");
+                let kp = dst_ssl.join("privkey.pem");
+                if src_ssl.join("fullchain.pem").is_file() {
+                    fs::copy(src_ssl.join("fullchain.pem"), &cp).map_err(backup_error)?;
+                    c.cert_path = files::normalize_display_path(&cp);
+                }
+                if src_ssl.join("privkey.pem").is_file() {
+                    fs::copy(src_ssl.join("privkey.pem"), &kp).map_err(backup_error)?;
+                    crate::ssl::restrict_key_permissions_pub(&kp);
+                    c.key_path = files::normalize_display_path(&kp);
                 }
             }
-            if db.upsert_website(&w).is_ok() {
-                if in_place_migration {
-                    let cert = w
-                        .ssl_cert_id
-                        .as_deref()
-                        .and_then(|cid| db.get_ssl_cert(cid).ok().flatten())
-                        .filter(|c| {
-                            Path::new(&c.cert_path).is_file() && Path::new(&c.key_path).is_file()
-                        });
-                    let _ = crate::websites::write_site_nginx_conf(&nginx_sites_dir, &w, cert.as_ref());
-                }
-                imported_sites += 1;
-            }
         }
+        db.upsert_ssl_cert(&c, None).map_err(backup_error)?;
+        imported_ssl += 1;
+    }
 
-        // 3. Restore Docker workspaces
-        for mut d in meta.docker_projects {
-            if in_place_migration {
-                let src_work = canon_root.join("docker").join(&d.id);
-                if src_work.is_dir() {
-                    let preferred = PathBuf::from(&d.work_dir);
-                    let target_work = if fs::create_dir_all(&preferred).is_ok() {
-                        preferred
-                    } else {
-                        let fallback = data_dir.join("docker").join(&d.id);
-                        let _ = fs::create_dir_all(&fallback);
-                        d.work_dir = files::normalize_display_path(&fallback);
-                        fallback
-                    };
-                    copy_dir_overwrite(&src_work, &target_work);
-                }
-            }
-            if db.upsert_docker_project(&d).is_ok() {
-                imported_docker += 1;
-            }
-        }
-
-        // 4. Restore custom directories when migrating in-place
+    // 2. Restore websites source files and regenerate Nginx configs (with global security files initialized first)
+    let nginx_dir = data_dir.join("nginx");
+    let nginx_sites_dir = nginx_dir.join("sites");
+    if in_place_migration {
+        crate::store::ensure_nginx_security_files(&nginx_dir, db)?;
+    }
+    for mut w in meta.websites {
         if in_place_migration {
-            for (idx, raw_custom) in meta.manifest.custom_dirs.iter().enumerate() {
-                let src_custom = canon_root.join("custom").join(idx.to_string());
-                if src_custom.exists()
-                    && let Ok(dst_custom) = files::resolve_safe_path(raw_custom)
-                {
-                    if src_custom.is_dir() && fs::create_dir_all(&dst_custom).is_ok() {
-                        copy_dir_overwrite(&src_custom, &dst_custom);
-                    }
-                }
+            let src_files = canon_root.join("websites").join(&w.id).join("files");
+            if src_files.is_dir() {
+                let preferred = PathBuf::from(&w.root_dir);
+                let target_root = if fs::create_dir_all(&preferred).is_ok() {
+                    preferred
+                } else {
+                    let fallback = data_dir.join("www").join(&w.id);
+                    fs::create_dir_all(&fallback).map_err(backup_error)?;
+                    w.root_dir = files::normalize_display_path(&fallback);
+                    fallback
+                };
+                copy_dir_overwrite(&src_files, &target_root).map_err(backup_error)?;
             }
+        }
+        db.upsert_website(&w).map_err(backup_error)?;
+        if in_place_migration {
+            let cert = w
+                .ssl_cert_id
+                .as_deref()
+                .map(|cid| db.get_ssl_cert(cid))
+                .transpose()
+                .map_err(backup_error)?
+                .flatten()
+                .filter(|c| Path::new(&c.cert_path).is_file() && Path::new(&c.key_path).is_file());
+            crate::websites::write_site_nginx_conf(&nginx_sites_dir, &w, cert.as_ref())?;
+        }
+        imported_sites += 1;
+    }
+
+    // 3. Restore Docker workspaces
+    for mut d in meta.docker_projects {
+        if in_place_migration {
+            let src_work = canon_root.join("docker").join(&d.id);
+            if src_work.is_dir() {
+                let preferred = PathBuf::from(&d.work_dir);
+                let target_work = if fs::create_dir_all(&preferred).is_ok() {
+                    preferred
+                } else {
+                    let fallback = data_dir.join("docker").join(&d.id);
+                    fs::create_dir_all(&fallback).map_err(backup_error)?;
+                    d.work_dir = files::normalize_display_path(&fallback);
+                    fallback
+                };
+                copy_dir_overwrite(&src_work, &target_work).map_err(backup_error)?;
+            }
+        }
+        db.upsert_docker_project(&d).map_err(backup_error)?;
+        imported_docker += 1;
+    }
+
+    // 4. Restore custom directories and single custom files accurately when migrating in-place
+    if in_place_migration {
+        for (idx, raw_custom) in meta.manifest.custom_dirs.iter().enumerate() {
+            let src_custom = canon_root.join("custom").join(idx.to_string());
+            let dst_custom = files::resolve_safe_path(raw_custom)?;
+            let file = match meta.manifest.custom_is_file.get(idx) {
+                Some(false) => None,
+                Some(true) => {
+                    let name = dst_custom
+                        .file_name()
+                        .ok_or_else(|| backup_error("无效的文件名"))?;
+                    Some(src_custom.join(name))
+                }
+                None => legacy_single_file(&src_custom, &dst_custom),
+            };
+            if let Some(src) = file {
+                if let Some(parent) = dst_custom.parent() {
+                    fs::create_dir_all(parent).map_err(backup_error)?;
+                }
+                fs::copy(src, &dst_custom).map_err(backup_error)?;
+            } else {
+                copy_dir_overwrite(&src_custom, &dst_custom).map_err(backup_error)?;
+            }
+            imported_custom += 1;
         }
     }
 
     if in_place_migration {
-        let _ = fs::remove_dir_all(&canon_root);
+        let db_note = if meta.manifest.include_panel_db {
+            let panel_snap = canon_root.join("panel").join("zmpanel.db");
+            let panel_db_stats = db
+                .import_panel_data_from_snapshot(&panel_snap)
+                .map_err(backup_error)?;
+            let keep_path = data_dir
+                .join("restored")
+                .join(format!("panel-snapshot-{}.sqlite", Uuid::new_v4()));
+            if let Err(e) = fs::copy(&panel_snap, keep_path) {
+                tracing::warn!("面板数据库已导入，保留审计副本失败: {e}");
+            }
+            format!(
+                "、面板配置 {} 项（防火墙 {} / 计划任务 {} / 命令收藏 {} / 白名单 {} / 虚拟环境 {} / 设置 {}）",
+                panel_db_stats.total(),
+                panel_db_stats.firewall_rules,
+                panel_db_stats.cron_jobs,
+                panel_db_stats.snippets,
+                panel_db_stats.whitelist,
+                panel_db_stats.venvs,
+                panel_db_stats.settings
+            )
+        } else {
+            String::new()
+        };
+        let custom_note = if imported_custom > 0 {
+            format!("、自定义路径 {}", imported_custom)
+        } else {
+            String::new()
+        };
         Ok(format!(
-            "原地恢复与路径归位完成（已还原：网站 {}、Docker 工作区 {}、SSL 证书 {}）",
-            imported_sites, imported_docker, imported_ssl
+            "原地恢复与路径归位完成（已还原：网站 {}、Docker 工作区 {}、SSL 证书 {}{}{}）",
+            imported_sites, imported_docker, imported_ssl, custom_note, db_note
         ))
     } else {
         Ok(format!(
@@ -427,20 +464,45 @@ pub fn restore_backup_archive(
     }
 }
 
-fn copy_dir_overwrite(src: &Path, dst: &Path) {
-    let _ = fs::create_dir_all(dst);
-    let Ok(rd) = fs::read_dir(src) else {
-        return;
-    };
-    for entry in rd.flatten() {
+/// Only archives without a recorded type require inference.
+fn legacy_single_file(src_custom: &Path, dst_custom: &Path) -> Option<PathBuf> {
+    if !src_custom.is_dir() {
+        return if src_custom.is_file() {
+            Some(src_custom.to_path_buf())
+        } else {
+            None
+        };
+    }
+    let expected_name = dst_custom.file_name()?;
+    let direct_match = src_custom.join(expected_name);
+    // Legacy backup heuristic: `custom/{idx}` contains ONLY a single file matching `dst_custom`'s exact filename
+    // and `dst_custom` is not already an existing directory.
+    if !dst_custom.is_dir()
+        && direct_match.is_file()
+        && let Ok(mut rd) = fs::read_dir(src_custom)
+        && let Some(Ok(first)) = rd.next()
+        && first.file_name() == expected_name
+        && rd.next().is_none()
+    {
+        return Some(direct_match);
+    }
+    None
+}
+
+fn copy_dir_overwrite(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let rd = fs::read_dir(src)?;
+    fs::create_dir_all(dst)?;
+    for entry in rd {
+        let entry = entry?;
         let sp = entry.path();
         let dp = dst.join(entry.file_name());
-        if sp.is_dir() {
-            copy_dir_overwrite(&sp, &dp);
+        if entry.file_type()?.is_dir() {
+            copy_dir_overwrite(&sp, &dp)?;
         } else {
-            let _ = fs::copy(&sp, &dp);
+            fs::copy(sp, dp)?;
         }
     }
+    Ok(())
 }
 
 fn append_bytes<W: std::io::Write>(
@@ -457,7 +519,8 @@ fn append_bytes<W: std::io::Write>(
 }
 
 fn compute_file_sha256(path: &Path) -> Result<String, AppError> {
-    let mut f = File::open(path).map_err(|e| AppError::Internal(format!("读取校验文件失败: {}", e)))?;
+    let mut f =
+        File::open(path).map_err(|e| AppError::Internal(format!("读取校验文件失败: {}", e)))?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 32768];
     loop {
@@ -480,7 +543,25 @@ mod tests {
     fn wal_snapshot_and_in_place_restore_relocate_files_accurately() {
         let src_dir = tempfile::tempdir().expect("src dir");
         let src_db = Database::open(&src_dir.path().join("zmpanel.db")).expect("open src db");
-        src_db.set_setting("wal_test_key", "wal_fresh_value").unwrap();
+        src_db
+            .set_setting("nginx_security_config", r#"{"client_max_body_mb":128}"#)
+            .unwrap();
+        src_db.set_setting("security_entry", "/src_secret").unwrap();
+        src_db
+            .upsert_firewall_rule(&zmpanel_core::FirewallRule {
+                id: "fw-1".into(),
+                port: "11010".into(),
+                protocol: "both".into(),
+                action: "allow".into(),
+                source: "any".into(),
+                remark: "EasyTier".into(),
+                enabled: true,
+                created_at: 1,
+            })
+            .unwrap();
+
+        let custom_single_file = src_dir.path().join("my_custom.conf");
+        fs::write(&custom_single_file, "port=9999\n").unwrap();
 
         let site_root = src_dir.path().join("site_src");
         fs::create_dir_all(&site_root).unwrap();
@@ -528,24 +609,100 @@ mod tests {
                 website_ids: vec!["s1".into()],
                 docker_project_ids: vec![],
                 ssl_cert_ids: vec![cert.id.clone()],
-                custom_dirs: vec![],
+                custom_dirs: vec![files::normalize_display_path(&custom_single_file)],
                 include_panel_db: true,
                 target_repo: Some("local".into()),
             },
         )
         .expect("create archive");
 
-        // Remove original site file and restore onto a brand-new destination node directory!
+        // Remove original site & custom single file and restore onto a brand-new destination node!
         fs::remove_dir_all(&site_root).unwrap();
+        fs::remove_file(&custom_single_file).unwrap();
         let dst_dir = tempfile::tempdir().expect("dst dir");
         let dst_db = Database::open(&dst_dir.path().join("zmpanel.db")).expect("open dst db");
+        dst_db.set_setting("security_entry", "/dst_keep").unwrap();
 
-        let msg = restore_backup_archive(&bk, dst_dir.path(), &dst_db, None).expect("restore in-place");
+        let msg =
+            restore_backup_archive(&bk, dst_dir.path(), &dst_db, None).expect("restore in-place");
         assert!(msg.contains("原地恢复"));
-        assert_eq!(fs::read_to_string(site_root.join("app.py")).unwrap(), "print('hello')");
+        assert!(msg.contains("面板配置"));
+        assert_eq!(
+            fs::read_to_string(site_root.join("app.py")).unwrap(),
+            "print('hello')"
+        );
+
+        // Single custom file must be restored as a regular file, NEVER as a directory!
+        assert!(
+            custom_single_file.is_file(),
+            "custom single file must restore as a file, not a dir"
+        );
+        assert_eq!(
+            fs::read_to_string(&custom_single_file).unwrap(),
+            "port=9999\n"
+        );
+
+        // Panel DB portable operational records must be restored without overwriting target's security_entry!
+        let restored_fw = dst_db.list_firewall_rules().unwrap();
+        assert!(
+            restored_fw
+                .iter()
+                .any(|r| r.id == "fw-1" && r.port == "11010")
+        );
+        assert_eq!(
+            dst_db
+                .get_setting("nginx_security_config")
+                .unwrap()
+                .as_deref(),
+            Some(r#"{"client_max_body_mb":128}"#)
+        );
+        assert_eq!(
+            dst_db.get_setting("security_entry").unwrap().as_deref(),
+            Some("/dst_keep"),
+            "target node's own security_entry must never be overwritten"
+        );
 
         let restored_cert = dst_db.get_ssl_cert(&cert.id).unwrap().unwrap();
         assert!(Path::new(&restored_cert.cert_path).is_file());
-        assert!(restored_cert.cert_path.contains(&files::normalize_display_path(dst_dir.path())));
+        assert!(
+            restored_cert
+                .cert_path
+                .contains(&files::normalize_display_path(dst_dir.path()))
+        );
+    }
+
+    #[test]
+    fn restores_explicit_directory_and_service_settings() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("app");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("app"), "content").unwrap();
+        let src = Database::open(&base.path().join("source.sqlite")).unwrap();
+        let dst = Database::open(&base.path().join("target.sqlite")).unwrap();
+        let keys = [
+            "store_redis_config",
+            "store_postgres_config",
+            "store_mongo_config",
+        ];
+        for key in keys {
+            src.set_setting(key, "{}").unwrap();
+        }
+        let req = CreateBackupRequest {
+            name: None,
+            custom_dirs: vec![dir.display().to_string()],
+            website_ids: vec![],
+            docker_project_ids: vec![],
+            ssl_cert_ids: vec![],
+            include_panel_db: true,
+            target_repo: None,
+        };
+        let item = create_backup_archive(base.path(), &src, &req).unwrap();
+        fs::rename(&dir, base.path().join("original")).unwrap();
+        restore_backup_archive(&item, base.path(), &dst, None).unwrap();
+        assert!(dir.is_dir());
+        assert_eq!(fs::read_to_string(dir.join("app")).unwrap(), "content");
+        for key in keys {
+            assert_eq!(dst.get_setting(key).unwrap().as_deref(), Some("{}"));
+        }
     }
 }

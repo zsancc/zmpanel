@@ -592,8 +592,10 @@ pub fn run_vuln_scan(refresh_index: bool) -> VulnScanReport {
     #[allow(unused_mut)]
     let mut packages: Vec<VulnPackageItem> = Vec::new();
     let mut baselines: Vec<SecurityBaselineCheck> = Vec::new();
-    #[allow(unused_mut)]
-    let mut reboot_required = false;
+    #[cfg(target_os = "linux")]
+    let reboot_required;
+    #[cfg(not(target_os = "linux"))]
+    let reboot_required = false;
 
     #[cfg(target_os = "linux")]
     {

@@ -134,8 +134,8 @@ verify_sha256() {
   elif command -v shasum >/dev/null 2>&1; then
     actual="$(shasum -a 256 "$file" | awk '{print $1}')"
   else
-    warn "系统未找到 sha256sum，跳过完整性校验。"
-    return 0
+    err "缺少 SHA256 校验工具，已中止安装。"
+    exit 1
   fi
   if [ "$actual" != "$expected" ]; then
     err "SHA256 校验失败！期望: $expected，实际: $actual"
@@ -160,7 +160,7 @@ install_cli_tool() {
   fi
 
   local cli_url
-  cli_url="$(proxy_url "https://raw.githubusercontent.com/${REPO}/main/scripts/zmpanel-cli.sh")"
+  cli_url="https://raw.githubusercontent.com/${REPO}/main/scripts/zmpanel-cli.sh"
   if http_download "$cli_url" "${CLI_BIN}.tmp"; then
     chmod 0755 "${CLI_BIN}.tmp"
     mv "${CLI_BIN}.tmp" "$CLI_BIN"
@@ -187,7 +187,7 @@ download_release_binary() {
 
   local bin_url sha_url tmp_sha
   bin_url="$(proxy_url "${base_url}/${asset_name}")"
-  sha_url="$(proxy_url "${base_url}/${asset_name}.sha256")"
+  sha_url="${base_url}/${asset_name}.sha256"
   tmp_sha="${out_bin}.sha256"
 
   info "正在下载静态单二进制: ${bin_url}"
@@ -204,10 +204,11 @@ download_release_binary() {
     local expected_sha
     expected_sha="$(awk '{print $1}' "$tmp_sha")"
     rm -f "$tmp_sha"
-    [ -n "$expected_sha" ] && verify_sha256 "$out_bin" "$expected_sha"
+    verify_sha256 "$out_bin" "$expected_sha"
   else
     rm -f "$tmp_sha"
-    warn "未获取到 .sha256 校验文件，继续安装。"
+    err "无法从 GitHub 独立获取校验文件，已中止安装。"
+    exit 1
   fi
   chmod 0755 "$out_bin"
 }
@@ -315,7 +316,7 @@ if [ "$DO_UNINSTALL" -eq 1 ]; then
     if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/zmpanel-cli.sh" ]; then
       cp "${SCRIPT_DIR}/zmpanel-cli.sh" "$TMP_CLI"
     else
-      http_download "$(proxy_url "https://raw.githubusercontent.com/${REPO}/main/scripts/zmpanel-cli.sh")" "$TMP_CLI"
+      http_download "https://raw.githubusercontent.com/${REPO}/main/scripts/zmpanel-cli.sh" "$TMP_CLI"
     fi
     chmod 0755 "$TMP_CLI"
     exec bash "$TMP_CLI" uninstall "${UNINSTALL_ARGS[@]}"
@@ -364,7 +365,11 @@ else
 fi
 
 # Smoke-test binary before replacing
-"$TMP_BIN" --version >/dev/null
+probe="$("$TMP_BIN" --version)"
+if [[ ! "$probe" =~ ^zmpanel\ [0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$VERSION" != latest && "$probe" != "zmpanel ${VERSION#v}" ]]; then
+  err "程序版本自检失败，已中止安装。"
+  exit 1
+fi
 
 # Stop running service (and migrate cleanly if old v0.1.0 ran from /usr/local/bin/zmpanel)
 stop_service_unit "$SERVICE_NAME"

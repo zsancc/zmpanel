@@ -118,7 +118,7 @@ pub async fn upsert_rule(
         "deny" => "deny".to_string(),
         _ => return Err(AppError::BadRequest("动作仅支持 allow / deny".to_string()).into()),
     };
-    let source = firewall::validate_ip_or_cidr(payload.source.as_deref().unwrap_or("any"))?;
+    let source = firewall::validate_rule_source(payload.source.as_deref().unwrap_or("any"))?;
     let enabled = payload.enabled.unwrap_or(true);
 
     let panel_port = state.config_snapshot().port;

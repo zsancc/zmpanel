@@ -496,6 +496,134 @@ fn add_path_to_zip(
     Ok(())
 }
 
+/// Validate that a relative archive path stays strictly inside the extraction root.
+fn validate_archive_rel_path(rel: &Path) -> Result<(), AppError> {
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+    {
+        return Err(AppError::Forbidden(
+            "检测到恶意压缩包路径穿越，已拦截".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate that a symlink or hardlink target inside a tar archive cannot escape `canon_dest`.
+fn validate_tar_link_target(
+    entry_rel: &Path,
+    link_target: &Path,
+    is_symlink: bool,
+) -> Result<(), AppError> {
+    if link_target.is_absolute()
+        || link_target
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_)))
+    {
+        return Err(AppError::Forbidden(
+            "检测到指向解压目录外部的绝对符号/硬链接，已拦截".to_string(),
+        ));
+    }
+    // Resolve target path virtually relative to archive root (for hardlinks) or entry parent dir (for symlinks)
+    let mut depth: isize = 0;
+    if is_symlink && let Some(parent) = entry_rel.parent() {
+        for comp in parent.components() {
+            if matches!(comp, Component::Normal(_)) {
+                depth += 1;
+            }
+        }
+    }
+    for comp in link_target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(AppError::Forbidden(
+                        "检测到通过符号/硬链接逃逸解压目录的恶意归档，已拦截".to_string(),
+                    ));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(AppError::Forbidden(
+                    "检测到非法链接目标，已拦截".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verify no existing path component between `canon_dest` and `rel` is a symlink.
+fn ensure_no_symlink_components(canon_dest: &Path, rel: &Path) -> Result<(), AppError> {
+    let mut cur = canon_dest.to_path_buf();
+    for comp in rel.components() {
+        if let Component::Normal(seg) = comp {
+            cur.push(seg);
+            if let Ok(meta) = fs::symlink_metadata(&cur)
+                && meta.file_type().is_symlink()
+            {
+                return Err(AppError::Forbidden(
+                    "检测到解压路径穿过符号链接，已拦截".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Safely extract a `.tar.gz` / `.tgz` archive into `canon_dest` using `Entry::unpack_in`
+/// while blocking path traversal, external symlinks/hardlinks, and device nodes.
+pub fn safe_extract_tar_gz(archive_path: &Path, canon_dest: &Path) -> Result<(), AppError> {
+    let file = File::open(archive_path)
+        .map_err(|e| AppError::Forbidden(format!("打开压缩包失败: {}", e)))?;
+    let gz = GzDecoder::new(file);
+    let mut archive = TarArchive::new(gz);
+    for entry_res in archive
+        .entries()
+        .map_err(|e| AppError::BadRequest(format!("无效的 tar.gz 文件: {}", e)))?
+    {
+        let mut entry = entry_res.map_err(|e| AppError::Internal(e.to_string()))?;
+        let rel = entry
+            .path()
+            .map_err(|e| AppError::BadRequest(e.to_string()))?
+            .into_owned();
+        validate_archive_rel_path(&rel)?;
+
+        let etype = entry.header().entry_type();
+        if etype.is_block_special() || etype.is_character_special() || etype.is_fifo() {
+            return Err(AppError::Forbidden(
+                "压缩包包含非法设备/管道节点条目，已拦截".to_string(),
+            ));
+        }
+        if etype.is_symlink() || etype.is_hard_link() {
+            let link_target = entry
+                .link_name()
+                .map_err(|e| AppError::BadRequest(format!("读取归档链接目标失败: {}", e)))?
+                .ok_or_else(|| AppError::Forbidden("归档链接缺少目标路径，已拦截".to_string()))?
+                .into_owned();
+            validate_tar_link_target(&rel, &link_target, etype.is_symlink())?;
+        }
+        // Reject writing through any previously extracted symlink in parent components
+        if let Some(parent) = rel.parent() {
+            ensure_no_symlink_components(canon_dest, parent)?;
+        }
+
+        // Rely strictly on `unpack_in` (never pre-creating parents via `canon_dest.join(&rel)`)
+        let unpacked = entry
+            .unpack_in(canon_dest)
+            .map_err(|e| AppError::Forbidden(format!("安全解压 tar 条目失败（可能存在路径越界或非法链接）: {}", e)))?;
+        if !unpacked {
+            return Err(AppError::Forbidden(
+                "检测到恶意 tar 越界条目（unpack_in 已拒绝），中止解压".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn extract_archive(archive_raw: &str, dest_dir_raw: &str) -> Result<String, AppError> {
     let archive_path = resolve_safe_path(archive_raw)?;
     let dest_dir = resolve_safe_path(dest_dir_raw)?;
@@ -522,6 +650,16 @@ pub fn extract_archive(archive_raw: &str, dest_dir_raw: &str) -> Result<String, 
                     "检测到恶意压缩包路径穿越（Zip Slip），已拦截".to_string(),
                 ));
             };
+            // Block zip symlink entries or writing through an existing symlink
+            if entry
+                .unix_mode()
+                .is_some_and(|m| (m & 0o170000) == 0o120000)
+            {
+                return Err(AppError::Forbidden(
+                    "为防止符号链接越界攻击，已拦截 zip 中的符号链接条目".to_string(),
+                ));
+            }
+            ensure_no_symlink_components(&canon_dest, &enclosed)?;
             let out_path = canon_dest.join(enclosed);
             if entry.is_dir() {
                 fs::create_dir_all(&out_path)
@@ -538,38 +676,7 @@ pub fn extract_archive(archive_raw: &str, dest_dir_raw: &str) -> Result<String, 
             }
         }
     } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        let file = File::open(&archive_path)
-            .map_err(|e| AppError::Forbidden(format!("打开压缩包失败: {}", e)))?;
-        let gz = GzDecoder::new(file);
-        let mut archive = TarArchive::new(gz);
-        for entry_res in archive
-            .entries()
-            .map_err(|e| AppError::BadRequest(format!("无效的 tar.gz 文件: {}", e)))?
-        {
-            let mut entry = entry_res.map_err(|e| AppError::Internal(e.to_string()))?;
-            let rel = entry
-                .path()
-                .map_err(|e| AppError::BadRequest(e.to_string()))?
-                .into_owned();
-            // Prevent tar path traversal
-            if rel.is_absolute()
-                || rel
-                    .components()
-                    .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
-            {
-                return Err(AppError::Forbidden(
-                    "检测到恶意 tar 路径穿越，已拦截".to_string(),
-                ));
-            }
-            let out_path = canon_dest.join(&rel);
-            if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
-            }
-            entry
-                .unpack(&out_path)
-                .map_err(|e| AppError::Internal(format!("解压条目失败: {}", e)))?;
-        }
+        safe_extract_tar_gz(&archive_path, &canon_dest)?;
     } else {
         return Err(AppError::BadRequest(
             "仅支持解压 .zip 或 .tar.gz / .tgz 格式".to_string(),
@@ -637,5 +744,51 @@ mod tests {
         assert_eq!(lines.len(), 25);
         assert!(lines.first().unwrap().starts_with("2026-12-05T12:00:00Z line-number-04975"));
         assert!(lines.last().unwrap().starts_with("2026-12-05T12:00:00Z line-number-04999"));
+    }
+
+    #[test]
+    fn tar_extract_blocks_symlink_escape_outside_target_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outside = dir.path().join("outside");
+        let dest = dir.path().join("dest");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&dest).unwrap();
+
+        let malicious_tar = dir.path().join("evil.tar.gz");
+        {
+            let f = File::create(&malicious_tar).unwrap();
+            let gz = GzEncoder::new(f, Compression::default());
+            let mut tb = TarBuilder::new(gz);
+
+            // Entry 1: symlink `escape -> ../outside`
+            let mut link_hdr = tar::Header::new_gnu();
+            link_hdr.set_entry_type(tar::EntryType::Symlink);
+            link_hdr.set_size(0);
+            link_hdr.set_mode(0o777);
+            link_hdr.set_cksum();
+            tb.append_link(&mut link_hdr, "escape", "../outside").unwrap();
+
+            // Entry 2: file written via `escape/pwned.txt`
+            let payload = b"hacked";
+            let mut file_hdr = tar::Header::new_gnu();
+            file_hdr.set_entry_type(tar::EntryType::Regular);
+            file_hdr.set_size(payload.len() as u64);
+            file_hdr.set_mode(0o644);
+            file_hdr.set_cksum();
+            tb.append_data(&mut file_hdr, "escape/pwned.txt", &payload[..]).unwrap();
+
+            let gz = tb.into_inner().unwrap();
+            gz.finish().unwrap();
+        }
+
+        let res = extract_archive(
+            &normalize_display_path(&malicious_tar),
+            &normalize_display_path(&dest),
+        );
+        assert!(res.is_err(), "tar symlink escape must be blocked");
+        assert!(
+            !outside.join("pwned.txt").exists(),
+            "outside directory must remain completely untouched"
+        );
     }
 }

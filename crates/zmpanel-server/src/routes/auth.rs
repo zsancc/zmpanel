@@ -243,17 +243,32 @@ pub async fn change_password(
     Ok(Json(ApiResponse::success(true)))
 }
 
+fn pending_totp_key(user_id: i64) -> String {
+    format!("pending_totp_secret_{}", user_id)
+}
+
 pub async fn totp_setup(
     State(state): State<AppState>,
     auth: AuthUser,
 ) -> ServerResult<Json<ApiResponse<TotpSetupResponse>>> {
+    let fresh = state
+        .db
+        .find_user_by_id(auth.user.id)?
+        .ok_or(AppError::Unauthorized)?;
+    if fresh.totp_enabled {
+        return Err(AppError::BadRequest(
+            "当前已开启 2FA，为防止密钥被意外覆盖锁死账号，请先验证并关闭现有 2FA 后再重新生成"
+                .to_string(),
+        )
+        .into());
+    }
     let secret = generate_totp_secret();
-    let totp = build_totp(&secret, &auth.user.username)?;
+    let totp = build_totp(&secret, &fresh.username)?;
     let url = totp.get_url();
-    // Save pending secret (not enabled yet until verified)
+    // Store pending secret separately without touching active `users.totp_secret` until verified
     state
         .db
-        .update_user_totp(auth.user.id, Some(&secret), auth.user.totp_enabled)?;
+        .set_setting(&pending_totp_key(fresh.id), &secret)?;
     Ok(Json(ApiResponse::success(TotpSetupResponse {
         secret,
         otpauth_url: url,
@@ -269,8 +284,15 @@ pub async fn totp_enable(
         .db
         .find_user_by_id(auth.user.id)?
         .ok_or(AppError::Unauthorized)?;
-    let secret = fresh
-        .totp_secret
+    if fresh.totp_enabled {
+        return Err(AppError::BadRequest("2FA 已处于开启状态".to_string()).into());
+    }
+    let pending_key = pending_totp_key(fresh.id);
+    let secret = state
+        .db
+        .get_setting(&pending_key)?
+        .filter(|s| !s.trim().is_empty())
+        .or(fresh.totp_secret)
         .ok_or_else(|| AppError::BadRequest("请先生成 2FA 密钥".to_string()))?;
     if !verify_totp_code(&secret, &fresh.username, &payload.code) {
         return Err(AppError::BadRequest("验证码校验失败，请检查系统时间与动态码".to_string()).into());
@@ -278,6 +300,7 @@ pub async fn totp_enable(
     state
         .db
         .update_user_totp(auth.user.id, Some(&secret), true)?;
+    let _ = state.db.set_setting(&pending_key, "");
     let _ = state.db.write_audit(
         &auth.user.username,
         &auth.client_ip,
@@ -305,6 +328,7 @@ pub async fn totp_disable(
         return Err(AppError::BadRequest("2FA 验证码错误".to_string()).into());
     }
     state.db.update_user_totp(auth.user.id, None, false)?;
+    let _ = state.db.set_setting(&pending_totp_key(auth.user.id), "");
     let _ = state.db.write_audit(
         &auth.user.username,
         &auth.client_ip,

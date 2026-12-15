@@ -871,7 +871,7 @@ onMounted(() => {
       </div>
 
       <p style="color: var(--zm-text-muted)">
-        配置后，面板检查/下载新版本、主控批量升级 Agent、接入脚本生成、软件商店安装 <code>uv</code> 以及终端 <code>zmpanel upgrade</code> 均自动走该代理前缀，且全程强制执行 64 位 SHA256 完整性校验，杜绝篡改风险。
+        代理前缀可加速面板、Agent 和 <code>uv</code> 下载。官方更新清单和校验文件通过 HTTPS 从 GitHub 独立获取，不经过此前缀。
       </p>
 
       <div>
@@ -960,10 +960,10 @@ onMounted(() => {
           <span class="font-mono opacity-70">当前 v{{ auth.profile?.version || '0.1.0' }}</span>
         </div>
         <p style="color: var(--zm-text-muted)">
-          留空默认拉取官方当前架构 Release 清单并自动套用上方代理前缀；更新前强制执行 SHA256 校验 + 新二进制 --version 自检 + 旧版 .bak 备份。
+          留空使用当前架构的官方清单。更新前会校验 SHA256 和程序版本，并备份旧版。自定义清单请仅使用可信来源。
         </p>
         <div class="flex gap-2">
-          <input v-model="manifestUrl" class="zm-input font-mono" placeholder="留空自动使用官方源（自动套用上方代理前缀）" />
+          <input v-model="manifestUrl" class="zm-input font-mono" placeholder="留空使用 GitHub 官方清单" />
           <button class="zm-btn shrink-0" @click="checkUpdate">检查更新</button>
         </div>
         <div v-if="updateManifest" class="rounded-lg p-3 space-y-2" style="background: var(--zm-surface-elevated); border: 1px solid var(--zm-border)">

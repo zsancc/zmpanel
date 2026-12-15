@@ -3,9 +3,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use sysinfo::{Disks, Networks, Pid, ProcessesToUpdate, System};
-use zmpanel_core::{
-    AppError, DiskInfo, MetricPoint, PortListenItem, ProcessItem, SystemSnapshot,
-};
+use zmpanel_core::{AppError, DiskInfo, MetricPoint, PortListenItem, ProcessItem, SystemSnapshot};
 
 use crate::runtime_env;
 use crate::state::AppState;
@@ -71,10 +69,7 @@ pub fn spawn_monitor_task(state: AppState) {
             let swap_total = sys.total_swap();
             let swap_used = sys.used_swap();
 
-            let panel_rss_bytes = sys
-                .process(self_pid)
-                .map(|p| p.memory())
-                .unwrap_or(0);
+            let panel_rss_bytes = sys.process(self_pid).map(|p| p.memory()).unwrap_or(0);
 
             let disk_list: Vec<DiskInfo> = disks
                 .list()
@@ -184,6 +179,19 @@ fn is_loopback_iface(name: &str) -> bool {
 static PROC_SAMPLER: OnceLock<Mutex<Option<(Instant, System)>>> = OnceLock::new();
 
 pub fn list_processes(sort_by: &str, keyword: Option<&str>, limit: usize) -> Vec<ProcessItem> {
+    sample_processes(sort_by, keyword, limit, true)
+}
+
+pub fn process_summary(sort_by: &str, keyword: Option<&str>, limit: usize) -> Vec<ProcessItem> {
+    sample_processes(sort_by, keyword, limit, false)
+}
+
+fn sample_processes(
+    sort_by: &str,
+    keyword: Option<&str>,
+    limit: usize,
+    include_cmd: bool,
+) -> Vec<ProcessItem> {
     let kw = keyword.map(|k| k.to_lowercase());
     let mutex = PROC_SAMPLER.get_or_init(|| Mutex::new(None));
     let mut guard = mutex.lock().expect("proc sampler poisoned");
@@ -214,12 +222,16 @@ pub fn list_processes(sort_by: &str, keyword: Option<&str>, limit: usize) -> Vec
         .processes()
         .iter()
         .map(|(pid, proc_)| {
-            let cmd = proc_
-                .cmd()
-                .iter()
-                .map(|s| s.to_string_lossy().to_string())
-                .collect::<Vec<_>>()
-                .join(" ");
+            let cmd = if include_cmd {
+                proc_
+                    .cmd()
+                    .iter()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                String::new()
+            };
             ProcessItem {
                 pid: pid.as_u32(),
                 name: proc_.name().to_string_lossy().to_string(),
@@ -264,10 +276,16 @@ pub fn list_listening_ports(keyword: Option<&str>) -> Vec<PortListenItem> {
             .then_with(|| a.local_addr.cmp(&b.local_addr))
     });
     raw_list.dedup_by(|a, b| {
-        a.port == b.port && a.protocol == b.protocol && a.local_addr == b.local_addr && a.pid == b.pid
+        a.port == b.port
+            && a.protocol == b.protocol
+            && a.local_addr == b.local_addr
+            && a.pid == b.pid
     });
 
-    if let Some(kw) = keyword.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) {
+    if let Some(kw) = keyword
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+    {
         raw_list.retain(|item| {
             item.port.to_string().contains(&kw)
                 || item.protocol.to_lowercase().contains(&kw)
@@ -436,7 +454,11 @@ fn collect_platform_listening_ports() -> Vec<PortListenItem> {
         if port == 0 {
             continue;
         }
-        let pid_col = if proto_upper == "TCP" { cols[4] } else { cols[cols.len() - 1] };
+        let pid_col = if proto_upper == "TCP" {
+            cols[4]
+        } else {
+            cols[cols.len() - 1]
+        };
         let pid = pid_col.parse::<u32>().ok();
         let process_name = pid
             .and_then(|p| pid_names.get(&p).cloned())
@@ -571,7 +593,9 @@ pub fn configure_swap_file(size_mb: u64) -> Result<String, AppError> {
     }
 
     if size_mb > 16384 {
-        return Err(AppError::BadRequest("单次 Swap 大小上限为 16384 MB".to_string()));
+        return Err(AppError::BadRequest(
+            "单次 Swap 大小上限为 16384 MB".to_string(),
+        ));
     }
 
     write_zero_filled_file(Path::new(swap_path), size_mb)?;
@@ -599,7 +623,10 @@ pub fn configure_swap_file(size_mb: u64) -> Result<String, AppError> {
         let stderr = String::from_utf8_lossy(&on.stderr).trim().to_string();
         let env = runtime_env::detect_runtime_env(false);
         let hint = if env.inside_container {
-            format!("（当前运行在「{}」，宿主机可能限制容器开启 Swap）", env.virt_label)
+            format!(
+                "（当前运行在「{}」，宿主机可能限制容器开启 Swap）",
+                env.virt_label
+            )
         } else {
             String::new()
         };

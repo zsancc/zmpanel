@@ -80,6 +80,10 @@ $env:NO_PROXY="*"
 - [x] **面板原生 HTTPS（TLS 加密访问）v0.1.9（已完成）**：基于已有 `rustls (ring)` + `tokio-rustls` + `hyper-util` 实现不依赖 Nginx 的同端口动态热重载 TLS 引擎（[panel_tls.rs](crates/zmpanel-server/src/panel_tls.rs)），支持 3 种证书模式（关联 SSL 证书中心域名/泛域名证书且 ACME 续期自动热重载、纯 IP/域名带 IP SAN 一键自签名、手动 PEM 严格配对校验），同端口明文 HTTP 自动 308 强制跳转 HTTPS、HTTPS 登录 Cookie 自动附加 `Secure` 属性、可选绑定访问域名防 IP 扫描（非匹配 Host 返回伪装 404）与在用证书防误删保护，并补齐命令行应急恢复开关 `zmpanel ssl off` / `disable-ssl`。
 - [x] **终极多机统一架构（单主控花名册 + 全能独立节点 + 反向隧道全功能透传）v0.2.0（已完成）**：解除 Standalone/Master 与 Agent 的模式互斥——任意完整独立面板可在「节点集群 → 接入上级主控」通过 `zmlink://` 一键接入码热挂入主控（支持主/备双主控故障切换、`allow_insecure_tls` 兼容纯 IP 自签 HTTPS 主控、上报独立直连 URL），同时保留自身独立 Web UI 与 HTTPS（主控宕机零失联）；主控通过 `X-Target-Node` 透明将全部节点运维 HTTP API 与 WebSocket PTY 终端经加密反向长连接透传至目标节点（256MB NAT 纯 Agent 同步解锁完整文件/终端/Docker/网站界面，0 端口暴露）；支持被管端本地强制执行的 `full` / `monitor_only` 安全权限分级；顶部切换器升级为支持 50+ 台服务器的「实时搜索 + 分组折叠」弹层并自带「独立直连 ↗」入口。
 - [x] **原生 `nftables` 防火墙独占管控与 UFW/firewalld 冲突一键接管 v0.2.1（已完成）**：彻底移除双前端兼容历史包袱（清理 `ufw` 同步与状态文件），统一独占操作原生 `nftables`（`table inet zmpanel`，极端无 `nft` 环境回退 `iptables`）；新增 `accept`/`drop` 默认入站策略切换（严格白名单模式下自动保底放行 `lo`、`established,related`、`icmp/icmpv6`、SSH 与面板端口且不干扰 Docker 转发）；自动检测并存的 `ufw`/`firewalld` 或外部 `policy drop` 入站表并在界面高亮预警，提供「一键导入现有端口并停用 UFW/firewalld」零中断安全接管与内核生效规则实时只读预览。
+- [x] **审计修复及二次复核 v0.2.2**：仅监控隧道使用独立 `routes/readonly.rs`，仅开放六个状态接口；纯 Agent 与完整面板共享六项后台服务。已修复连接替换、流量重复累计、2FA、终端解码与 Origin 校验、归档解压、Docker 日志与参数解析等问题。
+- Linux 网站独立进程组配合 waitid(WNOWAIT) 先清子进程后回收，重启按 boot_id、启动时钟、进程组和继承标记核对，禁止按名称杀进程或依赖 Tokio 父线程寿命。防火墙严格模式不再全放网桥；来源 bridge 仅按端口匹配 docker0 和 br-*（包括非 Docker 网桥），更细粒度用 CIDR。日志游标按检测类型和路径隔离。
+- 备份优先用清单明确的文件类型，仅旧包推断。面板快照六类配置在同一事务中恢复，文件系统操作不在事务内。官方更新清单和校验值独立走 GitHub HTTPS，镜像仅加速二进制，受限节点拒绝降级及同版本重装。尚未配置发行签名密钥。
+- 验证环境为 Windows 与 WSL Ubuntu 22.04。Linux 防火墙测试使用 `unshare -n` 隔离网络，WSL 复用 `CARGO_TARGET_DIR=/tmp/zmpanel-wsl-target`。尚未在生产节点、Alpine 或 ARM 上实测。
 
 ## 7. 踩过的坑与注意事项
 - Windows 沙箱下 `wsl` 会返回 `Wsl/E_ACCESSDENIED`；Rust 工具链位于 `D:\Rust\rustup` 与 `D:\Rust\cargo\bin`（只读），`CARGO_HOME` 必须指向可写目录 `E:\multi-cli-data\home\cargo`；Cargo 拉取 crates.io 需设 `NO_PROXY="*"` 绕过失效的本地 `127.0.0.1` 代理；前端构建可用 `npm --prefix web run build`。

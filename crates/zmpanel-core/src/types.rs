@@ -401,6 +401,8 @@ pub struct BackupManifest {
     pub docker_project_ids: Vec<String>,
     pub ssl_cert_ids: Vec<String>,
     pub custom_dirs: Vec<String>,
+    #[serde(default)]
+    pub custom_is_file: Vec<bool>,
     pub include_panel_db: bool,
 }
 
@@ -959,6 +961,8 @@ pub enum MasterToAgentMsg {
         download_url: String,
         sha256: String,
         target_version: String,
+        #[serde(default)]
+        manifest_url: String,
     },
     /// Tunneled HTTP API request executed against the node's local Axum router in-memory
     ProxyHttpReq {

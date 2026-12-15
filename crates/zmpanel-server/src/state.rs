@@ -5,6 +5,7 @@ use crate::auth::LoginRateLimiter;
 use crate::cluster::{ClusterHub, ClusterLinkManager};
 use crate::db::Database;
 use crate::panel_tls::PanelTlsState;
+use crate::security::SecurityRuntime;
 use crate::websites::ProcessSupervisor;
 
 #[derive(Clone)]
@@ -17,6 +18,7 @@ pub struct AppState {
     pub cluster: Arc<ClusterHub>,
     pub link: Arc<ClusterLinkManager>,
     pub tls: PanelTlsState,
+    pub security_rt: Arc<SecurityRuntime>,
 }
 
 impl AppState {
@@ -37,6 +39,7 @@ impl AppState {
             cluster: ClusterHub::new(),
             link: ClusterLinkManager::new(),
             tls,
+            security_rt: SecurityRuntime::new(),
         }
     }
 

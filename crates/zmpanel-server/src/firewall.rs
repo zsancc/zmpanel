@@ -1,8 +1,8 @@
 use chrono::Utc;
 use std::collections::HashSet;
-#[cfg(target_os = "linux")]
 use std::fs;
 use std::net::IpAddr;
+use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::process::Command;
 use uuid::Uuid;
@@ -13,7 +13,12 @@ use crate::db::Database;
 pub const SETTING_FIREWALL_POLICY: &str = "firewall_default_policy";
 
 pub fn load_default_policy(db: &Database) -> String {
-    match db.get_setting(SETTING_FIREWALL_POLICY).ok().flatten().as_deref() {
+    match db
+        .get_setting(SETTING_FIREWALL_POLICY)
+        .ok()
+        .flatten()
+        .as_deref()
+    {
         Some("drop") => "drop".to_string(),
         _ => "accept".to_string(),
     }
@@ -275,6 +280,13 @@ pub fn get_status(db: &Database, panel_port: u16) -> FirewallStatus {
     }
 }
 
+pub fn validate_rule_source(input: &str) -> Result<String, AppError> {
+    if input.trim().eq_ignore_ascii_case("bridge") {
+        return Ok("bridge".into());
+    }
+    validate_ip_or_cidr(input)
+}
+
 pub fn validate_ip_or_cidr(input: &str) -> Result<String, AppError> {
     let clean = input.trim();
     if clean.is_empty() || clean.eq_ignore_ascii_case("any") {
@@ -362,12 +374,23 @@ pub fn check_anti_lockout(
 /// - Enforces security IP ban sets (`banned_v4` / `banned_v6`) immediately
 /// - In strict whitelist mode (`default_policy == "drop"`), guarantees ICMP/ICMPv6 and anti-lockout `protected_ports`
 /// - Applies explicit `deny` rules before `allow` rules so targeted blocks always win over broad allows
+/// - Optionally appends a rate-limited `ZMPANEL_DROP:` kernel log rule at the end of `input` when `log_port_scan` is enabled under `policy drop`
 /// - Never touches `forward` / `nat` hooks, leaving Docker container networking completely intact
 pub fn build_nftables_script(
     rules: &[FirewallRule],
     banned_ips: &[String],
     default_policy: &str,
     protected_ports: &[u16],
+) -> String {
+    build_nftables_script_with_options(rules, banned_ips, default_policy, protected_ports, false)
+}
+
+pub fn build_nftables_script_with_options(
+    rules: &[FirewallRule],
+    banned_ips: &[String],
+    default_policy: &str,
+    protected_ports: &[u16],
+    log_port_scan: bool,
 ) -> String {
     let policy = if default_policy == "drop" {
         "drop"
@@ -377,7 +400,8 @@ pub fn build_nftables_script(
 
     let mut script = format!(
         "add table inet zmpanel\n\
-         flush table inet zmpanel\n\
+         delete table inet zmpanel\n\
+         add table inet zmpanel\n\
          add chain inet zmpanel input {{ type filter hook input priority 0; policy {}; }}\n\
          add set inet zmpanel banned_v4 {{ type ipv4_addr; }}\n\
          add set inet zmpanel banned_v6 {{ type ipv6_addr; }}\n\
@@ -392,10 +416,16 @@ pub fn build_nftables_script(
         if let Ok(ip) = ip_str.parse::<IpAddr>() {
             match ip {
                 IpAddr::V4(v4) => {
-                    script.push_str(&format!("add element inet zmpanel banned_v4 {{ {} }}\n", v4));
+                    script.push_str(&format!(
+                        "add element inet zmpanel banned_v4 {{ {} }}\n",
+                        v4
+                    ));
                 }
                 IpAddr::V6(v6) => {
-                    script.push_str(&format!("add element inet zmpanel banned_v6 {{ {} }}\n", v6));
+                    script.push_str(&format!(
+                        "add element inet zmpanel banned_v6 {{ {} }}\n",
+                        v6
+                    ));
                 }
             }
         }
@@ -418,6 +448,31 @@ pub fn build_nftables_script(
     // Emit explicit deny rules before allow rules so specific blocks override broad port allows
     let enabled_rules: Vec<&FirewallRule> = rules.iter().filter(|r| r.enabled).collect();
     for pass_action in ["deny", "allow"] {
+        if pass_action == "allow" {
+            // Only explicitly selected bridge services, after all explicit denies.
+            for proto in ["tcp", "udp"] {
+                let ports = enabled_rules
+                    .iter()
+                    .filter(|r| {
+                        r.action == "allow"
+                            && r.source == "bridge"
+                            && (r.protocol == proto || r.protocol == "both")
+                    })
+                    .map(|r| r.port.as_str())
+                    .collect::<Vec<_>>();
+                let set = format!("bridge_{proto}");
+                script.push_str(&format!("add set inet zmpanel {set} {{ type inet_service; flags interval; auto-merge; }}\n"));
+                if !ports.is_empty() {
+                    script.push_str(&format!(
+                        "add element inet zmpanel {set} {{ {} }}\n",
+                        ports.join(", ")
+                    ));
+                }
+                for iface in ["docker0", "br-*"] {
+                    script.push_str(&format!("add rule inet zmpanel input {proto} dport @{set} iifname \"{iface}\" accept\n"));
+                }
+            }
+        }
         for r in enabled_rules.iter().filter(|r| r.action == pass_action) {
             let verdict = if r.action == "deny" { "drop" } else { "accept" };
             let protos: Vec<&str> = match r.protocol.as_str() {
@@ -426,6 +481,14 @@ pub fn build_nftables_script(
                 _ => vec!["tcp"],
             };
             for proto in protos {
+                if r.source == "bridge" {
+                    if r.action == "deny" {
+                        for iface in ["docker0", "br-*"] {
+                            script.push_str(&format!("add rule inet zmpanel input {proto} dport {} iifname \"{iface}\" drop\n", r.port));
+                        }
+                    }
+                    continue;
+                }
                 let src_clause = if r.source == "any" || r.source.is_empty() {
                     String::new()
                 } else if r.source.contains(':') {
@@ -439,6 +502,13 @@ pub fn build_nftables_script(
                 ));
             }
         }
+    }
+
+    if policy == "drop" && log_port_scan {
+        // Rate-limited drop log for port-scan detection without flooding low-RAM VPS dmesg/syslog
+        script.push_str(
+            "add rule inet zmpanel input ct state new meta l4proto { tcp, udp } limit rate 10/second burst 30 packets log prefix \"ZMPANEL_DROP: \" level info\n",
+        );
     }
 
     script
@@ -455,17 +525,45 @@ pub fn sync_system_firewall_with_policy(
     default_policy: &str,
     protected_ports: &[u16],
 ) -> String {
+    sync_system_firewall_full(rules, banned_ips, default_policy, protected_ports, false)
+}
+
+pub fn sync_system_firewall_full(
+    rules: &[FirewallRule],
+    banned_ips: &[String],
+    default_policy: &str,
+    protected_ports: &[u16],
+    log_port_scan: bool,
+) -> String {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (rules, banned_ips, default_policy, protected_ports);
+        let _ = (
+            rules,
+            banned_ips,
+            default_policy,
+            protected_ports,
+            log_port_scan,
+        );
         "规则已保存到本地数据库（Linux 服务器将自动同步至原生 nftables）".to_string()
     }
     #[cfg(target_os = "linux")]
     {
         let (backend, _, _) = detect_backend();
         match backend.as_str() {
-            "nftables" => sync_nftables(rules, banned_ips, default_policy, protected_ports),
-            "iptables" => sync_iptables_all(rules, banned_ips, default_policy, protected_ports),
+            "nftables" => sync_nftables(
+                rules,
+                banned_ips,
+                default_policy,
+                protected_ports,
+                log_port_scan,
+            ),
+            "iptables" => sync_iptables_all(
+                rules,
+                banned_ips,
+                default_policy,
+                protected_ports,
+                log_port_scan,
+            ),
             _ => "规则已保存到本地数据库（未检测到 nftables / iptables）".to_string(),
         }
     }
@@ -481,8 +579,15 @@ fn sync_nftables(
     banned_ips: &[String],
     default_policy: &str,
     protected_ports: &[u16],
+    log_port_scan: bool,
 ) -> String {
-    let script = build_nftables_script(rules, banned_ips, default_policy, protected_ports);
+    let script = build_nftables_script_with_options(
+        rules,
+        banned_ips,
+        default_policy,
+        protected_ports,
+        log_port_scan,
+    );
 
     let mut child = match Command::new("nft")
         .arg("-f")
@@ -558,6 +663,7 @@ fn sync_iptables_all(
     banned_ips: &[String],
     default_policy: &str,
     protected_ports: &[u16],
+    log_port_scan: bool,
 ) -> String {
     sync_netfilter_ban_chains(banned_ips);
 
@@ -581,6 +687,10 @@ fn sync_iptables_all(
                     "ACCEPT",
                 ])
                 .status();
+            let icmp_proto = if want_v6 { "ipv6-icmp" } else { "icmp" };
+            let _ = Command::new(bin)
+                .args(["-A", "ZMPANEL_RULES", "-p", icmp_proto, "-j", "ACCEPT"])
+                .status();
             for &p in protected_ports {
                 if p > 0 {
                     let _ = Command::new(bin)
@@ -602,7 +712,9 @@ fn sync_iptables_all(
         for pass_action in ["deny", "allow"] {
             for r in enabled_rules.iter().filter(|r| r.action == pass_action) {
                 let src_trim = r.source.trim();
-                let has_src = !src_trim.is_empty() && !src_trim.eq_ignore_ascii_case("any");
+                let has_src = src_trim != "bridge"
+                    && !src_trim.is_empty()
+                    && !src_trim.eq_ignore_ascii_case("any");
                 if has_src && src_trim.contains(':') != want_v6 {
                     continue;
                 }
@@ -628,11 +740,43 @@ fn sync_iptables_all(
                     args.push(port_spec.clone());
                     args.push("-j".to_string());
                     args.push(target.to_string());
-                    let _ = Command::new(bin).args(&args).status();
+                    if src_trim == "bridge" {
+                        for iface in ["docker0", "br-+"] {
+                            let _ = Command::new(bin)
+                                .args(&args[..2])
+                                .args(["-i", iface])
+                                .args(&args[2..])
+                                .status();
+                        }
+                    } else {
+                        let _ = Command::new(bin).args(&args).status();
+                    }
                 }
             }
         }
         if default_policy == "drop" {
+            if log_port_scan {
+                let _ = Command::new(bin)
+                    .args([
+                        "-A",
+                        "ZMPANEL_RULES",
+                        "-m",
+                        "conntrack",
+                        "--ctstate",
+                        "NEW",
+                        "-m",
+                        "limit",
+                        "--limit",
+                        "10/sec",
+                        "--limit-burst",
+                        "30",
+                        "-j",
+                        "LOG",
+                        "--log-prefix",
+                        "ZMPANEL_DROP: ",
+                    ])
+                    .status();
+            }
             let _ = Command::new(bin)
                 .args(["-A", "ZMPANEL_RULES", "-j", "DROP"])
                 .status();
@@ -677,10 +821,12 @@ pub fn parse_ufw_status_rules(output: &str) -> Vec<FirewallRule> {
         if action_raw.contains("OUT") || action_raw.contains("FWD") {
             continue;
         }
-        let action = if action_raw.starts_with("ALLOW") {
-            "allow"
+        let (action, remark) = if action_raw.starts_with("ALLOW") {
+            ("allow", "从 UFW 接管自动导入")
+        } else if action_raw.starts_with("LIMIT") {
+            ("allow", "从 UFW LIMIT 接管自动导入（防爆破由安全中心接管）")
         } else if action_raw.starts_with("DENY") || action_raw.starts_with("REJECT") {
-            "deny"
+            ("deny", "从 UFW 接管自动导入")
         } else {
             continue;
         };
@@ -712,7 +858,7 @@ pub fn parse_ufw_status_rules(output: &str) -> Vec<FirewallRule> {
                     protocol,
                     action: action.to_string(),
                     source: source.clone(),
-                    remark: "从 UFW 接管自动导入".to_string(),
+                    remark: remark.to_string(),
                     enabled: true,
                     created_at: now,
                 });
@@ -754,44 +900,121 @@ fn split_ufw_columns(line: &str) -> Vec<&str> {
 }
 
 fn expand_ufw_target(target: &str) -> Vec<(String, String)> {
+    expand_ufw_target_with_profiles_dir(target, Path::new("/etc/ufw/applications.d"))
+}
+
+pub fn expand_ufw_target_with_profiles_dir(
+    target: &str,
+    profiles_dir: &Path,
+) -> Vec<(String, String)> {
     let t = target.trim();
-    if t.eq_ignore_ascii_case("OpenSSH") || t.eq_ignore_ascii_case("SSH") {
-        return vec![("22".to_string(), "tcp".to_string())];
-    }
-    if t.eq_ignore_ascii_case("Nginx HTTP") || t.eq_ignore_ascii_case("HTTP") {
-        return vec![("80".to_string(), "tcp".to_string())];
-    }
-    if t.eq_ignore_ascii_case("Nginx HTTPS") || t.eq_ignore_ascii_case("HTTPS") {
-        return vec![("443".to_string(), "tcp".to_string())];
-    }
-    if t.eq_ignore_ascii_case("Nginx Full") {
-        return vec![
-            ("80".to_string(), "tcp".to_string()),
-            ("443".to_string(), "tcp".to_string()),
-        ];
+    if t.is_empty() {
+        return vec![];
     }
 
-    let (port_part, proto) = if let Some((p, pr)) = t.rsplit_once('/') {
-        let p_low = pr.trim().to_ascii_lowercase();
-        let norm_pr = match p_low.as_str() {
-            "tcp" => "tcp",
-            "udp" => "udp",
-            _ => return vec![],
-        };
-        (p.trim(), norm_pr.to_string())
-    } else {
-        (t, "both".to_string())
+    // Well-known UFW application profile names (Debian / Ubuntu)
+    let known: Option<&[(&str, &str)]> = match t.to_ascii_lowercase().as_str() {
+        "openssh" | "ssh" => Some(&[("22", "tcp")]),
+        "nginx http" | "http" | "apache" | "www" => Some(&[("80", "tcp")]),
+        "nginx https" | "https" | "apache secure" | "www secure" => Some(&[("443", "tcp")]),
+        "nginx full" | "apache full" | "www full" | "caddy" => {
+            Some(&[("80", "tcp"), ("443", "tcp")])
+        }
+        "dns" | "bind9" => Some(&[("53", "both")]),
+        "postgresql" => Some(&[("5432", "tcp")]),
+        "mysql" | "mariadb" => Some(&[("3306", "tcp")]),
+        "redis" => Some(&[("6379", "tcp")]),
+        "smtp" | "postfix" => Some(&[("25", "tcp")]),
+        "mail submission" | "postfix submission" => Some(&[("587", "tcp")]),
+        "imap" | "dovecot imap" => Some(&[("143", "tcp")]),
+        "imaps" | "dovecot secure imap" => Some(&[("993", "tcp")]),
+        "pop3" | "dovecot pop3" => Some(&[("110", "tcp")]),
+        "wireguard" => Some(&[("51820", "udp")]),
+        _ => None,
     };
+    if let Some(pairs) = known {
+        return pairs
+            .iter()
+            .map(|(p, pr)| ((*p).to_string(), (*pr).to_string()))
+            .collect();
+    }
 
-    // Handle comma-separated ports or range `8000:8010`
+    // Parse explicit port/range specs first (e.g. `80/tcp`, `8000:8010/udp`, `80,443/tcp`, `11010`)
+    let direct = parse_ufw_ports_spec(t);
+    if !direct.is_empty() {
+        return direct;
+    }
+
+    // Fallback: inspect `/etc/ufw/applications.d/*` INI profiles for custom app names (e.g. `Samba`, `MOSH`, etc.)
+    resolve_ufw_app_profile(t, profiles_dir).unwrap_or_default()
+}
+
+fn parse_ufw_ports_spec(spec: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for item in port_part.split(',') {
-        let norm = item.trim().replace(':', "-");
-        if let Ok((_, _, valid_port)) = validate_port_spec(&norm) {
-            out.push((valid_port, proto.clone()));
+    for segment in spec.split('|') {
+        let seg = segment.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let (port_part, proto) = if let Some((p, pr)) = seg.rsplit_once('/') {
+            let p_low = pr.trim().to_ascii_lowercase();
+            let norm_pr = match p_low.as_str() {
+                "tcp" => "tcp",
+                "udp" => "udp",
+                _ => continue,
+            };
+            (p.trim(), norm_pr.to_string())
+        } else {
+            (seg, "both".to_string())
+        };
+
+        for item in port_part.split(',') {
+            let norm = item.trim().replace(':', "-");
+            if let Ok((_, _, valid_port)) = validate_port_spec(&norm) {
+                out.push((valid_port, proto.clone()));
+            }
         }
     }
     out
+}
+
+/// Resolve a UFW application profile name (e.g. `Apache Full`, `Samba`, `CustomApp`) from `/etc/ufw/applications.d/`.
+pub fn resolve_ufw_app_profile(
+    app_name: &str,
+    profiles_dir: &Path,
+) -> Option<Vec<(String, String)>> {
+    let rd = fs::read_dir(profiles_dir).ok()?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let mut matched_section = false;
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                let sec = line[1..line.len() - 1].trim();
+                matched_section = sec.eq_ignore_ascii_case(app_name);
+                continue;
+            }
+            if matched_section
+                && let Some((k, v)) = line.split_once('=')
+                && k.trim().eq_ignore_ascii_case("ports")
+            {
+                let parsed = parse_ufw_ports_spec(v.trim());
+                if !parsed.is_empty() {
+                    return Some(parsed);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Parse `firewall-cmd --list-ports` and `--list-services` into zmpanel rules.
@@ -887,7 +1110,10 @@ pub fn takeover_conflicting_firewall(
         // Always guarantee SSH port and Panel port are explicitly visible in rule table too
         let ssh_port = detect_ssh_port();
         let now = Utc::now().timestamp();
-        for (p, label) in [(ssh_port, "SSH 端口 (防自锁)"), (panel_port, "zmpanel 面板端口 (防自锁)")] {
+        for (p, label) in [
+            (ssh_port, "SSH 端口 (防自锁)"),
+            (panel_port, "zmpanel 面板端口 (防自锁)"),
+        ] {
             imported_rules.push(FirewallRule {
                 id: Uuid::new_v4().to_string(),
                 port: p.to_string(),
@@ -940,7 +1166,15 @@ pub fn takeover_conflicting_firewall(
         if panel_port != ssh_port {
             protected.push(panel_port);
         }
-        let pre_sync = sync_system_firewall_with_policy(&all_rules, banned_ips, "drop", &protected);
+        let log_port_scan = db
+            .get_setting("security_engine_config")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<zmpanel_core::SecurityConfig>(&s).ok())
+            .map(|c| c.enabled && c.port_scan_enabled)
+            .unwrap_or(true);
+        let pre_sync =
+            sync_system_firewall_full(&all_rules, banned_ips, "drop", &protected, log_port_scan);
         if pre_sync.contains("失败") {
             return Err(AppError::Internal(format!(
                 "下发 zmpanel 原生防火墙失败，已中止接管以防断网: {}",
@@ -956,7 +1190,9 @@ pub fn takeover_conflicting_firewall(
                 .args(["disable", "--now", "ufw"])
                 .output();
             let _ = Command::new("rc-service").args(["ufw", "stop"]).output();
-            let _ = Command::new("rc-update").args(["del", "ufw", "default"]).output();
+            let _ = Command::new("rc-update")
+                .args(["del", "ufw", "default"])
+                .output();
             if let Ok(o) = out
                 && !o.status.success()
             {
@@ -982,7 +1218,8 @@ pub fn takeover_conflicting_firewall(
         }
 
         // Step 4: Final atomic re-sync to guarantee clean state
-        let final_sync = sync_system_firewall_with_policy(&all_rules, banned_ips, "drop", &protected);
+        let final_sync =
+            sync_system_firewall_full(&all_rules, banned_ips, "drop", &protected, log_port_scan);
         Ok(format!(
             "接管成功！{}，导入 {} 条规则（{}），并已切换至严格白名单模式 (policy drop)。{}",
             if stopped_label.is_empty() {
@@ -1031,9 +1268,12 @@ mod tests {
         ];
         let bans = vec!["198.51.100.7".to_string(), "2001:db8::9".to_string()];
 
-        let drop_script = build_nftables_script(&rules, &bans, "drop", &[22, 8443]);
+        let drop_script =
+            build_nftables_script_with_options(&rules, &bans, "drop", &[22, 8443], true);
         assert!(drop_script.contains("policy drop;"));
         assert!(drop_script.contains("iifname \"lo\" accept"));
+        assert!(drop_script.contains("iifname \"docker0\" accept"));
+        assert!(drop_script.contains("iifname \"br-*\" accept"));
         assert!(drop_script.contains("ct state established,related accept"));
         assert!(drop_script.contains("ip saddr @banned_v4 drop"));
         assert!(drop_script.contains("ip6 saddr @banned_v6 drop"));
@@ -1041,14 +1281,21 @@ mod tests {
         assert!(drop_script.contains("tcp dport 8443 accept"));
         assert!(drop_script.contains("tcp dport 11010 accept"));
         assert!(drop_script.contains("udp dport 11010 accept"));
+        assert!(drop_script.contains("log prefix \"ZMPANEL_DROP: \""));
         // Explicit deny rule must appear before allow rules
-        let pos_deny = drop_script.find("ip saddr 10.0.0.0/8 tcp dport 8000-8010 drop").unwrap();
+        let pos_deny = drop_script
+            .find("ip saddr 10.0.0.0/8 tcp dport 8000-8010 drop")
+            .unwrap();
         let pos_allow = drop_script.find("tcp dport 11010 accept").unwrap();
+        let pos_log = drop_script.find("log prefix \"ZMPANEL_DROP: \"").unwrap();
         assert!(pos_deny < pos_allow);
+        assert!(pos_allow < pos_log);
 
-        let accept_script = build_nftables_script(&rules, &bans, "accept", &[22, 8443]);
+        let accept_script =
+            build_nftables_script_with_options(&rules, &bans, "accept", &[22, 8443], true);
         assert!(accept_script.contains("policy accept;"));
         assert!(!accept_script.contains("ip protocol icmp accept"));
+        assert!(!accept_script.contains("ZMPANEL_DROP:"));
     }
 
     #[test]
@@ -1058,7 +1305,7 @@ Status: active
 
 To                         Action      From
 --                         ------      ----
-22/tcp                     ALLOW       Anywhere
+22/tcp                     LIMIT IN    Anywhere
 80/tcp                     ALLOW       Anywhere
 443/tcp                    ALLOW       Anywhere
 8443/tcp                   ALLOW       Anywhere
@@ -1066,18 +1313,56 @@ To                         Action      From
 11010                      ALLOW       Anywhere
 8000:8010/tcp              ALLOW       10.0.0.0/8
 3306/tcp                   DENY        Anywhere
-22/tcp (v6)                ALLOW       Anywhere (v6)
+Apache Full                ALLOW       Anywhere
+22/tcp (v6)                LIMIT IN    Anywhere (v6)
 80/tcp (v6)                ALLOW       Anywhere (v6)
 53                         ALLOW OUT   Anywhere
 "#;
         let parsed = parse_ufw_status_rules(ufw_out);
         assert_eq!(parsed.len(), 8);
-        assert!(parsed.iter().any(|r| r.port == "22" && r.protocol == "tcp" && r.action == "allow"));
-        assert!(parsed.iter().any(|r| r.port == "3478" && r.protocol == "udp" && r.action == "allow"));
-        assert!(parsed.iter().any(|r| r.port == "11010" && r.protocol == "both" && r.action == "allow"));
-        assert!(parsed.iter().any(|r| r.port == "8000-8010" && r.source == "10.0.0.0/8"));
-        assert!(parsed.iter().any(|r| r.port == "3306" && r.action == "deny"));
+        assert!(
+            parsed
+                .iter()
+                .any(|r| r.port == "22" && r.protocol == "tcp" && r.action == "allow")
+        );
+        assert!(
+            parsed
+                .iter()
+                .any(|r| r.port == "3478" && r.protocol == "udp" && r.action == "allow")
+        );
+        assert!(
+            parsed
+                .iter()
+                .any(|r| r.port == "11010" && r.protocol == "both" && r.action == "allow")
+        );
+        assert!(
+            parsed
+                .iter()
+                .any(|r| r.port == "8000-8010" && r.source == "10.0.0.0/8")
+        );
+        assert!(
+            parsed
+                .iter()
+                .any(|r| r.port == "3306" && r.action == "deny")
+        );
         assert!(!parsed.iter().any(|r| r.port == "53")); // OUT rule ignored
+
+        // Verify custom /etc/ufw/applications.d INI profile resolution
+        let tmp_apps = tempfile::tempdir().unwrap();
+        fs::write(
+            tmp_apps.path().join("custom-app"),
+            "[MyCustomApp]\ntitle=Demo\nports=9000,9001:9005/tcp|9100/udp\n",
+        )
+        .unwrap();
+        let custom_ports = expand_ufw_target_with_profiles_dir("MyCustomApp", tmp_apps.path());
+        assert_eq!(
+            custom_ports,
+            vec![
+                ("9000".to_string(), "tcp".to_string()),
+                ("9001-9005".to_string(), "tcp".to_string()),
+                ("9100".to_string(), "udp".to_string()),
+            ]
+        );
 
         let ruleset = r#"
 table ip filter {
@@ -1100,5 +1385,34 @@ table ip6 filter {
 "#;
         let ext = detect_external_drop_input_tables(ruleset);
         assert_eq!(ext, vec!["table ip filter", "table ip6 filter"]);
+    }
+
+    #[test]
+    fn strict_default_has_no_unconditional_bridge_accept() {
+        let script = build_nftables_script(&[], &[], "drop", &[22]);
+        assert!(!script.contains("add element inet zmpanel bridge_"));
+        let service = FirewallRule {
+            id: "db".into(),
+            port: "5432".into(),
+            source: "bridge".into(),
+            enabled: true,
+            action: "allow".into(),
+            protocol: "tcp".into(),
+            remark: String::new(),
+            created_at: 0,
+        };
+        let mut deny = service.clone();
+        deny.source = "10.0.0.0/8".into();
+        deny.action = "deny".into();
+        let rules = build_nftables_script(&[deny, service], &[], "drop", &[22]);
+        assert!(rules.contains("add element inet zmpanel bridge_tcp { 5432 }"));
+        assert!(!rules.contains("add element inet zmpanel bridge_udp"));
+        assert!(
+            rules.find("tcp dport 5432 drop").unwrap()
+                < rules.find("tcp dport @bridge_tcp").unwrap()
+        );
+        for iface in ["docker0", "br-*"] {
+            assert!(!script.contains(&format!("input iifname \"{iface}\" accept")));
+        }
     }
 }

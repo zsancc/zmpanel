@@ -83,21 +83,32 @@ pub async fn upsert_website(
     if name.is_empty() {
         return Err(AppError::BadRequest("网站名称不能为空".to_string()).into());
     }
-    let clean_domains: Vec<String> = payload
+    let raw_domains: Vec<String> = payload
         .domains
         .into_iter()
         .map(|d| d.trim().to_string())
         .filter(|d| !d.is_empty())
         .collect();
-    if clean_domains.is_empty() {
+    if raw_domains.is_empty() {
         return Err(AppError::BadRequest("请至少填写一个域名或访问地址".to_string()).into());
+    }
+    let mut clean_domains = Vec::with_capacity(raw_domains.len());
+    for d in &raw_domains {
+        clean_domains.push(websites::validate_website_domain(d)?);
     }
 
     let root_path = files::resolve_safe_path(&payload.root_dir)?;
+    let normalized_root = files::normalize_display_path(&root_path);
+    websites::validate_nginx_path(&normalized_root)?;
     if !root_path.exists() {
         std::fs::create_dir_all(&root_path)
             .map_err(|e| AppError::Forbidden(format!("自动创建项目根目录失败: {}", e)))?;
     }
+
+    let validated_proxy_target = match payload.proxy_target.filter(|s| !s.trim().is_empty()) {
+        Some(t) => Some(websites::validate_proxy_target(&t)?),
+        None => None,
+    };
 
     let now = Utc::now().timestamp();
     let existing = payload
@@ -142,11 +153,11 @@ pub async fn upsert_website(
         kind: payload.kind,
         domains: clean_domains,
         listen_port: payload.listen_port.unwrap_or(8000),
-        root_dir: files::normalize_display_path(&root_path),
+        root_dir: normalized_root,
         start_cmd: payload.start_cmd.unwrap_or_default(),
         env_vars: payload.env_vars.unwrap_or_default(),
         python_venv: payload.python_venv.filter(|s| !s.trim().is_empty()),
-        proxy_target: payload.proxy_target.filter(|s| !s.trim().is_empty()),
+        proxy_target: validated_proxy_target,
         websocket_enabled: payload.websocket_enabled.unwrap_or(true),
         spa_fallback: payload.spa_fallback.unwrap_or(false),
         ssl_cert_id: requested_ssl_id,

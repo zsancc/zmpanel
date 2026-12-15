@@ -276,7 +276,7 @@ onMounted(loadOverview)
               <th class="py-2.5 px-3">端口 / 范围</th>
               <th class="py-2.5 px-2">协议</th>
               <th class="py-2.5 px-2">策略</th>
-              <th class="py-2.5 px-2">来源 IP / CIDR</th>
+              <th class="py-2.5 px-2">来源</th>
               <th class="py-2.5 px-2">备注</th>
               <th class="py-2.5 px-2">创建时间</th>
               <th class="py-2.5 px-3 text-right">操作</th>
@@ -301,7 +301,7 @@ onMounted(loadOverview)
                   {{ r.action === 'allow' ? '放行 (ALLOW)' : '拦截 (DENY)' }}
                 </span>
               </td>
-              <td class="py-2.5 px-2 font-mono">{{ r.source }}</td>
+              <td class="py-2.5 px-2 font-mono">{{ r.source === 'bridge' ? '网桥 (docker0 / br-*)' : r.source }}</td>
               <td class="py-2.5 px-2">{{ r.remark || '-' }}</td>
               <td class="py-2.5 px-2 opacity-70">{{ formatTimestamp(r.created_at) }}</td>
               <td class="py-2.5 px-3 text-right">
@@ -362,8 +362,13 @@ onMounted(loadOverview)
           </div>
         </div>
         <div>
-          <label class="block mb-1 opacity-75">来源 IP / CIDR（留空或 any 表示所有来源）</label>
-          <input v-model="form.source" class="zm-input font-mono" placeholder="any" />
+          <label for="rule-source" class="block mb-1 opacity-75">来源 IP / CIDR（留空或 any 表示所有来源）</label>
+          <input id="rule-source" v-model="form.source" class="zm-input font-mono" placeholder="any" />
+          <label class="flex items-center gap-2 mt-2 cursor-pointer">
+            <input v-model="form.source" type="checkbox" true-value="bridge" false-value="any" />
+            仅匹配网桥接口（docker0 和 br-*）
+          </label>
+          <p class="mt-1 opacity-75">网桥可能包含非 Docker 网络。只允许某个容器网段时，请直接填写 CIDR。</p>
         </div>
         <div>
           <label class="block mb-1 opacity-75">备注</label>

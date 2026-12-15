@@ -2236,6 +2236,11 @@ async fn test_dual_role_cluster_tunnel_proxy_monitor_only_and_remote_terminal() 
     assert_eq!(unauth_remote.status(), StatusCode::UNAUTHORIZED);
 
     // 7. Node B `monitor_only` local enforcement: allows read-only GET, rejects writes & sensitive file reads
+    let mut sample = node_a_state.db.list_websites().unwrap().remove(0);
+    sample.env_vars = "PRIVATE_SETTING=private-marker".into();
+    sample.start_cmd = "private-marker".into();
+    sample.custom_nginx = Some("private-marker".into());
+    node_b_state.db.upsert_website(&sample).unwrap();
     let b_get_ok = master_app
         .clone()
         .oneshot(
@@ -2250,6 +2255,11 @@ async fn test_dual_role_cluster_tunnel_proxy_monitor_only_and_remote_terminal() 
         .await
         .unwrap();
     assert_eq!(b_get_ok.status(), StatusCode::OK);
+    let summary = read_json(b_get_ok).await;
+    assert_eq!(summary["data"][0]["runtime_status"], "nginx");
+    assert!(!summary.to_string().contains("private-marker"));
+    assert!(summary["data"][0].get("env_vars").is_none());
+    node_b_state.db.delete_website(&sample.id).unwrap();
 
     let b_write_denied = master_app
         .clone()
@@ -2290,6 +2300,46 @@ async fn test_dual_role_cluster_tunnel_proxy_monitor_only_and_remote_terminal() 
         .await
         .unwrap();
     assert_eq!(b_file_read_denied.status(), StatusCode::FORBIDDEN);
+
+    // /api/logs/tail arbitrary file read bypass & PullBackup bypass on monitor_only Node B MUST both be blocked!
+    let b_logs_tail_denied = master_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/zm_secret/api/logs/tail?path=/etc/shadow")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .header("x-target-node", &node_b_id)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b_logs_tail_denied.status(), StatusCode::FORBIDDEN);
+
+    let b_pull_backup_denied = master_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/zm_secret/api/cluster/nodes/{}/pull-backup", node_b_id))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::from(
+                    json!({
+                        "include_websites": false,
+                        "include_docker": false,
+                        "include_ssl": false,
+                        "include_panel_db": true,
+                        "custom_dirs": ["/root"]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(b_pull_backup_denied.status(), StatusCode::BAD_REQUEST);
 
     // Batch exec on monitor_only Node B must also be rejected locally
     let b_exec = master_app
@@ -2480,6 +2530,136 @@ async fn test_dual_role_cluster_tunnel_proxy_monitor_only_and_remote_terminal() 
         .await;
     node_b_task.abort();
     srv_handle.abort();
+}
+
+#[tokio::test]
+async fn test_security_hardening_totp_guard_origin_check_and_nginx_validation() {
+    let (state, dir) = make_test_state();
+    let app = routes::build_app(state.clone());
+
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"username":"admin","password":"TestPass123!"}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let token = read_json(login_resp).await["data"]["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let auth_hdr = format!("Bearer {}", token);
+
+    // 1. Setup & enable 2FA; calling /totp/setup again while enabled MUST be rejected and NEVER overwrite active secret
+    let setup1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/auth/totp/setup")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(setup1.status(), StatusCode::OK);
+    let secret1 = read_json(setup1).await["data"]["secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Pending secret must NOT be written into users.totp_secret yet
+    let user_before = state.db.find_user_by_username("admin").unwrap().unwrap();
+    assert!(!user_before.totp_enabled);
+    assert!(user_before.totp_secret.is_none());
+
+    let valid_code = auth::build_totp(&secret1, "admin")
+        .unwrap()
+        .generate_current()
+        .unwrap();
+    let enable_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/auth/totp/enable")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::from(json!({"code": valid_code}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(enable_resp.status(), StatusCode::OK);
+
+    // Calling /totp/setup again while 2FA is active must fail with 400 and keep secret1 intact
+    let setup2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/auth/totp/setup")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(setup2.status(), StatusCode::BAD_REQUEST);
+    let user_after = state.db.find_user_by_username("admin").unwrap().unwrap();
+    assert!(user_after.totp_enabled);
+    assert_eq!(user_after.totp_secret.as_deref(), Some(secret1.as_str()));
+
+    // 2. Nginx domain / proxy_target injection must be rejected with 400 Bad Request
+    let bad_site_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/websites")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, &auth_hdr)
+                .body(Body::from(
+                    json!({
+                        "name": "inject-test",
+                        "kind": "static",
+                        "domains": ["good.test; root /etc;"],
+                        "root_dir": dir.path().join("ok").to_string_lossy()
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_site_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Cross-origin WebSocket request to /api/terminal/ws must be blocked with 403 Forbidden
+    let bad_ws_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/zm_secret/api/terminal/ws?token={}", token))
+                .header(header::HOST, "panel.example.com:8443")
+                .header("origin", "https://evil-sub.example.com")
+                .header(header::CONNECTION, "upgrade")
+                .header(header::UPGRADE, "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_ws_resp.status(), StatusCode::FORBIDDEN);
 }
 
 
