@@ -16,14 +16,209 @@ use crate::store;
 struct ManagedProc {
     child: OptionalChild,
     pid: Option<u32>,
+    pid_file: Option<PathBuf>,
     restart_count: u32,
     recent_crashes: Vec<i64>,
     cooldown_until: i64,
+    backoff_notice_pending: bool,
+}
+
+impl ManagedProc {
+    fn stop(&mut self) {
+        if let OptionalChild::Running(ch) = &mut self.child {
+            terminate_process_tree(ch.id(), Some(ch));
+        }
+        if let Some(path) = self.pid_file.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Unified exit transition shared by `get_status()` and `reconcile()` so polling the
+    /// websites page NEVER swallows crash counts or disables crash-loop backoff protection.
+    fn poll_exit(&mut self, now: i64) -> bool {
+        let OptionalChild::Running(ch) = &mut self.child else {
+            return true;
+        };
+        match child_exited(ch) {
+            Ok(false) => return false,
+            Err(err) => {
+                tracing::warn!("检查站点进程状态失败: {err}");
+                return false;
+            }
+            Ok(true) => {}
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // WNOWAIT keeps the leader PID reserved until the group is cleared.
+            signal_group(ch.id(), libc::SIGKILL);
+            if let Err(err) = ch.wait() {
+                tracing::warn!("回收站点进程失败: {err}");
+                return false;
+            }
+        }
+        self.mark_exited(now);
+        true
+    }
+
+    fn mark_exited(&mut self, now: i64) {
+        self.child = OptionalChild::Exited;
+        self.pid = None;
+        if let Some(ref pf) = self.pid_file {
+            let _ = fs::remove_file(pf);
+        }
+        self.recent_crashes.retain(|&ts| now - ts <= 30);
+        self.recent_crashes.push(now);
+        if self.recent_crashes.len() >= 5 {
+            self.cooldown_until = now + 60;
+            self.recent_crashes.clear();
+            self.backoff_notice_pending = true;
+        }
+    }
 }
 
 enum OptionalChild {
     Running(Child),
     Exited,
+}
+
+#[cfg(target_os = "linux")]
+fn child_exited(ch: &mut Child) -> std::io::Result<bool> {
+    // Inspect only our own child. Never reap before signalling its process group.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            ch.id(),
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if rc == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { info.si_pid() } != 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn child_exited(ch: &mut Child) -> std::io::Result<bool> {
+    ch.try_wait().map(|status| status.is_some())
+}
+
+#[cfg(unix)]
+fn signal_group(pid: u32, signal: libc::c_int) -> bool {
+    pid > 1 && pid <= i32::MAX as u32 && unsafe { libc::kill(-(pid as i32), signal) == 0 }
+}
+
+fn terminate_process_tree(pid: u32, mut child: Option<&mut Child>) {
+    #[cfg(unix)]
+    {
+        if signal_group(pid, libc::SIGTERM) {
+            let deadline = std::time::Instant::now() + Duration::from_millis(2500);
+            while std::time::Instant::now() < deadline {
+                if let Some(ch) = child.as_deref_mut() {
+                    if matches!(child_exited(ch), Ok(true)) {
+                        break;
+                    }
+                } else if !signal_group(pid, 0) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            signal_group(pid, libc::SIGKILL);
+        }
+        if let Some(ch) = child {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+    }
+    #[cfg(windows)]
+    {
+        if pid > 0 {
+            let _ = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        if let Some(ref mut ch) = child {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+    }
+}
+
+fn site_pid_file_path(logs_dir: &Path, site_id: &str) -> PathBuf {
+    let base = logs_dir.parent().unwrap_or(logs_dir).join("run");
+    base.join(format!("site-{}.pid", site_id))
+}
+
+#[cfg(target_os = "linux")]
+fn leader_identity(pid: u32) -> std::io::Result<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    // comm (field 2) may itself contain spaces and closing parentheses.
+    let start = stat
+        .rsplit_once(')')
+        .and_then(|(_, fields)| fields.split_whitespace().nth(19))
+        .and_then(|v| v.parse::<u64>().ok())
+        .ok_or(std::io::ErrorKind::InvalidData)?;
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    Ok(format!("{}:{start}", boot.trim()))
+}
+
+fn record_launch(path: &Path, pid: u32, launch: uuid::Uuid) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let identity = leader_identity(pid)?;
+    #[cfg(not(target_os = "linux"))]
+    let identity = "";
+    fs::write(path, format!("{pid}\n{launch}\n{identity}\n"))
+}
+
+// An inherited launch identifier also identifies workers when the leader has
+// already exited. A program name or numeric PID alone never proves ownership.
+#[cfg(target_os = "linux")]
+fn owns_group(pid: u32, launch: uuid::Uuid, identity: &str) -> bool {
+    if pid <= 1 || pid > i32::MAX as u32 || pid as i32 == unsafe { libc::getpgrp() } {
+        return false;
+    }
+    if let Ok(current) = leader_identity(pid) {
+        return current == identity && unsafe { libc::getpgid(pid as i32) == pid as i32 };
+    }
+    let marker = format!("ZMPANEL_SITE_LAUNCH={launch}");
+    let matches = |member: i32| {
+        (unsafe { libc::getpgid(member) == pid as i32 })
+            && fs::read(format!("/proc/{member}/environ")).is_ok_and(|bytes| {
+                bytes
+                    .split(|b| *b == 0)
+                    .any(|item| item == marker.as_bytes())
+            })
+    };
+    if !signal_group(pid, 0) {
+        return false;
+    }
+    fs::read_dir("/proc").is_ok_and(|entries| {
+        entries
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.file_name().to_str()?.parse::<i32>().ok())
+            .any(matches)
+    })
+}
+
+fn cleanup_stale_site_pid(path: &Path) -> Result<(), AppError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(AppError::Internal(format!("读取站点进程记录失败: {e}"))),
+    };
+    #[cfg(target_os = "linux")]
+    if let [pid, launch, identity] = raw.lines().collect::<Vec<_>>().as_slice()
+        && let (Ok(pid), Ok(launch)) = (pid.parse(), launch.parse())
+        && owns_group(pid, launch, identity)
+    {
+        terminate_process_tree(pid, None);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = raw;
+    fs::remove_file(path).map_err(|e| AppError::Internal(format!("删除旧站点进程记录失败: {e}")))
 }
 
 /// Built-in cross-platform lightweight process supervisor for Rust / Go / Python web apps.
@@ -33,11 +228,28 @@ pub struct ProcessSupervisor {
     procs: Mutex<HashMap<String, ManagedProc>>,
 }
 
+impl Drop for ProcessSupervisor {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.procs.lock() {
+            for (_, mut info) in guard.drain() {
+                info.stop();
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RuntimeStatus {
     pub status: String,
     pub pid: Option<u32>,
     pub restart_count: u32,
+}
+
+#[derive(PartialEq, Eq)]
+enum StartReason {
+    Manual,
+    Boot,
+    Restart,
 }
 
 impl ProcessSupervisor {
@@ -56,20 +268,12 @@ impl ProcessSupervisor {
         let mut guard = self.procs.lock().expect("supervisor poisoned");
         let now = Utc::now().timestamp();
         if let Some(proc_info) = guard.get_mut(site_id) {
-            if let OptionalChild::Running(ref mut ch) = proc_info.child {
-                match ch.try_wait() {
-                    Ok(None) => {
-                        return RuntimeStatus {
-                            status: "running".to_string(),
-                            pid: proc_info.pid,
-                            restart_count: proc_info.restart_count,
-                        };
-                    }
-                    Ok(Some(_)) | Err(_) => {
-                        proc_info.child = OptionalChild::Exited;
-                        proc_info.pid = None;
-                    }
-                }
+            if !proc_info.poll_exit(now) {
+                return RuntimeStatus {
+                    status: "running".to_string(),
+                    pid: proc_info.pid,
+                    restart_count: proc_info.restart_count,
+                };
             }
             let status = if proc_info.cooldown_until > now {
                 "backoff".to_string()
@@ -90,14 +294,14 @@ impl ProcessSupervisor {
     }
 
     pub fn start_site(&self, site: &WebsiteRecord, logs_dir: &Path) -> Result<u32, AppError> {
-        self.start_site_internal(site, logs_dir, false)
+        self.start_site_internal(site, logs_dir, StartReason::Manual)
     }
 
     fn start_site_internal(
         &self,
         site: &WebsiteRecord,
         logs_dir: &Path,
-        is_auto_heal: bool,
+        reason: StartReason,
     ) -> Result<u32, AppError> {
         if matches!(site.kind, WebsiteKind::Proxy | WebsiteKind::Static) {
             return Err(AppError::BadRequest(
@@ -105,17 +309,11 @@ impl ProcessSupervisor {
             ));
         }
 
-        let prev_restarts = {
-            let mut guard = self.procs.lock().expect("supervisor poisoned");
-            let prev = guard.get(&site.id).map(|p| p.restart_count).unwrap_or(0);
-            if let Some(mut old) = guard.remove(&site.id)
-                && let OptionalChild::Running(ref mut ch) = old.child
-            {
-                let _ = ch.kill();
-                let _ = ch.wait();
-            }
-            prev
-        };
+        let pid_file = site_pid_file_path(logs_dir, &site.id);
+        if let Some(parent) = pid_file.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| AppError::Internal(format!("创建站点运行目录失败: {e}")))?;
+        }
 
         let tokens = split_command_args(&site.start_cmd)?;
         if tokens.is_empty() {
@@ -207,20 +405,60 @@ impl ProcessSupervisor {
         }
         cmd.env("PORT", site.listen_port.to_string());
 
-        let child = cmd
+        // The Tokio thread that calls spawn may retire while the panel is still running.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let launch = uuid::Uuid::new_v4();
+        cmd.env("ZMPANEL_SITE_LAUNCH", launch.to_string());
+
+        // Serialize replacement through publication to avoid losing track of concurrent starts.
+        let mut guard = self.procs.lock().expect("supervisor poisoned");
+        let is_auto_heal = reason == StartReason::Restart;
+        if reason == StartReason::Boot && guard.contains_key(&site.id) {
+            return Err(AppError::Conflict("站点已启动".into()));
+        }
+        if is_auto_heal
+            && !guard
+                .get(&site.id)
+                .is_some_and(|p| matches!(p.child, OptionalChild::Exited))
+        {
+            return Err(AppError::Conflict("站点状态已改变".into()));
+        }
+        let mut old = guard.remove(&site.id);
+        if let Some(info) = &mut old {
+            info.stop();
+        }
+        cleanup_stale_site_pid(&pid_file)?;
+        let prev_restarts = old.as_ref().map_or(0, |p| p.restart_count);
+        let recent_crashes = if is_auto_heal {
+            old.map(|p| p.recent_crashes).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let mut child = cmd
             .spawn()
             .map_err(|e| AppError::BadRequest(format!("启动项目进程失败 ({}): {}", program, e)))?;
         let pid = child.id();
 
-        let mut guard = self.procs.lock().expect("supervisor poisoned");
+        if let Err(e) = record_launch(&pid_file, pid, launch) {
+            terminate_process_tree(pid, Some(&mut child));
+            return Err(AppError::Internal(format!("保存站点进程记录失败: {e}")));
+        }
+
         guard.insert(
             site.id.clone(),
             ManagedProc {
                 child: OptionalChild::Running(child),
                 pid: Some(pid),
+                pid_file: Some(pid_file),
                 restart_count: if is_auto_heal { prev_restarts + 1 } else { 0 },
-                recent_crashes: Vec::new(),
+                recent_crashes,
                 cooldown_until: 0,
+                backoff_notice_pending: false,
             },
         );
         Ok(pid)
@@ -228,11 +466,8 @@ impl ProcessSupervisor {
 
     pub fn stop_site(&self, site_id: &str) -> Result<(), AppError> {
         let mut guard = self.procs.lock().expect("supervisor poisoned");
-        if let Some(mut proc_info) = guard.remove(site_id)
-            && let OptionalChild::Running(ref mut ch) = proc_info.child
-        {
-            let _ = ch.kill();
-            let _ = ch.wait();
+        if let Some(mut proc_info) = guard.remove(site_id) {
+            proc_info.stop();
         }
         Ok(())
     }
@@ -263,24 +498,11 @@ impl ProcessSupervisor {
                         is_heal = false;
                     }
                     Some(info) => {
-                        let exited = match info.child {
-                            OptionalChild::Running(ref mut ch) => match ch.try_wait() {
-                                Ok(None) => false,
-                                Ok(Some(_)) | Err(_) => {
-                                    info.child = OptionalChild::Exited;
-                                    info.pid = None;
-                                    info.recent_crashes.retain(|&ts| now - ts <= 30);
-                                    info.recent_crashes.push(now);
-                                    if info.recent_crashes.len() >= 5 {
-                                        info.cooldown_until = now + 60;
-                                        info.recent_crashes.clear();
-                                        entered_backoff = true;
-                                    }
-                                    true
-                                }
-                            },
-                            OptionalChild::Exited => true,
-                        };
+                        let exited = info.poll_exit(now);
+                        if info.backoff_notice_pending {
+                            entered_backoff = true;
+                            info.backoff_notice_pending = false;
+                        }
                         if exited && site.auto_restart && now >= info.cooldown_until {
                             should_spawn = true;
                             is_heal = true;
@@ -300,18 +522,16 @@ impl ProcessSupervisor {
             }
 
             if should_spawn {
-                let prev_crashes = {
-                    let guard = self.procs.lock().expect("supervisor poisoned");
-                    guard
-                        .get(&site.id)
-                        .map(|p| p.recent_crashes.clone())
-                        .unwrap_or_default()
-                };
-                if self.start_site_internal(site, logs_dir, is_heal).is_ok() && !prev_crashes.is_empty() {
-                    let mut guard = self.procs.lock().expect("supervisor poisoned");
-                    if let Some(p) = guard.get_mut(&site.id) {
-                        p.recent_crashes = prev_crashes;
-                    }
+                if let Err(e) = self.start_site_internal(
+                    site,
+                    logs_dir,
+                    if is_heal {
+                        StartReason::Restart
+                    } else {
+                        StartReason::Boot
+                    },
+                ) {
+                    tracing::warn!("启动站点 {} 失败: {e}", site.id);
                 }
             }
         }
@@ -348,7 +568,11 @@ pub fn spawn_website_supervisor(state: AppState) {
     });
 }
 
-pub fn read_site_logs(logs_dir: &Path, site_id: &str, max_lines: usize) -> Result<String, AppError> {
+pub fn read_site_logs(
+    logs_dir: &Path,
+    site_id: &str,
+    max_lines: usize,
+) -> Result<String, AppError> {
     let cap = max_lines.clamp(20, 2000);
     let mut sections = Vec::new();
 
@@ -356,11 +580,17 @@ pub fn read_site_logs(logs_dir: &Path, site_id: &str, max_lines: usize) -> Resul
     if proc_log.is_file() {
         let lines = files::read_file_tail_lines(&proc_log, 512 * 1024, cap);
         if !lines.is_empty() {
-            sections.push(format!("=== 进程守护输出 ({}) ===\n{}", files::normalize_display_path(&proc_log), lines.join("\n")));
+            sections.push(format!(
+                "=== 进程守护输出 ({}) ===\n{}",
+                files::normalize_display_path(&proc_log),
+                lines.join("\n")
+            ));
         }
     }
 
-    let ng_err = logs_dir.join("nginx").join(format!("{}.error.log", site_id));
+    let ng_err = logs_dir
+        .join("nginx")
+        .join(format!("{}.error.log", site_id));
     if ng_err.is_file() {
         let lines = files::read_file_tail_lines(&ng_err, 256 * 1024, cap.min(300));
         if !lines.is_empty() {
@@ -368,7 +598,9 @@ pub fn read_site_logs(logs_dir: &Path, site_id: &str, max_lines: usize) -> Resul
         }
     }
 
-    let ng_acc = logs_dir.join("nginx").join(format!("{}.access.log", site_id));
+    let ng_acc = logs_dir
+        .join("nginx")
+        .join(format!("{}.access.log", site_id));
     if ng_acc.is_file() {
         let lines = files::read_file_tail_lines(&ng_acc, 256 * 1024, cap.min(300));
         if !lines.is_empty() {
@@ -417,6 +649,87 @@ pub fn system_nginx_supports_http2_directive() -> bool {
     false
 }
 
+/// Validate a single Nginx `server_name` token (domain, wildcard `*.example.com`, IP, or `_`),
+/// rejecting whitespace, control chars, and Nginx directive injection tokens (`;`, `{`, `}`, `"`, `'`, `#`).
+pub fn validate_website_domain(raw: &str) -> Result<String, AppError> {
+    let d = raw.trim();
+    if d.is_empty() || d.len() > 253 {
+        return Err(AppError::BadRequest(
+            "域名长度无效（1~253 字符）".to_string(),
+        ));
+    }
+    if d == "_" {
+        return Ok("_".to_string());
+    }
+    if d.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, ';' | '{' | '}' | '"' | '\'' | '#' | '\\' | '/')
+    }) {
+        return Err(AppError::BadRequest(format!(
+            "域名包含非法字符或 Nginx 控制符: {}",
+            d
+        )));
+    }
+    let host_part = d.strip_prefix("*.").unwrap_or(d);
+    if host_part.is_empty()
+        || host_part.contains('*')
+        || !host_part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+    {
+        return Err(AppError::BadRequest(format!(
+            "域名格式不合法（支持普通域名、*.泛域名或 IP）: {}",
+            d
+        )));
+    }
+    Ok(d.to_string())
+}
+
+/// Validate a filesystem path interpolated into Nginx directives (allows spaces, rejects injection chars).
+pub fn validate_nginx_path(raw: &str) -> Result<(), AppError> {
+    if raw
+        .chars()
+        .any(|c| c.is_control() || matches!(c, ';' | '{' | '}' | '"' | '\''))
+    {
+        return Err(AppError::BadRequest(format!(
+            "路径包含非法 Nginx 语法字符（如分号、引号、花括号或换行）: {}",
+            raw
+        )));
+    }
+    Ok(())
+}
+
+/// Validate an HTTP/HTTPS reverse proxy upstream target URL for `proxy_pass`.
+pub fn validate_proxy_target(raw: &str) -> Result<String, AppError> {
+    let u = raw.trim();
+    if !u.starts_with("http://") && !u.starts_with("https://") {
+        return Err(AppError::BadRequest(
+            "反向代理目标地址必须以 http:// 或 https:// 开头".to_string(),
+        ));
+    }
+    if u.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, ';' | '{' | '}' | '"' | '\'' | '#' | '\\')
+    }) {
+        return Err(AppError::BadRequest(format!(
+            "反向代理目标地址包含非法字符: {}",
+            u
+        )));
+    }
+    Ok(u.to_string())
+}
+
+/// Quote a path for Nginx directives so directories containing spaces pass `nginx -t` reliably.
+pub fn quote_nginx_path(raw: &str) -> String {
+    let cleaned = raw
+        .replace(['\r', '\n', '\0'], "")
+        .replace('\\', "/")
+        .replace('"', "\\\"");
+    format!("\"{}\"", cleaned)
+}
+
 pub fn generate_nginx_config(site: &WebsiteRecord, ssl_cert: Option<&SslCertificate>) -> String {
     generate_nginx_config_with_dirs(site, ssl_cert, None)
 }
@@ -446,10 +759,15 @@ pub fn generate_nginx_config_full(
         return custom.clone();
     }
 
-    let server_names = if site.domains.is_empty() {
+    let safe_domains: Vec<String> = site
+        .domains
+        .iter()
+        .filter_map(|d| validate_website_domain(d).ok())
+        .collect();
+    let server_names = if safe_domains.is_empty() {
         "_".to_string()
     } else {
-        site.domains.join(" ")
+        safe_domains.join(" ")
     };
 
     let mut common_snippets = String::new();
@@ -463,13 +781,17 @@ pub fn generate_nginx_config_full(
     if let Some(dd) = data_dir {
         let ng_log_dir = dd.join("logs").join("nginx");
         let _ = fs::create_dir_all(&ng_log_dir);
-        let acc_path = files::normalize_display_path(&ng_log_dir.join(format!("{}.access.log", site.id)));
-        let err_path = files::normalize_display_path(&ng_log_dir.join(format!("{}.error.log", site.id)));
+        let acc_path = quote_nginx_path(&files::normalize_display_path(
+            &ng_log_dir.join(format!("{}.access.log", site.id)),
+        ));
+        let err_path = quote_nginx_path(&files::normalize_display_path(
+            &ng_log_dir.join(format!("{}.error.log", site.id)),
+        ));
         common_snippets.push_str(&format!(
             "    access_log {};\n    error_log  {} warn;\n\n",
             acc_path, err_path
         ));
-        let acme_root = files::normalize_display_path(&dd.join("acme-webroot"));
+        let acme_root = quote_nginx_path(&files::normalize_display_path(&dd.join("acme-webroot")));
         common_snippets.push_str(&format!(
             "    location ^~ /.well-known/acme-challenge/ {{\n        root {};\n        default_type \"text/plain\";\n        allow all;\n    }}\n\n",
             acme_root
@@ -485,7 +807,7 @@ pub fn generate_nginx_config_full(
         }
         common_snippets.push_str(&format!(
             "    include {};\n\n",
-            files::normalize_display_path(&waf_file)
+            quote_nginx_path(&files::normalize_display_path(&waf_file))
         ));
     }
 
@@ -498,7 +820,9 @@ pub fn generate_nginx_config_full(
             };
             format!(
                 "    root {};\n    index index.html index.htm;\n\n{}    location / {{\n{}\n    }}",
-                site.root_dir, common_snippets, try_line
+                quote_nginx_path(&site.root_dir),
+                common_snippets,
+                try_line
             )
         }
         WebsiteKind::Proxy | WebsiteKind::Rust | WebsiteKind::Go | WebsiteKind::Python => {
@@ -506,7 +830,7 @@ pub fn generate_nginx_config_full(
                 WebsiteKind::Proxy => site
                     .proxy_target
                     .clone()
-                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|s| validate_proxy_target(&s).ok())
                     .unwrap_or_else(|| format!("http://127.0.0.1:{}", site.listen_port)),
                 _ => format!("http://127.0.0.1:{}", site.listen_port),
             };
@@ -528,7 +852,8 @@ pub fn generate_nginx_config_full(
         let mut out = String::new();
         if site.force_https {
             let acme_http_loc = if let Some(dd) = data_dir {
-                let acme_root = files::normalize_display_path(&dd.join("acme-webroot"));
+                let acme_root =
+                    quote_nginx_path(&files::normalize_display_path(&dd.join("acme-webroot")));
                 format!(
                     "    location ^~ /.well-known/acme-challenge/ {{\n        root {};\n        default_type \"text/plain\";\n        allow all;\n    }}\n    location / {{\n        return 301 https://$host$request_uri;\n    }}",
                     acme_root
@@ -545,20 +870,22 @@ pub fn generate_nginx_config_full(
         } else {
             "    listen 443 ssl http2;\n    listen [::]:443 ssl http2;"
         };
+        let cert_q = quote_nginx_path(&cert.cert_path);
+        let key_q = quote_nginx_path(&cert.key_path);
         out.push_str(&format!(
             "# Managed by zmpanel ({kind} site: {name})\nserver {{\n{listen_https}\n    server_name {server_names};\n\n    ssl_certificate {cert_path};\n    ssl_certificate_key {key_path};\n    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_ciphers HIGH:!aNULL:!MD5;\n\n{location_block}\n}}\n",
             kind = site.kind.as_str(),
-            name = site.name,
+            name = site.name.replace(['\r', '\n'], " "),
             listen_https = listen_https,
-            cert_path = cert.cert_path,
-            key_path = cert.key_path,
+            cert_path = cert_q,
+            key_path = key_q,
         ));
         out
     } else {
         format!(
             "# Managed by zmpanel ({kind} site: {name})\nserver {{\n    listen 80;\n    listen [::]:80;\n    server_name {server_names};\n\n{location_block}\n}}\n",
             kind = site.kind.as_str(),
-            name = site.name,
+            name = site.name.replace(['\r', '\n'], " "),
         )
     }
 }
@@ -599,9 +926,15 @@ pub fn ensure_system_nginx_main_prepared() -> Result<Option<PathBuf>, AppError> 
         }
 
         let (active_dir, stale_dir) = if analysis.includes_conf_d {
-            (Path::new("/etc/nginx/conf.d"), Path::new("/etc/nginx/http.d"))
+            (
+                Path::new("/etc/nginx/conf.d"),
+                Path::new("/etc/nginx/http.d"),
+            )
         } else if analysis.includes_http_d {
-            (Path::new("/etc/nginx/http.d"), Path::new("/etc/nginx/conf.d"))
+            (
+                Path::new("/etc/nginx/http.d"),
+                Path::new("/etc/nginx/conf.d"),
+            )
         } else {
             (Path::new(preferred_fallback), Path::new(""))
         };
@@ -614,7 +947,11 @@ pub fn ensure_system_nginx_main_prepared() -> Result<Option<PathBuf>, AppError> 
         }
 
         fs::create_dir_all(active_dir).map_err(|e| {
-            AppError::Forbidden(format!("创建 Nginx 挂载目录 {} 失败: {}", active_dir.display(), e))
+            AppError::Forbidden(format!(
+                "创建 Nginx 挂载目录 {} 失败: {}",
+                active_dir.display(),
+                e
+            ))
         })?;
         Ok(Some(active_dir.to_path_buf()))
     }
@@ -644,13 +981,19 @@ pub fn inspect_nginx_bridge_status(nginx_dir: &Path) -> (bool, bool, String) {
             let bridge = dropin.join("00-zmpanel.conf");
             let bridge_path = files::normalize_display_path(&bridge);
             let mounted = conf_exists
-                && (analysis.includes_conf_d || analysis.includes_http_d || analysis.includes_zmpanel_directly)
+                && (analysis.includes_conf_d
+                    || analysis.includes_http_d
+                    || analysis.includes_zmpanel_directly)
                 && fs::read_to_string(&bridge)
                     .map(|c| c.contains(&expected_inc))
                     .unwrap_or(false);
             return (conf_exists, mounted, bridge_path);
         }
-        (conf_exists, false, "/etc/nginx/conf.d/00-zmpanel.conf".to_string())
+        (
+            conf_exists,
+            false,
+            "/etc/nginx/conf.d/00-zmpanel.conf".to_string(),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -940,5 +1283,140 @@ mod tests {
         let legacy = generate_nginx_config_full(&site, Some(&cert), Some(dir.path()), false);
         assert!(legacy.contains("listen 443 ssl http2;"));
         assert!(!legacy.contains("http2 on;"));
+    }
+
+    #[test]
+    fn validates_nginx_domains_paths_and_quotes_paths_with_spaces() {
+        assert!(validate_website_domain("example.com").is_ok());
+        assert!(validate_website_domain("*.example.com").is_ok());
+        assert!(validate_website_domain("_").is_ok());
+        assert!(validate_website_domain("evil.com; root /etc;").is_err());
+        assert!(validate_website_domain("bad domain.com").is_err());
+        assert!(validate_website_domain("evil.com\nlisten 80;").is_err());
+
+        assert!(validate_nginx_path("/var/www/my site").is_ok());
+        assert!(validate_nginx_path("/var/www/bad;path").is_err());
+        assert!(validate_nginx_path("/var/www/bad\npath").is_err());
+
+        assert!(validate_proxy_target("http://127.0.0.1:8080").is_ok());
+        assert!(validate_proxy_target("http://127.0.0.1:8080; return 200;").is_err());
+        assert!(validate_proxy_target("ftp://127.0.0.1").is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let site = WebsiteRecord {
+            id: "s-space".into(),
+            name: "space-site".into(),
+            kind: WebsiteKind::Static,
+            domains: vec!["space.test".into()],
+            listen_port: 80,
+            root_dir: "/var/www/my static site".into(),
+            start_cmd: String::new(),
+            env_vars: String::new(),
+            python_venv: None,
+            proxy_target: None,
+            websocket_enabled: false,
+            spa_fallback: true,
+            ssl_cert_id: None,
+            force_https: false,
+            auto_restart: false,
+            desired_running: true,
+            client_max_body_mb: None,
+            custom_nginx: None,
+            remark: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        let conf = generate_nginx_config_full(&site, None, Some(dir.path()), false);
+        assert!(conf.contains("root \"/var/www/my static site\";"));
+    }
+
+    #[test]
+    fn get_status_polling_does_not_swallow_crash_backoff_count() {
+        let sup = ProcessSupervisor::new();
+        let now = Utc::now().timestamp();
+        {
+            let mut guard = sup.procs.lock().unwrap();
+            guard.insert(
+                "crash-site".to_string(),
+                ManagedProc {
+                    child: OptionalChild::Exited,
+                    pid: None,
+                    pid_file: None,
+                    restart_count: 0,
+                    recent_crashes: Vec::new(),
+                    cooldown_until: 0,
+                    backoff_notice_pending: false,
+                },
+            );
+            let proc_info = guard.get_mut("crash-site").unwrap();
+            for i in 0..5 {
+                proc_info.mark_exited(now + i);
+            }
+        }
+        let st = sup.get_status("crash-site", &WebsiteKind::Python);
+        assert_eq!(st.status, "backoff");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn site_survives_spawning_thread_and_reaps_group_after_leader_crash() {
+        use std::os::unix::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        let site = WebsiteRecord {
+            id: "worker-test".into(),
+            name: "worker-test".into(),
+            kind: WebsiteKind::Go,
+            domains: vec![],
+            listen_port: 8080,
+            root_dir: dir.path().display().to_string(),
+            start_cmd: "sleep 60".into(),
+            env_vars: String::new(),
+            python_venv: None,
+            proxy_target: None,
+            websocket_enabled: false,
+            spa_fallback: false,
+            ssl_cert_id: None,
+            force_https: false,
+            auto_restart: false,
+            desired_running: true,
+            client_max_body_mb: None,
+            custom_nginx: None,
+            remark: String::new(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        let sup = ProcessSupervisor::new();
+        let pid = std::thread::scope(|scope| {
+            scope
+                .spawn(|| sup.start_site(&site, &logs))
+                .join()
+                .unwrap()
+                .unwrap()
+        });
+        let record = site_pid_file_path(&logs, &site.id);
+        let raw = fs::read_to_string(&record).unwrap();
+        let launch = raw.lines().nth(1).unwrap().parse().unwrap();
+        assert!(owns_group(pid, launch, raw.lines().nth(2).unwrap()));
+        assert!(!owns_group(pid, launch, "different-boot:0"));
+        let stale = dir.path().join("stale.pid");
+        fs::write(&stale, format!("{pid}\nsleep\n")).unwrap();
+        cleanup_stale_site_pid(&stale).unwrap();
+        assert_eq!(sup.get_status(&site.id, &site.kind).status, "running");
+        let mut worker = Command::new("sleep")
+            .arg("30")
+            .process_group(pid as i32)
+            .spawn()
+            .unwrap();
+        assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while sup.get_status(&site.id, &site.kind).status == "running"
+            || worker.try_wait().unwrap().is_none()
+        {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!record.exists());
+        assert_eq!(sup.get_status(&site.id, &site.kind).status, "exited");
     }
 }

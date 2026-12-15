@@ -6,6 +6,7 @@ pub mod docker;
 pub mod files;
 pub mod firewall;
 pub mod logs;
+pub(crate) mod readonly;
 pub mod security;
 pub mod ssl;
 pub mod store;

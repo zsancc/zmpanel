@@ -1,6 +1,6 @@
 use anyhow::Result;
 use chrono::Utc;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::path::Path;
 use std::sync::Mutex;
 use zmpanel_core::{
@@ -12,6 +12,27 @@ use zmpanel_core::{
 
 pub struct Database {
     conn: Mutex<Connection>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PanelDbImportStats {
+    pub firewall_rules: usize,
+    pub cron_jobs: usize,
+    pub snippets: usize,
+    pub whitelist: usize,
+    pub venvs: usize,
+    pub settings: usize,
+}
+
+impl PanelDbImportStats {
+    pub fn total(&self) -> usize {
+        self.firewall_rules
+            + self.cron_jobs
+            + self.snippets
+            + self.whitelist
+            + self.venvs
+            + self.settings
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -52,6 +73,189 @@ impl Database {
         let conn = self.conn.lock().expect("db lock poisoned");
         conn.execute("VACUUM INTO ?1", params![dest.to_string_lossy().as_ref()])?;
         Ok(())
+    }
+
+    /// Safely import portable panel operational state from a backed-up `panel/zmpanel.db` SQLite snapshot
+    /// into the live database (without overwriting live WAL files, admin credentials, sessions, TLS, or security_entry).
+    pub fn import_panel_data_from_snapshot(
+        &self,
+        snap_path: &Path,
+    ) -> rusqlite::Result<PanelDbImportStats> {
+        let src = Connection::open_with_flags(
+            snap_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let mut conn = self.conn.lock().expect("db lock poisoned");
+        let dst = conn.transaction()?;
+        let mut stats = PanelDbImportStats::default();
+
+        // 1. Firewall rules
+        let mut stmt = src.prepare(
+            "SELECT id, port, protocol, action, source, remark, enabled, created_at FROM firewall_rules",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+            ))
+        })?;
+        for row in rows {
+            let row = row?;
+            dst.execute(
+                "INSERT OR REPLACE INTO firewall_rules
+                         (id, port, protocol, action, source, remark, enabled, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7],
+            )?;
+            stats.firewall_rules += 1;
+        }
+
+        // 2. Cron jobs
+        let mut stmt = src.prepare(
+            "SELECT id, name, kind, schedule, target, enabled, keep_count, last_run_at, last_status, created_at, updated_at
+             FROM cron_jobs",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, i64>(10)?,
+            ))
+        })?;
+        for row in rows {
+            let row = row?;
+            dst.execute(
+                        "INSERT OR REPLACE INTO cron_jobs
+                         (id, name, kind, schedule, target, enabled, keep_count, last_run_at, last_status, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        params![
+                            row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
+                            row.10
+                        ],
+                    )?;
+            stats.cron_jobs += 1;
+        }
+
+        // 3. Terminal command snippets
+        let mut stmt = src.prepare(
+            "SELECT id, name, category, command, description, updated_at FROM command_snippets",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let row = row?;
+            dst.execute(
+                "INSERT OR REPLACE INTO command_snippets
+                         (id, name, category, command, description, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![row.0, row.1, row.2, row.3, row.4, row.5],
+            )?;
+            stats.snippets += 1;
+        }
+
+        // 4. Security IP whitelist
+        let mut stmt = src.prepare("SELECT ip, remark, created_at FROM security_whitelist")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let row = row?;
+            dst.execute(
+                "INSERT OR REPLACE INTO security_whitelist (ip, remark, created_at)
+                         VALUES (?1, ?2, ?3)",
+                params![row.0, row.1, row.2],
+            )?;
+            stats.whitelist += 1;
+        }
+
+        // 5. Python virtual environment records
+        let mut stmt = src.prepare(
+            "SELECT id, name, path, python_version, index_url, created_at FROM python_venvs",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, i64>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let row = row?;
+            dst.execute(
+                "INSERT OR REPLACE INTO python_venvs
+                         (id, name, path, python_version, index_url, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![row.0, row.1, row.2, row.3, row.4, row.5],
+            )?;
+            stats.venvs += 1;
+        }
+
+        // 6. Portable operational settings (deliberately excludes security_entry, panel_tls_config,
+        //    cluster_link_config, and pending_totp_secret_* so cross-machine restore never locks out target node)
+        const PORTABLE_SETTINGS: &[&str] = &[
+            "nginx_security_config",
+            "security_engine_config",
+            "firewall_default_policy",
+            "notify_config",
+            "download_proxy_config",
+            "vuln_watch_config",
+            "store_redis_config",
+            "store_postgres_config",
+            "store_mongo_config",
+        ];
+        let mut stmt = src.prepare("SELECT key, value, updated_at FROM settings")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let row = row?;
+            if !PORTABLE_SETTINGS.contains(&row.0.as_str()) {
+                continue;
+            }
+            dst
+                        .execute(
+                            "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+                             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                            params![row.0, row.1, row.2],
+                        )?;
+            stats.settings += 1;
+        }
+
+        dst.commit()?;
+        Ok(stats)
     }
 
     fn migrate(&self) -> Result<()> {
@@ -575,7 +779,11 @@ impl Database {
         Ok(())
     }
 
-    pub fn query_metrics(&self, since_ts: i64, max_points: usize) -> rusqlite::Result<Vec<MetricPoint>> {
+    pub fn query_metrics(
+        &self,
+        since_ts: i64,
+        max_points: usize,
+    ) -> rusqlite::Result<Vec<MetricPoint>> {
         let conn = self.conn.lock().expect("db lock poisoned");
         let mut stmt = conn.prepare(
             "SELECT ts, cpu_usage, mem_used_pct, swap_used_pct, load_1m, net_rx_rate, net_tx_rate
@@ -612,7 +820,12 @@ impl Database {
         Ok(sampled)
     }
 
-    pub fn add_monthly_traffic(&self, month: &str, rx_delta: u64, tx_delta: u64) -> rusqlite::Result<(u64, u64)> {
+    pub fn add_monthly_traffic(
+        &self,
+        month: &str,
+        rx_delta: u64,
+        tx_delta: u64,
+    ) -> rusqlite::Result<(u64, u64)> {
         let conn = self.conn.lock().expect("db lock poisoned");
         let now = Utc::now().timestamp();
         conn.execute(
@@ -859,7 +1072,11 @@ impl Database {
         Ok(())
     }
 
-    pub fn set_website_desired_running(&self, id: &str, desired_running: bool) -> rusqlite::Result<()> {
+    pub fn set_website_desired_running(
+        &self,
+        id: &str,
+        desired_running: bool,
+    ) -> rusqlite::Result<()> {
         let _ = self.ensure_websites_extra_cols();
         let conn = self.conn.lock().expect("db lock poisoned");
         conn.execute(
@@ -872,7 +1089,8 @@ impl Database {
     pub fn upsert_website(&self, site: &WebsiteRecord) -> rusqlite::Result<()> {
         let _ = self.ensure_websites_extra_cols();
         let conn = self.conn.lock().expect("db lock poisoned");
-        let domains_json = serde_json::to_string(&site.domains).unwrap_or_else(|_| "[]".to_string());
+        let domains_json =
+            serde_json::to_string(&site.domains).unwrap_or_else(|_| "[]".to_string());
         conn.execute(
             "INSERT INTO websites (
                 id, name, kind, domains_json, listen_port, root_dir, start_cmd, env_vars,
@@ -1139,7 +1357,14 @@ impl Database {
         conn.execute(
             "INSERT INTO python_venvs (id, name, path, python_version, index_url, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![v.id, v.name, v.path, v.python_version, v.index_url, v.created_at],
+            params![
+                v.id,
+                v.name,
+                v.path,
+                v.python_version,
+                v.index_url,
+                v.created_at
+            ],
         )?;
         Ok(())
     }
@@ -1363,9 +1588,8 @@ impl Database {
 
     pub fn purge_expired_bans(&self, now_ts: i64) -> rusqlite::Result<Vec<String>> {
         let conn = self.conn.lock().expect("db lock poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT ip FROM security_bans WHERE expires_at > 0 AND expires_at <= ?1",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT ip FROM security_bans WHERE expires_at > 0 AND expires_at <= ?1")?;
         let expired = stmt
             .query_map(params![now_ts], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1523,7 +1747,12 @@ impl Database {
         Ok(())
     }
 
-    pub fn update_cron_job_run_state(&self, id: &str, run_at: i64, status: &str) -> rusqlite::Result<()> {
+    pub fn update_cron_job_run_state(
+        &self,
+        id: &str,
+        run_at: i64,
+        status: &str,
+    ) -> rusqlite::Result<()> {
         let conn = self.conn.lock().expect("db lock poisoned");
         conn.execute(
             "UPDATE cron_jobs SET last_run_at = ?1, last_status = ?2 WHERE id = ?3",
@@ -1568,7 +1797,11 @@ impl Database {
         Ok(())
     }
 
-    pub fn list_cron_runs(&self, job_id: Option<&str>, limit: usize) -> rusqlite::Result<Vec<CronRunRecord>> {
+    pub fn list_cron_runs(
+        &self,
+        job_id: Option<&str>,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<CronRunRecord>> {
         let conn = self.conn.lock().expect("db lock poisoned");
         if let Some(jid) = job_id {
             let mut stmt = conn.prepare(
@@ -1645,7 +1878,11 @@ impl Database {
         Ok(())
     }
 
-    pub fn verify_cluster_node_token(&self, id: &str, token_hash: &str) -> rusqlite::Result<Option<ClusterNodeRecord>> {
+    pub fn verify_cluster_node_token(
+        &self,
+        id: &str,
+        token_hash: &str,
+    ) -> rusqlite::Result<Option<ClusterNodeRecord>> {
         let conn = self.conn.lock().expect("db lock poisoned");
         conn.query_row(
             "SELECT id, name, group_name, hostname, os_name, arch, agent_version, status,
@@ -1770,7 +2007,13 @@ impl Database {
         conn.execute(
             "INSERT INTO cluster_jobs (id, action, payload_summary, results_json, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![job.id, job.action, job.payload_summary, res_json, job.created_at],
+            params![
+                job.id,
+                job.action,
+                job.payload_summary,
+                res_json,
+                job.created_at
+            ],
         )?;
         conn.execute(
             "DELETE FROM cluster_jobs WHERE id NOT IN (SELECT id FROM cluster_jobs ORDER BY created_at DESC LIMIT 80)",
@@ -1788,8 +2031,7 @@ impl Database {
         let rows = stmt
             .query_map(params![limit as i64], |r| {
                 let raw: String = r.get(3)?;
-                let results: Vec<ClusterJobResult> =
-                    serde_json::from_str(&raw).unwrap_or_default();
+                let results: Vec<ClusterJobResult> = serde_json::from_str(&raw).unwrap_or_default();
                 Ok(ClusterJobRecord {
                     id: r.get(0)?,
                     action: r.get(1)?,
@@ -1976,4 +2218,36 @@ fn map_ssl_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SslCertificate> {
         created_at: r.get(14)?,
         updated_at: r.get(15)?,
     })
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::*;
+    #[test]
+    fn invalid_snapshot_rolls_back_prior_tables() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("src.db");
+        let src = Database::open(&path).unwrap();
+        src.conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "
+            INSERT INTO security_whitelist VALUES ('192.0.2.1','test',0);
+            DROP TABLE python_venvs;
+        ",
+            )
+            .unwrap();
+        let dst = Database::open(&tmp.path().join("dst.db")).unwrap();
+        assert!(dst.import_panel_data_from_snapshot(&path).is_err());
+        let n: i64 = dst
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM security_whitelist", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(n, 0);
+    }
 }

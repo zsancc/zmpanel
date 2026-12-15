@@ -110,6 +110,67 @@ fn resolve_windows_bin(bin: &str) -> Option<String> {
     None
 }
 
+/// Incremental UTF-8 byte-stream decoder that buffers incomplete trailing multi-byte sequences
+/// (up to 3 bytes) across arbitrary PTY read chunk boundaries so CJK characters and emojis never turn into ``.
+#[derive(Default)]
+pub struct Utf8StreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8StreamDecoder {
+    pub fn decode(&mut self, incoming: &[u8]) -> String {
+        if incoming.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        let mut combined;
+        let mut slice: &[u8] = if self.pending.is_empty() {
+            incoming
+        } else {
+            combined = std::mem::take(&mut self.pending);
+            combined.extend_from_slice(incoming);
+            &combined
+        };
+
+        loop {
+            match std::str::from_utf8(slice) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        // SAFETY: `from_utf8` guarantees `slice[..valid_up_to]` is valid UTF-8.
+                        let valid_str = std::str::from_utf8(&slice[..valid_up_to]).unwrap_or("");
+                        out.push_str(valid_str);
+                    }
+                    match err.error_len() {
+                        Some(bad_len) => {
+                            out.push('\u{FFFD}');
+                            slice = &slice[valid_up_to + bad_len..];
+                        }
+                        None => {
+                            // Incomplete multi-byte sequence at chunk end: retain for next read
+                            self.pending.extend_from_slice(&slice[valid_up_to..]);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let rem = std::mem::take(&mut self.pending);
+        String::from_utf8_lossy(&rem).into_owned()
+    }
+}
+
 /// Spawn a shell attached to a native PTY and stream stdout/stderr chunks to `event_tx`.
 pub fn spawn_pty_session(
     initial_cwd: Option<String>,
@@ -166,19 +227,30 @@ pub fn spawn_pty_session(
 
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
+        let mut decoder = Utf8StreamDecoder::default();
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => {
+                    let tail = decoder.finish();
+                    if !tail.is_empty() {
+                        let _ = event_tx.blocking_send(PtyEvent::Output(tail));
+                    }
                     let _ = event_tx.blocking_send(PtyEvent::Exit("终端会话已结束".to_string()));
                     break;
                 }
                 Ok(n) => {
-                    let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
-                    if event_tx.blocking_send(PtyEvent::Output(chunk)).is_err() {
+                    let chunk = decoder.decode(&buf[..n]);
+                    if !chunk.is_empty()
+                        && event_tx.blocking_send(PtyEvent::Output(chunk)).is_err()
+                    {
                         break;
                     }
                 }
                 Err(_) => {
+                    let tail = decoder.finish();
+                    if !tail.is_empty() {
+                        let _ = event_tx.blocking_send(PtyEvent::Output(tail));
+                    }
                     let _ = event_tx.blocking_send(PtyEvent::Exit("终端连接已关闭".to_string()));
                     break;
                 }
@@ -268,4 +340,41 @@ pub async fn send_json(
 ) -> Result<(), axum::Error> {
     let payload = serde_json::to_string(msg).unwrap_or_default();
     ws_tx.send(Message::Text(payload.into())).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_stream_decoder_handles_arbitrary_byte_splits_without_garbling() {
+        let original = "你好世界🚀 zmpanel 终端中文测试 — 100% 无乱码！\x1b[32m成功\x1b[0m";
+        let bytes = original.as_bytes();
+
+        // Feed 1 byte at a time (worst-case split across every 3-byte CJK & 4-byte emoji char)
+        let mut dec1 = Utf8StreamDecoder::default();
+        let mut out1 = String::new();
+        for b in bytes {
+            out1.push_str(&dec1.decode(&[*b]));
+        }
+        out1.push_str(&dec1.finish());
+        assert_eq!(out1, original);
+
+        // Feed 2 bytes at a time
+        let mut dec2 = Utf8StreamDecoder::default();
+        let mut out2 = String::new();
+        for chunk in bytes.chunks(2) {
+            out2.push_str(&dec2.decode(chunk));
+        }
+        out2.push_str(&dec2.finish());
+        assert_eq!(out2, original);
+
+        // Truly invalid UTF-8 byte in the middle is replaced with U+FFFD without breaking subsequent valid CJK
+        let mut dec3 = Utf8StreamDecoder::default();
+        let mut mixed = b"A".to_vec();
+        mixed.push(0xFF);
+        mixed.extend_from_slice("中文".as_bytes());
+        let out3 = format!("{}{}", dec3.decode(&mixed), dec3.finish());
+        assert_eq!(out3, "A\u{FFFD}中文");
+    }
 }

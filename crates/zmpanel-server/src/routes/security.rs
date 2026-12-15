@@ -81,6 +81,9 @@ pub async fn save_config(
     let raw = serde_json::to_string(&payload)
         .map_err(|e| AppError::Internal(format!("序列化安全配置失败: {}", e)))?;
     state.db.set_setting("security_engine_config", &raw)?;
+    // Re-sync firewall rules immediately so toggling `port_scan_enabled` adds/removes the kernel log rule
+    let st = state.clone();
+    let _ = tokio::task::spawn_blocking(move || security::resync_firewall(&st)).await;
     let _ = state.db.write_audit(
         &auth.user.username,
         &auth.client_ip,
@@ -156,6 +159,7 @@ pub async fn unban_ip(
     Path(ip): Path<String>,
 ) -> ServerResult<Json<ApiResponse<String>>> {
     state.db.delete_security_ban(&ip)?;
+    state.security_rt.clear_ip(&ip);
     let _ = state
         .db
         .insert_security_event("manual", &ip, "管理员手动解封", "unbanned", "");

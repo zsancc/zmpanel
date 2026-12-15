@@ -12,9 +12,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use sysinfo::{Networks, Pid, ProcessesToUpdate, System};
+use sysinfo::{Pid, ProcessesToUpdate, System};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
@@ -63,10 +64,17 @@ pub struct RemoteTerminalEvent {
 
 const STREAM_CHUNK_BYTES: usize = 256 * 1024; // 256 KiB per WS frame (<1MB peak RAM)
 
+struct AgentConnEntry {
+    conn_id: u64,
+    tx: mpsc::Sender<MasterToAgentMsg>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
 /// Master-side connection hub for outbound-connected Agent & dual-role full panel nodes.
 #[derive(Default)]
 pub struct ClusterHub {
-    agents: Mutex<HashMap<String, mpsc::Sender<MasterToAgentMsg>>>,
+    next_conn_id: AtomicU64,
+    agents: Mutex<HashMap<String, AgentConnEntry>>,
     pending: Mutex<HashMap<String, oneshot::Sender<PendingResult>>>,
     http_pending: Mutex<HashMap<String, (String, oneshot::Sender<ProxiedHttpResponse>)>>,
     terminal_sessions: Mutex<HashMap<String, (String, mpsc::Sender<RemoteTerminalEvent>)>>,
@@ -78,19 +86,71 @@ impl ClusterHub {
         Arc::new(Self::default())
     }
 
-    pub fn register(&self, node_id: &str, tx: mpsc::Sender<MasterToAgentMsg>) {
-        self.agents
-            .lock()
-            .expect("hub lock poisoned")
-            .insert(node_id.to_string(), tx);
+    /// Register a new Agent WebSocket connection with a monotonic generation ID.
+    /// If an older connection exists for the same `node_id` (e.g. half-open TCP socket after
+    /// network blip), signal it to close immediately so it can never evict the new connection.
+    pub fn register(
+        &self,
+        node_id: &str,
+        tx: mpsc::Sender<MasterToAgentMsg>,
+    ) -> (u64, oneshot::Receiver<()>) {
+        let conn_id = self.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let prev = self.agents.lock().expect("hub lock poisoned").insert(
+            node_id.to_string(),
+            AgentConnEntry {
+                conn_id,
+                tx,
+                shutdown_tx: Some(shutdown_tx),
+            },
+        );
+        if let Some(mut old) = prev
+            && let Some(sig) = old.shutdown_tx.take()
+        {
+            let _ = sig.send(());
+        }
+        (conn_id, shutdown_rx)
     }
 
-    pub fn unregister(&self, node_id: &str) {
-        self.agents
+    /// Unregister ONLY if the currently active connection for `node_id` matches `conn_id`.
+    /// Returns `true` if this connection was the active one and was removed; `false` if a newer
+    /// reconnection already replaced it (preventing stale disconnect from marking node offline).
+    pub fn unregister_if_match(&self, node_id: &str, conn_id: u64) -> bool {
+        let removed = {
+            let mut map = self.agents.lock().expect("hub lock poisoned");
+            if map.get(node_id).is_some_and(|e| e.conn_id == conn_id) {
+                map.remove(node_id);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.cleanup_node_sessions(node_id);
+        }
+        removed
+    }
+
+    /// Forcefully remove a node and actively terminate its live WebSocket (used on node deletion).
+    pub fn disconnect(&self, node_id: &str) {
+        let prev = self
+            .agents
             .lock()
             .expect("hub lock poisoned")
             .remove(node_id);
+        if let Some(mut old) = prev
+            && let Some(sig) = old.shutdown_tx.take()
+        {
+            let _ = sig.send(());
+        }
+        self.cleanup_node_sessions(node_id);
+    }
 
+    pub fn unregister(&self, node_id: &str) {
+        self.disconnect(node_id);
+    }
+
+    fn cleanup_node_sessions(&self, node_id: &str) {
         // Immediately fail in-flight tunneled HTTP requests targeting the disconnected node
         {
             let mut hp = self.http_pending.lock().expect("http_pending poisoned");
@@ -157,7 +217,7 @@ impl ClusterHub {
             .lock()
             .expect("hub lock poisoned")
             .get(node_id)
-            .cloned()
+            .map(|e| e.tx.clone())
             .ok_or_else(|| AppError::NotFound(format!("节点 {} 当前离线，无法远程管理", node_id)))?;
 
         let req_id = Uuid::new_v4().to_string();
@@ -284,7 +344,7 @@ impl ClusterHub {
             .lock()
             .expect("hub lock poisoned")
             .get(node_id)
-            .cloned()
+            .map(|e| e.tx.clone())
             .ok_or_else(|| AppError::NotFound(format!("节点 {} 当前离线", node_id)))?;
         tx.send(msg)
             .await
@@ -314,7 +374,7 @@ impl ClusterHub {
             .lock()
             .expect("hub lock poisoned")
             .get(node_id)
-            .cloned()
+            .map(|e| e.tx.clone())
             .ok_or_else(|| AppError::NotFound(format!("节点 {} 当前离线", node_id)))?;
 
         let (resp_tx, resp_rx) = oneshot::channel();
@@ -353,8 +413,8 @@ pub async fn handle_agent_socket(state: AppState, node_id: String, socket: WebSo
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<MasterToAgentMsg>(64);
 
-    state.cluster.register(&node_id, cmd_tx);
-    info!("Cluster agent connected: {}", node_id);
+    let (conn_id, mut shutdown_rx) = state.cluster.register(&node_id, cmd_tx);
+    info!("Cluster agent connected: {} (conn #{})", node_id, conn_id);
 
     let send_task = tokio::spawn(async move {
         while let Some(msg) = cmd_rx.recv().await {
@@ -364,9 +424,20 @@ pub async fn handle_agent_socket(state: AppState, node_id: String, socket: WebSo
                 break;
             }
         }
+        let _ = ws_tx.send(Message::Close(None)).await;
     });
 
-    while let Some(Ok(frame)) = ws_rx.next().await {
+    loop {
+        let next_frame = tokio::select! {
+            _ = &mut shutdown_rx => {
+                info!("Cluster agent socket closed (replaced or deleted): {} (conn #{})", node_id, conn_id);
+                break;
+            }
+            frame = ws_rx.next() => frame,
+        };
+        let Some(Ok(frame)) = next_frame else {
+            break;
+        };
         match frame {
             Message::Text(txt) => {
                 if let Ok(msg) = serde_json::from_str::<AgentToMasterMsg>(&txt) {
@@ -481,10 +552,16 @@ pub async fn handle_agent_socket(state: AppState, node_id: String, socket: WebSo
         }
     }
 
-    state.cluster.unregister(&node_id);
-    let _ = state.db.set_cluster_node_offline(&node_id);
+    if state.cluster.unregister_if_match(&node_id, conn_id) {
+        let _ = state.db.set_cluster_node_offline(&node_id);
+        info!("Cluster agent disconnected: {} (conn #{})", node_id, conn_id);
+    } else {
+        info!(
+            "Stale cluster agent socket exited without affecting newer connection: {} (conn #{})",
+            node_id, conn_id
+        );
+    }
     send_task.abort();
-    info!("Cluster agent disconnected: {}", node_id);
 }
 
 /// Dispatch batch command / software update / self-update concurrently to multiple nodes.
@@ -492,6 +569,23 @@ pub async fn dispatch_batch(
     state: &AppState,
     node_ids: Vec<String>,
     build_msg: impl Fn(String) -> MasterToAgentMsg + Send + Sync + 'static,
+    timeout_secs: u64,
+) -> Vec<ClusterJobResult> {
+    let builder = Arc::new(build_msg);
+    dispatch_batch_per_node(
+        state,
+        node_ids,
+        move |_nid, req_id| Ok(builder(req_id)),
+        timeout_secs,
+    )
+    .await
+}
+
+/// Dispatch per-node customized batch RPCs concurrently (e.g. arch-matched self-update payloads).
+pub async fn dispatch_batch_per_node(
+    state: &AppState,
+    node_ids: Vec<String>,
+    build_msg: impl Fn(&str, String) -> Result<MasterToAgentMsg, String> + Send + Sync + 'static,
     timeout_secs: u64,
 ) -> Vec<ClusterJobResult> {
     let builder = Arc::new(build_msg);
@@ -510,7 +604,18 @@ pub async fn dispatch_batch(
                 .map(|n| n.name)
                 .unwrap_or_else(|| nid.clone());
             let req_id = Uuid::new_v4().to_string();
-            let msg = b(req_id.clone());
+            let msg = match b(&nid, req_id.clone()) {
+                Ok(m) => m,
+                Err(err) => {
+                    return ClusterJobResult {
+                        node_id: nid,
+                        node_name,
+                        success: false,
+                        duration_ms: t0.elapsed().as_millis() as i64,
+                        output: err,
+                    };
+                }
+            };
             match st.cluster.dispatch_rpc(&nid, req_id, msg, timeout_secs).await {
                 Ok(res) => ClusterJobResult {
                     node_id: nid,
@@ -1209,24 +1314,37 @@ pub async fn run_agent_once_with_state(
 }
 
 /// Strictly enforce which local API routes may be accessed over the Master reverse tunnel.
-/// Enforced locally on the target node so even a compromised Master cannot bypass `monitor_only`.
+/// Enforced locally on the target node using an explicit allowlist in `monitor_only` mode so
+/// even a compromised Master can NEVER read arbitrary files, logs, secrets, or execute mutations.
 pub fn check_tunnel_route_allowed(method: &str, path_and_query: &str, access_scope: &str) -> Result<(), String> {
-    let path = path_and_query.split('?').next().unwrap_or(path_and_query);
-    if !path.starts_with("/api/") {
-        return Err("仅允许转发 /api/* 节点运维接口".to_string());
+    let raw_path = path_and_query.split('?').next().unwrap_or(path_and_query);
+    let lower_path = raw_path.to_ascii_lowercase();
+    if !raw_path.starts_with("/api/")
+        || raw_path.contains("..")
+        || raw_path.contains("//")
+        || raw_path.contains('\\')
+        || lower_path.contains("%2e")
+        || lower_path.contains("%2f")
+        || lower_path.contains("%5c")
+    {
+        return Err("仅允许转发规范化的 /api/* 节点运维接口".to_string());
     }
+    let path = raw_path.trim_end_matches('/');
 
     // Always block authentication, panel identity/TLS, and recursive cluster routes from remote tunneling
     let forbidden_prefixes = [
-        "/api/auth/",
+        "/api/auth",
         "/api/nodes",
-        "/api/cluster/",
-        "/api/agent/",
+        "/api/cluster",
+        "/api/agent",
         "/api/settings/security",
         "/api/settings/tls",
         "/api/terminal/ws",
     ];
-    if forbidden_prefixes.iter().any(|p| path.starts_with(p) || path == *p) {
+    if forbidden_prefixes
+        .iter()
+        .any(|p| path == *p || path.starts_with(&format!("{}/", p)))
+    {
         return Err(format!("安全策略禁止通过主控隧道远程调用 {}", path));
     }
 
@@ -1234,13 +1352,11 @@ pub fn check_tunnel_route_allowed(method: &str, path_and_query: &str, access_sco
         if !method.eq_ignore_ascii_case("GET") {
             return Err("该节点本地已设为「仅监控与批量更新」权限，已拒绝主控远程修改操作；如需完整操控请点击独立面板直连或调整节点权限".to_string());
         }
-        // In monitor_only mode also block reading arbitrary file contents, private SSL keys, or backup downloads
-        let sensitive_get = path.starts_with("/api/files/content")
-            || path.starts_with("/api/files/download")
-            || path.ends_with("/export")
-            || path.ends_with("/download");
-        if sensitive_get {
-            return Err("该节点本地已设为「仅监控」权限，已禁止远程读取文件内容或导出私钥".to_string());
+        if !routes::readonly::allowed(path) {
+            return Err(format!(
+                "该节点本地已设为「仅监控与批量更新」权限，已禁止远程访问非监控接口 {}",
+                path
+            ));
         }
     }
 
@@ -1369,7 +1485,11 @@ async fn run_agent_session_with_state<S>(
 {
     let config = state.config_snapshot();
     let db = state.db.clone();
-    let inner_router = routes::build_inner_router(state.clone());
+    let inner_router = if access_scope.eq_ignore_ascii_case("monitor_only") {
+        routes::readonly::router(state.clone())
+    } else {
+        routes::build_inner_router(state.clone())
+    };
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let (out_tx, mut out_rx) = mpsc::channel::<AgentToMasterMsg>(128);
     let active_ptys: Arc<Mutex<HashMap<String, Arc<PtySessionHandle>>>> =
@@ -1396,55 +1516,62 @@ async fn run_agent_session_with_state<S>(
     };
     let _ = out_tx.send(hello).await;
 
-    // Lightweight heartbeat + monthly traffic counter task (every 10s, <10MB RAM)
+    // Lightweight heartbeat task (every 10s).
+    // Reuses `monitor::spawn_monitor_task`'s `latest_snapshot` as the single source of truth so
+    // `monthly_traffic` is NEVER double-counted by two concurrent network samplers.
     let hb_tx = out_tx.clone();
     let hb_node = node_id.to_string();
     let hb_db = db.clone();
+    let hb_snapshot = state.latest_snapshot.clone();
     let hb_task = tokio::spawn(async move {
-        let mut s = System::new();
-        let mut networks = Networks::new_with_refreshed_list();
-        let mut prev_rx = agent_net_total(&networks, true);
-        let mut prev_tx = agent_net_total(&networks, false);
+        let mut fallback_sys: Option<System> = None;
         let self_pid = Pid::from_u32(std::process::id());
-        s.refresh_cpu_usage();
         tokio::time::sleep(Duration::from_millis(200)).await;
         loop {
-            s.refresh_cpu_usage();
-            s.refresh_memory();
-            s.refresh_processes(ProcessesToUpdate::Some(&[self_pid]), true);
-            networks.refresh(true);
-            let cur_rx = agent_net_total(&networks, true);
-            let cur_tx = agent_net_total(&networks, false);
-            let rx_delta = cur_rx.saturating_sub(prev_rx);
-            let tx_delta = cur_tx.saturating_sub(prev_tx);
-            prev_rx = cur_rx;
-            prev_tx = cur_tx;
-
-            let total = s.total_memory();
-            let used = s.used_memory();
-            let mem_pct = if total > 0 {
-                (used as f64 / total as f64 * 100.0) as f32
-            } else {
-                0.0
-            };
-            let rss = s.process(self_pid).map(|p| p.memory()).unwrap_or(0);
-            let month_key = Utc::now().format("%Y-%m").to_string();
-            let (rx_m, tx_m) = if rx_delta > 0 || tx_delta > 0 {
-                hb_db
-                    .add_monthly_traffic(&month_key, rx_delta, tx_delta)
-                    .unwrap_or((0, 0))
-            } else {
-                hb_db.get_monthly_traffic(&month_key).unwrap_or((0, 0))
-            };
+            let snap_opt = hb_snapshot.read().ok().and_then(|g| g.clone());
+            let (cpu_usage, mem_used_pct, mem_total_bytes, agent_rss_bytes, net_rx_month, net_tx_month) =
+                if let Some(snap) = snap_opt {
+                    let mem_pct = if snap.mem_total > 0 {
+                        (snap.mem_used as f64 / snap.mem_total as f64 * 100.0) as f32
+                    } else {
+                        0.0
+                    };
+                    (
+                        snap.cpu_usage,
+                        mem_pct,
+                        snap.mem_total,
+                        snap.panel_rss_bytes,
+                        snap.net_rx_month,
+                        snap.net_tx_month,
+                    )
+                } else {
+                    // Fallback when monitor loop is not spawned (e.g. unit tests calling run_agent_once):
+                    // read monthly traffic strictly read-only without mutating SQLite counters.
+                    let s = fallback_sys.get_or_insert_with(System::new);
+                    s.refresh_cpu_usage();
+                    s.refresh_memory();
+                    s.refresh_processes(ProcessesToUpdate::Some(&[self_pid]), true);
+                    let total = s.total_memory();
+                    let used = s.used_memory();
+                    let mem_pct = if total > 0 {
+                        (used as f64 / total as f64 * 100.0) as f32
+                    } else {
+                        0.0
+                    };
+                    let rss = s.process(self_pid).map(|p| p.memory()).unwrap_or(0);
+                    let month_key = Utc::now().format("%Y-%m").to_string();
+                    let (rx_m, tx_m) = hb_db.get_monthly_traffic(&month_key).unwrap_or((0, 0));
+                    (s.global_cpu_usage(), mem_pct, total, rss, rx_m, tx_m)
+                };
 
             let hb = AgentToMasterMsg::Heartbeat {
                 node_id: hb_node.clone(),
-                cpu_usage: s.global_cpu_usage(),
-                mem_used_pct: mem_pct,
-                mem_total_bytes: total,
-                agent_rss_bytes: rss,
-                net_rx_month: rx_m,
-                net_tx_month: tx_m,
+                cpu_usage,
+                mem_used_pct,
+                mem_total_bytes,
+                agent_rss_bytes,
+                net_rx_month,
+                net_tx_month,
             };
             if hb_tx.send(hb).await.is_err() {
                 break;
@@ -1658,23 +1785,6 @@ async fn run_agent_session_with_state<S>(
     write_task.abort();
 }
 
-fn agent_net_total(networks: &Networks, rx: bool) -> u64 {
-    networks
-        .iter()
-        .filter(|(name, _)| {
-            let l = name.to_lowercase();
-            l != "lo" && !l.starts_with("loopback")
-        })
-        .map(|(_, data)| {
-            if rx {
-                data.total_received()
-            } else {
-                data.total_transmitted()
-            }
-        })
-        .sum()
-}
-
 async fn handle_master_command(
     config: &PanelConfig,
     db: &Arc<Database>,
@@ -1750,6 +1860,17 @@ async fn handle_master_command(
             include_panel_db,
             custom_dirs,
         } => {
+            if access_scope.eq_ignore_ascii_case("monitor_only") {
+                return Some(AgentToMasterMsg::TaskResult {
+                    request_id,
+                    success: false,
+                    output: "该节点本地已设为「仅监控与批量更新」权限，已拒绝主控打包拉取节点文件与数据库备份".to_string(),
+                    archive_b64: None,
+                    archive_sha256: None,
+                    archive_name: None,
+                    archive_summary: None,
+                });
+            }
             let data_dir = config.data_dir.clone();
             let db_c = db.clone();
             let create_res = tokio::task::spawn_blocking(move || -> Result<BackupItem, AppError> {
@@ -1960,16 +2081,26 @@ async fn handle_master_command(
             download_url,
             sha256,
             target_version,
+            ..
         } => {
             let updates_dir = config.updates_dir();
             let db_c = db.clone();
-            let res = tokio::task::spawn_blocking(move || {
+            let scope_owned = access_scope.to_string();
+            let res = tokio::task::spawn_blocking(move || -> Result<String, AppError> {
                 let proxy = updater::load_proxy_config(&db_c);
-                updater::perform_self_update_with_proxy(
-                    &updates_dir,
+                let (eff_url, eff_sha, eff_ver) = updater::resolve_node_self_update_params(
+                    &scope_owned,
+                    std::env::consts::ARCH,
                     &download_url,
                     &sha256,
                     &target_version,
+                    &proxy,
+                )?;
+                updater::perform_self_update_with_proxy(
+                    &updates_dir,
+                    &eff_url,
+                    &eff_sha,
+                    &eff_ver,
                     &proxy,
                 )
             })
@@ -2106,5 +2237,58 @@ fn agent_update_software(package: &str) -> Result<String, String> {
         } else {
             Err(format!("升级失败:\n{}", combined))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_only_allowlist_blocks_logs_tail_secrets_and_traversal() {
+        // Full configuration and audit endpoints must stay private.
+        for path in ["/api/settings/proxy", "/api/cron/runs", "/api/cron/jobs", "/api/ssl/certs", "/api/docker/projects", "/api/system/audit"] {
+            assert!(check_tunnel_route_allowed("GET", path, "monitor_only").is_err());
+        }
+        assert!(check_tunnel_route_allowed("GET", "/api/system/snapshot", "monitor_only").is_ok());
+        assert!(check_tunnel_route_allowed("GET", "/api/websites", "monitor_only").is_ok());
+        assert!(check_tunnel_route_allowed("GET", "/api/firewall/overview", "monitor_only").is_ok());
+
+        // Blocked sensitive GETs that previously bypassed blacklist
+        assert!(check_tunnel_route_allowed("GET", "/api/logs/tail?path=/etc/shadow", "monitor_only").is_err());
+        assert!(check_tunnel_route_allowed("GET", "/api/files/list?path=/root", "monitor_only").is_err());
+        assert!(check_tunnel_route_allowed("GET", "/api/files/content?path=/etc/passwd", "monitor_only").is_err());
+        assert!(check_tunnel_route_allowed("GET", "/api/notify/config", "monitor_only").is_err());
+        assert!(check_tunnel_route_allowed("GET", "/api/store/services/redis", "monitor_only").is_err());
+        assert!(check_tunnel_route_allowed("GET", "/api/ssl/certs/c1/export", "monitor_only").is_err());
+        assert!(check_tunnel_route_allowed("GET", "/api/backups/b1/download", "monitor_only").is_err());
+        assert!(check_tunnel_route_allowed("GET", "/api/websites/s1/logs", "monitor_only").is_err());
+        // Blocked path normalization bypass & write methods
+        assert!(check_tunnel_route_allowed("GET", "/api/websites/../files/content", "full").is_err());
+        assert!(check_tunnel_route_allowed("POST", "/api/websites", "monitor_only").is_err());
+    }
+
+    #[tokio::test]
+    async fn cluster_hub_generation_prevents_stale_disconnect_evicting_reconnected_node() {
+        let hub = ClusterHub::new();
+        let (tx1, _rx1) = mpsc::channel(4);
+        let (tx2, _rx2) = mpsc::channel(4);
+
+        let (conn1, mut shutdown1) = hub.register("node_1", tx1);
+        assert!(hub.is_online("node_1"));
+
+        // Reconnect before stale socket #1 finishes closing: conn #2 replaces conn #1 and signals shutdown1
+        let (conn2, mut shutdown2) = hub.register("node_1", tx2);
+        assert_ne!(conn1, conn2);
+        assert!(shutdown1.try_recv().is_ok(), "older connection must receive immediate close signal");
+
+        // Stale conn #1 finally exits: must NOT unregister conn #2!
+        assert!(!hub.unregister_if_match("node_1", conn1));
+        assert!(hub.is_online("node_1"));
+
+        // Explicit disconnect (node delete) MUST signal live conn #2 and mark offline
+        hub.disconnect("node_1");
+        assert!(shutdown2.try_recv().is_ok(), "deleted node must actively close its WebSocket");
+        assert!(!hub.is_online("node_1"));
     }
 }

@@ -124,7 +124,12 @@ const editNodeTarget = ref<{ id: string; name: string; group_name: string; panel
 const batchCmdText = ref('')
 const batchUpdateOpen = ref(false)
 const fetchingAgentManifest = ref(false)
-const selfUpdateForm = ref({ download_url: '', sha256: '', target_version: '' })
+const selfUpdateForm = ref({
+  auto_official: true,
+  download_url: '',
+  sha256: '',
+  target_version: '',
+})
 
 // Push restore modal
 const restoreTarget = ref<{ backup: MasterBackupRecord | null; targetNodeId: string; restoreDir: string }>({
@@ -425,9 +430,10 @@ async function fillLatestAgentManifest() {
       body: JSON.stringify({ manifest_url: '' }),
     })
     selfUpdateForm.value = {
+      ...selfUpdateForm.value,
       target_version: m.version,
-      download_url: m.download_url,
-      sha256: m.sha256,
+      download_url: selfUpdateForm.value.auto_official ? '' : m.download_url,
+      sha256: selfUpdateForm.value.auto_official ? '' : m.sha256,
     }
   } catch (err: any) {
     errorMsg.value = err?.message || '拉取最新清单失败（可在系统设置配置 GitHub 代理前缀）'
@@ -444,9 +450,24 @@ async function batchSelfUpdate() {
   busy.value = true
   errorMsg.value = ''
   try {
+    const payload = selfUpdateForm.value.auto_official
+      ? {
+          node_ids: selectedIds.value,
+          auto_official: true,
+          target_version: selfUpdateForm.value.target_version.trim(),
+          download_url: '',
+          sha256: '',
+        }
+      : {
+          node_ids: selectedIds.value,
+          auto_official: false,
+          target_version: selfUpdateForm.value.target_version.trim(),
+          download_url: selfUpdateForm.value.download_url.trim(),
+          sha256: selfUpdateForm.value.sha256.trim(),
+        }
     const job = await apiRequest<ClusterJobRecord>('/cluster/batch/self-update', {
       method: 'POST',
-      body: JSON.stringify({ node_ids: selectedIds.value, ...selfUpdateForm.value }),
+      body: JSON.stringify(payload),
     })
     batchUpdateOpen.value = false
     const okCnt = job.results.filter((r) => r.success).length
@@ -1092,18 +1113,34 @@ onMounted(loadAll)
     <div v-if="batchUpdateOpen" class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4">
       <div class="zm-card w-full max-w-lg p-5 space-y-3 text-xs">
         <div class="flex items-center justify-between font-semibold text-sm">
-          <span>批量推送面板 / Agent 自更新（带 SHA256 校验与原子替换）</span>
+          <span>批量推送面板 / Agent 自更新（自动匹配架构 + SHA256 校验）</span>
           <button @click="batchUpdateOpen = false"><X class="h-4 w-4" /></button>
         </div>
+        <label class="flex items-center gap-2 font-medium cursor-pointer">
+          <input v-model="selfUpdateForm.auto_official" type="checkbox" />
+          <span>按节点架构匹配官方版本（x86_64 / ARM64）。仅监控节点独立核验清单，只允许升级到更高版本。</span>
+        </label>
         <div class="flex items-center justify-between gap-2">
-          <span class="opacity-75">可一键拉取最新清单（自动应用系统设置中的 GitHub 代理前缀）：</span>
+          <span class="opacity-75">
+            {{
+              selfUpdateForm.auto_official
+                ? '留空版本号默认升级至最新正式版，也可点右侧获取最新版本号：'
+                : '高级自定义镜像包模式（仅监控权限节点会强制拦截非官方来源）：'
+            }}
+          </span>
           <button class="zm-btn !py-1 !px-2.5 text-[11px] shrink-0" :disabled="fetchingAgentManifest" @click="fillLatestAgentManifest">
-            {{ fetchingAgentManifest ? '拉取中...' : '一键填入最新版' }}
+            {{ fetchingAgentManifest ? '拉取中...' : '检测最新版' }}
           </button>
         </div>
-        <input v-model="selfUpdateForm.target_version" class="zm-input font-mono" placeholder="目标版本号（例如 0.2.0）" />
-        <input v-model="selfUpdateForm.download_url" class="zm-input font-mono" placeholder="Linux musl 二进制下载地址 (https://...)" />
-        <input v-model="selfUpdateForm.sha256" class="zm-input font-mono" placeholder="64 位 SHA256 校验值" />
+        <input
+          v-model="selfUpdateForm.target_version"
+          class="zm-input font-mono"
+          :placeholder="selfUpdateForm.auto_official ? '目标版本号（留空自动升级至最新 Release）' : '目标版本号（例如 0.2.2）'"
+        />
+        <template v-if="!selfUpdateForm.auto_official">
+          <input v-model="selfUpdateForm.download_url" class="zm-input font-mono" placeholder="Linux musl 二进制下载地址 (https://...)" />
+          <input v-model="selfUpdateForm.sha256" class="zm-input font-mono" placeholder="64 位 SHA256 校验值" />
+        </template>
         <div class="flex justify-end gap-2 pt-2">
           <button class="zm-btn" @click="batchUpdateOpen = false">取消</button>
           <button class="zm-btn zm-btn-primary" :disabled="busy" @click="batchSelfUpdate">立即批量推送更新</button>

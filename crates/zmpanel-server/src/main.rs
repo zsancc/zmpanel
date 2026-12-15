@@ -143,6 +143,15 @@ fn main() -> Result<()> {
     runtime.block_on(async_main(cli, run_mode, db))
 }
 
+fn spawn_node_services(state: &AppState) {
+    monitor::spawn_monitor_task(state.clone());
+    security::spawn_security_engine(state.clone());
+    vuln::spawn_vuln_watcher(state.clone());
+    cron_jobs::spawn_cron_scheduler(state.clone());
+    websites::spawn_website_supervisor(state.clone());
+    acme::spawn_acme_renewer(state.clone());
+}
+
 async fn async_main(cli: Cli, run_mode: RunMode, db: Database) -> Result<()> {
     if run_mode == RunMode::Agent {
         let config = PanelConfig {
@@ -163,7 +172,7 @@ async fn async_main(cli: Cli, run_mode: RunMode, db: Database) -> Result<()> {
         println!("  主控地址 : {}", config.master_url.as_deref().unwrap_or("(未配置 --master-url)"));
         println!("============================================================");
         let state = AppState::new(config, db);
-        monitor::spawn_monitor_task(state.clone());
+        spawn_node_services(&state);
         cluster::run_agent_loop(state).await;
         return Ok(());
     }
@@ -212,12 +221,7 @@ async fn async_main(cli: Cli, run_mode: RunMode, db: Database) -> Result<()> {
     };
 
     let state = AppState::new(config, db);
-    monitor::spawn_monitor_task(state.clone());
-    security::spawn_security_engine(state.clone());
-    vuln::spawn_vuln_watcher(state.clone());
-    cron_jobs::spawn_cron_scheduler(state.clone());
-    websites::spawn_website_supervisor(state.clone());
-    acme::spawn_acme_renewer(state.clone());
+    spawn_node_services(&state);
     state.link.reload(state.clone());
 
     let app = routes::build_app(state.clone());

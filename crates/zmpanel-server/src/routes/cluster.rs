@@ -68,9 +68,14 @@ pub struct BatchUpdateSoftwareRequest {
 #[derive(Debug, Deserialize)]
 pub struct BatchSelfUpdateRequest {
     pub node_ids: Vec<String>,
+    #[serde(default)]
     pub download_url: String,
+    #[serde(default)]
     pub sha256: String,
+    #[serde(default)]
     pub target_version: String,
+    #[serde(default)]
+    pub auto_official: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -298,7 +303,7 @@ pub async fn delete_node(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> ServerResult<Json<ApiResponse<bool>>> {
-    state.cluster.unregister(&id);
+    state.cluster.disconnect(&id);
     state.db.delete_cluster_node(&id)?;
     let _ = state.db.write_audit(
         &auth.user.username,
@@ -399,18 +404,134 @@ pub async fn batch_self_update(
         return Err(AppError::BadRequest("请至少选择一个目标节点".to_string()).into());
     }
     let proxy = updater::load_proxy_config(&state.db);
-    let url = updater::apply_github_proxy_prefix(&payload.download_url, &proxy.github_proxy_prefix);
-    let sha = payload.sha256.clone();
-    let ver = payload.target_version.clone();
+    let raw_url = payload.download_url.trim().to_string();
+    let raw_sha = payload.sha256.trim().to_string();
+    let raw_ver = payload.target_version.trim().to_string();
+    let auto_mode = payload.auto_official || (raw_url.is_empty() && raw_sha.is_empty());
 
-    let results = cluster::dispatch_batch(
+    // Resolve each node's CPU arch from DB so x86_64 and aarch64 nodes ALWAYS receive their matching binary + SHA256.
+    let mut node_arches: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut needed_targets: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
+    let manual_url_target = updater::detect_arch_target_in_url(&raw_url);
+    let manual_is_official = !raw_url.is_empty() && updater::is_official_release_url(&raw_url);
+
+    for nid in &payload.node_ids {
+        let arch = state
+            .db
+            .get_cluster_node(nid)
+            .ok()
+            .flatten()
+            .map(|n| n.arch)
+            .unwrap_or_default();
+        if !arch.trim().is_empty() {
+            let target = updater::normalize_release_target_for_arch(&arch);
+            if auto_mode || (manual_is_official && manual_url_target.is_some_and(|t| t != target)) {
+                needed_targets.insert(target);
+            }
+            node_arches.insert(nid.clone(), target.to_string());
+        }
+    }
+
+    // Pre-fetch one official manifest per distinct required architecture (e.g. x86_64 + aarch64)
+    let mut manifests_by_target: std::collections::HashMap<String, UpdateManifest> =
+        std::collections::HashMap::new();
+    if !needed_targets.is_empty() {
+        let targets: Vec<&'static str> = needed_targets.into_iter().collect();
+        let ver_for_fetch = raw_ver.clone();
+        let proxy_for_fetch = proxy.clone();
+        let fetched = tokio::task::spawn_blocking(move || {
+            let mut out = std::collections::HashMap::new();
+            let ver_opt = if ver_for_fetch.is_empty() {
+                None
+            } else {
+                Some(ver_for_fetch.as_str())
+            };
+            for target in targets {
+                let arch_key = if target.starts_with("aarch64") {
+                    "aarch64"
+                } else {
+                    "x86_64"
+                };
+                if let Ok(m) = updater::fetch_official_manifest_for_arch(ver_opt, arch_key, &proxy_for_fetch) {
+                    out.insert(target.to_string(), m);
+                }
+            }
+            out
+        })
+        .await
+        .unwrap_or_default();
+        manifests_by_target = fetched;
+    }
+
+    let fallback_url = updater::apply_github_proxy_prefix(&raw_url, &proxy.github_proxy_prefix);
+    let fallback_sha = raw_sha.clone();
+    let fallback_ver = raw_ver.clone();
+    let display_ver = if !raw_ver.is_empty() {
+        raw_ver.clone()
+    } else {
+        manifests_by_target
+            .values()
+            .next()
+            .map(|m| m.version.clone())
+            .unwrap_or_else(|| "latest".to_string())
+    };
+
+    let results = cluster::dispatch_batch_per_node(
         &state,
         payload.node_ids,
-        move |req_id| MasterToAgentMsg::SelfUpdate {
-            request_id: req_id,
-            download_url: url.clone(),
-            sha256: sha.clone(),
-            target_version: ver.clone(),
+        move |nid, req_id| {
+            let node_target = node_arches.get(nid).map(|s| s.as_str());
+            if auto_mode {
+                if let Some(t) = node_target
+                    && let Some(m) = manifests_by_target.get(t)
+                {
+                    return Ok(MasterToAgentMsg::SelfUpdate {
+                        request_id: req_id,
+                        download_url: m.download_url.clone(),
+                        sha256: m.sha256.clone(),
+                        target_version: m.version.clone(),
+                        manifest_url: String::new(),
+                    });
+                }
+                // Let the target node resolve its own official arch manifest locally
+                return Ok(MasterToAgentMsg::SelfUpdate {
+                    request_id: req_id,
+                    download_url: String::new(),
+                    sha256: String::new(),
+                    target_version: fallback_ver.clone(),
+                    manifest_url: String::new(),
+                });
+            }
+
+            if manual_is_official
+                && let Some(t) = node_target
+                && manual_url_target.is_some_and(|mt| mt != t)
+            {
+                if let Some(m) = manifests_by_target.get(t) {
+                    return Ok(MasterToAgentMsg::SelfUpdate {
+                        request_id: req_id,
+                        download_url: m.download_url.clone(),
+                        sha256: m.sha256.clone(),
+                        target_version: m.version.clone(),
+                        manifest_url: String::new(),
+                    });
+                }
+                return Ok(MasterToAgentMsg::SelfUpdate {
+                    request_id: req_id,
+                    download_url: String::new(),
+                    sha256: String::new(),
+                    target_version: fallback_ver.clone(),
+                    manifest_url: String::new(),
+                });
+            }
+
+            Ok(MasterToAgentMsg::SelfUpdate {
+                request_id: req_id,
+                download_url: fallback_url.clone(),
+                sha256: fallback_sha.clone(),
+                target_version: fallback_ver.clone(),
+                manifest_url: String::new(),
+            })
         },
         180,
     )
@@ -419,7 +540,11 @@ pub async fn batch_self_update(
     let job = ClusterJobRecord {
         id: Uuid::new_v4().to_string(),
         action: "batch_self_update".to_string(),
-        payload_summary: format!("批量升级 Agent 至 {}", payload.target_version),
+        payload_summary: format!(
+            "批量升级 Agent 至 {} ({})",
+            display_ver,
+            if auto_mode { "按节点架构自动匹配官方包" } else { "指定包/自动纠偏架构" }
+        ),
         created_at: Utc::now().timestamp(),
         results,
     };
@@ -428,7 +553,7 @@ pub async fn batch_self_update(
         &auth.user.username,
         &auth.client_ip,
         "cluster.batch_self_update",
-        &payload.target_version,
+        &display_ver,
         &format!("覆盖 {} 台节点", job.results.len()),
     );
     Ok(Json(ApiResponse::success(job)))
