@@ -16,6 +16,8 @@ use crate::state::AppState;
 
 #[derive(Debug, Deserialize)]
 pub struct PathQuery {
+    #[serde(default)]
+    pub overwrite: bool,
     pub path: Option<String>,
 }
 
@@ -87,7 +89,10 @@ pub async fn list_dir(
     let (path, entries) = tokio::task::spawn_blocking(move || files::list_directory(&raw))
         .await
         .map_err(|e| AppError::Internal(e.to_string()))??;
-    Ok(Json(ApiResponse::success(ListDirResponse { path, entries })))
+    Ok(Json(ApiResponse::success(ListDirResponse {
+        path,
+        entries,
+    })))
 }
 
 pub async fn read_file(
@@ -254,11 +259,10 @@ pub async fn compress_entries(
     auth: AuthUser,
     Json(payload): Json<CompressRequest>,
 ) -> ServerResult<Json<ApiResponse<String>>> {
-    let dest = tokio::task::spawn_blocking(move || {
-        files::compress_entries(&payload.paths, &payload.dest)
-    })
-    .await
-    .map_err(|e| AppError::Internal(e.to_string()))??;
+    let dest =
+        tokio::task::spawn_blocking(move || files::compress_entries(&payload.paths, &payload.dest))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))??;
     let _ = state.db.write_audit(
         &auth.user.username,
         &auth.client_ip,
@@ -319,10 +323,19 @@ pub async fn upload_files(
             .ok_or_else(|| AppError::BadRequest("非法上传文件名".to_string()))?
             .to_string();
         let dest_path = target_dir.join(&safe_name);
-        let mut out = tokio::fs::File::create(&dest_path)
-            .await
-            .map_err(|e| AppError::Forbidden(format!("创建上传目标文件失败: {}", e)))?;
-
+        let tmp = tempfile::NamedTempFile::new_in(&target_dir)?;
+        let (file, temp_path) = tmp.into_parts();
+        let mut out = tokio::fs::File::from_std(file);
+        let original = match tokio::fs::symlink_metadata(&dest_path).await {
+            Ok(meta) if meta.is_file() && query.overwrite => Some(meta),
+            Ok(_) => {
+                return Err(
+                    AppError::Conflict(format!("目标已存在或不是普通文件: {safe_name}")).into(),
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
         while let Some(chunk) = field
             .chunk()
             .await
@@ -332,6 +345,27 @@ pub async fn upload_files(
                 .await
                 .map_err(|e| AppError::Internal(format!("写入文件失败: {}", e)))?;
         }
+        tokio::io::AsyncWriteExt::flush(&mut out).await?;
+        #[cfg(unix)]
+        if let Some(meta) = &original {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            // Replacement creates a fresh inode. Retain ownership and normal
+            // permissions without granting setuid/setgid to uploaded content.
+            if unsafe { libc::fchown(out.as_raw_fd(), meta.uid(), meta.gid()) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            out.set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o777))
+                .await?;
+        }
+        out.sync_all().await?;
+        drop(out);
+        if original.is_some() {
+            temp_path.persist(&dest_path)
+        } else {
+            temp_path.persist_noclobber(&dest_path)
+        }
+        .map_err(|e| AppError::Conflict(format!("上传提交失败: {e}")))?;
         saved.push(files::normalize_display_path(&dest_path));
     }
 
@@ -364,19 +398,24 @@ pub async fn download_file(
     let file = tokio::fs::File::open(&path)
         .await
         .map_err(|e| AppError::Forbidden(format!("打开下载文件失败: {}", e)))?;
+    let size = file.metadata().await?.len();
     let stream = ReaderStream::new(file);
     let body = Body::from_stream(stream);
     let mime = mime_guess::from_path(&path).first_or_octet_stream();
 
     let mut resp = Response::builder()
         .status(StatusCode::OK)
+        .header(header::CONTENT_LENGTH, size)
         .header(header::CONTENT_TYPE, mime.as_ref())
         .body(body)
         .map_err(|e| AppError::Internal(e.to_string()))?;
 
-    if let Ok(cd) = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", filename)) {
-        resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
-    }
+    let encoded = crate::httpc::url_encode(&filename);
+    resp.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename*=UTF-8''{encoded}"))
+            .map_err(|e| AppError::Internal(e.to_string()))?,
+    );
     Ok(resp)
 }
 
@@ -396,9 +435,10 @@ pub async fn restore_trash(
     let trash_dir = state.config_snapshot().trash_dir();
     let db = state.db.clone();
     let id = payload.id.clone();
-    let restored = tokio::task::spawn_blocking(move || files::restore_trash_item(&id, &trash_dir, &db))
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))??;
+    let restored =
+        tokio::task::spawn_blocking(move || files::restore_trash_item(&id, &trash_dir, &db))
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))??;
     let _ = state.db.write_audit(
         &auth.user.username,
         &auth.client_ip,

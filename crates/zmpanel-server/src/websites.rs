@@ -13,6 +13,204 @@ use crate::files;
 use crate::state::AppState;
 use crate::store;
 
+fn site_command(site: &WebsiteRecord, logs_dir: &Path) -> Result<Command, AppError> {
+    let tokens = split_command_args(&site.start_cmd)?;
+    if tokens.is_empty() {
+        return Err(AppError::BadRequest("请先填写启动命令".to_string()));
+    }
+
+    let work_dir = files::resolve_safe_path(&site.root_dir)?;
+    if !work_dir.is_dir() {
+        return Err(AppError::NotFound(format!(
+            "项目根目录不存在: {}",
+            site.root_dir
+        )));
+    }
+
+    let site_logs_dir = logs_dir.join("sites");
+    fs::create_dir_all(&site_logs_dir)
+        .map_err(|e| AppError::Internal(format!("创建日志目录失败: {}", e)))?;
+    let log_path = site_logs_dir.join(format!("{}.log", site.id));
+    let stdout_file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .map_err(|e| AppError::Internal(format!("打开项目日志文件失败: {}", e)))?;
+    let stderr_file = stdout_file
+        .try_clone()
+        .map_err(|e| AppError::Internal(format!("克隆日志句柄失败: {}", e)))?;
+
+    let mut program = tokens[0].clone();
+    let args = &tokens[1..];
+
+    // Resolve Python virtual environment executable / PATH when kind == Python
+    let mut extra_path_prefix: Option<PathBuf> = None;
+    if site.kind == WebsiteKind::Python
+        && let Some(ref venv) = site.python_venv
+        && !venv.trim().is_empty()
+    {
+        let venv_path = PathBuf::from(venv.trim());
+        #[cfg(windows)]
+        let bin_dir = venv_path.join("Scripts");
+        #[cfg(not(windows))]
+        let bin_dir = venv_path.join("bin");
+
+        if bin_dir.is_dir() {
+            let candidate = bin_dir.join(&program);
+            if candidate.is_file() {
+                program = candidate.to_string_lossy().to_string();
+            } else {
+                #[cfg(windows)]
+                {
+                    let exe_cand = bin_dir.join(format!("{}.exe", program));
+                    if exe_cand.is_file() {
+                        program = exe_cand.to_string_lossy().to_string();
+                    }
+                }
+            }
+            extra_path_prefix = Some(bin_dir);
+        }
+    }
+
+    let mut cmd = Command::new(&program);
+    cmd.args(args)
+        .current_dir(&work_dir)
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+
+    if let Some(bin_dir) = extra_path_prefix {
+        let cur_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![bin_dir];
+        paths.extend(std::env::split_paths(&cur_path));
+        if let Ok(joined) = std::env::join_paths(paths) {
+            cmd.env("PATH", joined);
+        }
+        if let Some(ref venv) = site.python_venv {
+            cmd.env("VIRTUAL_ENV", venv);
+        }
+    }
+
+    for line in site.env_vars.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            if !key.is_empty() {
+                cmd.env(key, v.trim());
+            }
+        }
+    }
+    cmd.env("PORT", site.listen_port.to_string());
+
+    Ok(cmd)
+}
+
+#[cfg(target_os = "linux")]
+pub fn exec_site(site: &WebsiteRecord, data_dir: &Path) -> Result<(), AppError> {
+    use std::os::unix::process::CommandExt;
+    if matches!(site.kind, WebsiteKind::Proxy | WebsiteKind::Static) || !site.desired_running {
+        return Err(AppError::Conflict("站点未启用进程托管".into()));
+    }
+    let mut cmd = site_command(site, &data_dir.join("logs"))?;
+    Err(AppError::Internal(format!(
+        "执行站点进程失败: {}",
+        cmd.exec()
+    )))
+}
+
+#[cfg(target_os = "linux")]
+mod units {
+    use super::*;
+    fn error(e: impl std::fmt::Display) -> AppError {
+        AppError::Internal(format!("站点 systemd 服务操作失败: {e}"))
+    }
+
+    pub(super) fn enabled() -> bool {
+        std::env::var("ZMPANEL_SYSTEMD_SITES").as_deref() == Ok("1")
+    }
+
+    pub(super) fn name(id: &str) -> String {
+        format!("zmpanel-site-{}.service", crate::auth::sha256_hex(id))
+    }
+    fn pid(unit: &str) -> Result<Option<u32>, AppError> {
+        let out = Command::new("systemctl")
+            .args(["show", "-p", "MainPID", "--value", unit])
+            .output()
+            .map_err(error)?;
+        if out.status.code() == Some(4) {
+            return Ok(None);
+        }
+        if !out.status.success() {
+            return Err(error(String::from_utf8_lossy(&out.stderr)));
+        }
+        let pid = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u32>()
+            .map_err(error)?;
+        Ok((pid > 1).then_some(pid))
+    }
+    pub(super) fn stop(unit: &str) -> Result<(), AppError> {
+        if pid(unit)?.is_none() {
+            return Ok(());
+        }
+        let out = Command::new("systemctl")
+            .args(["stop", unit])
+            .output()
+            .map_err(error)?;
+        if !out.status.success() {
+            return Err(error(String::from_utf8_lossy(&out.stderr)));
+        }
+        Ok(())
+    }
+    pub(super) fn start(
+        site: &WebsiteRecord,
+        logs: &Path,
+        boot: bool,
+    ) -> Result<(u32, OptionalChild), AppError> {
+        let unit = name(&site.id);
+        let current = pid(&unit)?;
+        let id = if let Some(id) = current.filter(|_| boot) {
+            id
+        } else {
+            if current.is_some() {
+                stop(&unit)?;
+            }
+            let root = logs
+                .parent()
+                .ok_or_else(|| error("缺少数据目录"))?
+                .canonicalize()
+                .map_err(error)?;
+            let exe = std::env::current_exe().map_err(error)?;
+            // Only pass the site ID. The helper reads its own command and environment
+            // from SQLite, so credentials never become systemd unit properties.
+            let out = Command::new("systemd-run")
+                .args([
+                    "--quiet",
+                    "--collect",
+                    "--service-type=exec",
+                    "--property=TimeoutStopSec=5s",
+                    "--unit",
+                    &unit,
+                    "--",
+                ])
+                .arg(exe)
+                .arg("--data-dir")
+                .arg(root)
+                .args(["run-site", &site.id])
+                .output()
+                .map_err(error)?;
+            if !out.status.success() {
+                return Err(error(String::from_utf8_lossy(&out.stderr)));
+            }
+            pid(&unit)?.ok_or_else(|| error("站点启动后立即退出，请检查日志"))?
+        };
+        let identity = leader_identity(id).map_err(error)?;
+        Ok((id, OptionalChild::Service { unit, identity }))
+    }
+}
+
 struct ManagedProc {
     child: OptionalChild,
     pid: Option<u32>,
@@ -24,18 +222,31 @@ struct ManagedProc {
 }
 
 impl ManagedProc {
-    fn stop(&mut self) {
+    fn stop(&mut self) -> Result<(), AppError> {
+        #[cfg(target_os = "linux")]
+        if let OptionalChild::Service { unit, .. } = &self.child {
+            units::stop(unit)?;
+        }
         if let OptionalChild::Running(ch) = &mut self.child {
             terminate_process_tree(ch.id(), Some(ch));
         }
         if let Some(path) = self.pid_file.take() {
             let _ = fs::remove_file(path);
         }
+        Ok(())
     }
 
     /// Unified exit transition shared by `get_status()` and `reconcile()` so polling the
     /// websites page NEVER swallows crash counts or disables crash-loop backoff protection.
     fn poll_exit(&mut self, now: i64) -> bool {
+        #[cfg(target_os = "linux")]
+        if let OptionalChild::Service { identity, .. } = &self.child {
+            if self.pid.and_then(|pid| leader_identity(pid).ok()).as_ref() == Some(identity) {
+                return false;
+            }
+            self.mark_exited(now);
+            return true;
+        }
         let OptionalChild::Running(ch) = &mut self.child else {
             return true;
         };
@@ -78,11 +289,16 @@ impl ManagedProc {
 
 enum OptionalChild {
     Running(Child),
+    #[cfg(target_os = "linux")]
+    Service {
+        unit: String,
+        identity: String,
+    },
     Exited,
 }
 
 #[cfg(target_os = "linux")]
-fn child_exited(ch: &mut Child) -> std::io::Result<bool> {
+pub(crate) fn child_exited(ch: &mut Child) -> std::io::Result<bool> {
     // Inspect only our own child. Never reap before signalling its process group.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let rc = unsafe {
@@ -100,7 +316,7 @@ fn child_exited(ch: &mut Child) -> std::io::Result<bool> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn child_exited(ch: &mut Child) -> std::io::Result<bool> {
+pub(crate) fn child_exited(ch: &mut Child) -> std::io::Result<bool> {
     ch.try_wait().map(|status| status.is_some())
 }
 
@@ -109,7 +325,7 @@ fn signal_group(pid: u32, signal: libc::c_int) -> bool {
     pid > 1 && pid <= i32::MAX as u32 && unsafe { libc::kill(-(pid as i32), signal) == 0 }
 }
 
-fn terminate_process_tree(pid: u32, mut child: Option<&mut Child>) {
+pub(crate) fn terminate_process_tree(pid: u32, mut child: Option<&mut Child>) {
     #[cfg(unix)]
     {
         if signal_group(pid, libc::SIGTERM) {
@@ -232,7 +448,9 @@ impl Drop for ProcessSupervisor {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.procs.lock() {
             for (_, mut info) in guard.drain() {
-                info.stop();
+                if matches!(info.child, OptionalChild::Running(_)) {
+                    let _ = info.stop();
+                }
             }
         }
     }
@@ -315,96 +533,7 @@ impl ProcessSupervisor {
                 .map_err(|e| AppError::Internal(format!("创建站点运行目录失败: {e}")))?;
         }
 
-        let tokens = split_command_args(&site.start_cmd)?;
-        if tokens.is_empty() {
-            return Err(AppError::BadRequest("请先填写启动命令".to_string()));
-        }
-
-        let work_dir = files::resolve_safe_path(&site.root_dir)?;
-        if !work_dir.is_dir() {
-            return Err(AppError::NotFound(format!(
-                "项目根目录不存在: {}",
-                site.root_dir
-            )));
-        }
-
-        let site_logs_dir = logs_dir.join("sites");
-        fs::create_dir_all(&site_logs_dir)
-            .map_err(|e| AppError::Internal(format!("创建日志目录失败: {}", e)))?;
-        let log_path = site_logs_dir.join(format!("{}.log", site.id));
-        let stdout_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .map_err(|e| AppError::Internal(format!("打开项目日志文件失败: {}", e)))?;
-        let stderr_file = stdout_file
-            .try_clone()
-            .map_err(|e| AppError::Internal(format!("克隆日志句柄失败: {}", e)))?;
-
-        let mut program = tokens[0].clone();
-        let args = &tokens[1..];
-
-        // Resolve Python virtual environment executable / PATH when kind == Python
-        let mut extra_path_prefix: Option<PathBuf> = None;
-        if site.kind == WebsiteKind::Python
-            && let Some(ref venv) = site.python_venv
-            && !venv.trim().is_empty()
-        {
-            let venv_path = PathBuf::from(venv.trim());
-            #[cfg(windows)]
-            let bin_dir = venv_path.join("Scripts");
-            #[cfg(not(windows))]
-            let bin_dir = venv_path.join("bin");
-
-            if bin_dir.is_dir() {
-                let candidate = bin_dir.join(&program);
-                if candidate.is_file() {
-                    program = candidate.to_string_lossy().to_string();
-                } else {
-                    #[cfg(windows)]
-                    {
-                        let exe_cand = bin_dir.join(format!("{}.exe", program));
-                        if exe_cand.is_file() {
-                            program = exe_cand.to_string_lossy().to_string();
-                        }
-                    }
-                }
-                extra_path_prefix = Some(bin_dir);
-            }
-        }
-
-        let mut cmd = Command::new(&program);
-        cmd.args(args)
-            .current_dir(&work_dir)
-            .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file));
-
-        if let Some(bin_dir) = extra_path_prefix {
-            let cur_path = std::env::var_os("PATH").unwrap_or_default();
-            let mut paths = vec![bin_dir];
-            paths.extend(std::env::split_paths(&cur_path));
-            if let Ok(joined) = std::env::join_paths(paths) {
-                cmd.env("PATH", joined);
-            }
-            if let Some(ref venv) = site.python_venv {
-                cmd.env("VIRTUAL_ENV", venv);
-            }
-        }
-
-        for line in site.env_vars.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if let Some((k, v)) = trimmed.split_once('=') {
-                let key = k.trim();
-                if !key.is_empty() {
-                    cmd.env(key, v.trim());
-                }
-            }
-        }
-        cmd.env("PORT", site.listen_port.to_string());
-
+        let mut cmd = site_command(site, logs_dir)?;
         // The Tokio thread that calls spawn may retire while the panel is still running.
         #[cfg(unix)]
         {
@@ -427,10 +556,10 @@ impl ProcessSupervisor {
         {
             return Err(AppError::Conflict("站点状态已改变".into()));
         }
-        let mut old = guard.remove(&site.id);
-        if let Some(info) = &mut old {
-            info.stop();
+        if let Some(info) = guard.get_mut(&site.id) {
+            info.stop()?;
         }
+        let old = guard.remove(&site.id);
         cleanup_stale_site_pid(&pid_file)?;
         let prev_restarts = old.as_ref().map_or(0, |p| p.restart_count);
         let recent_crashes = if is_auto_heal {
@@ -439,20 +568,31 @@ impl ProcessSupervisor {
             Vec::new()
         };
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| AppError::BadRequest(format!("启动项目进程失败 ({}): {}", program, e)))?;
-        let pid = child.id();
+        let mut spawn_local = || -> Result<(u32, OptionalChild), AppError> {
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| AppError::BadRequest(format!("启动项目进程失败: {e}")))?;
+            let pid = child.id();
 
-        if let Err(e) = record_launch(&pid_file, pid, launch) {
-            terminate_process_tree(pid, Some(&mut child));
-            return Err(AppError::Internal(format!("保存站点进程记录失败: {e}")));
-        }
+            if let Err(e) = record_launch(&pid_file, pid, launch) {
+                terminate_process_tree(pid, Some(&mut child));
+                return Err(AppError::Internal(format!("保存站点进程记录失败: {e}")));
+            }
 
+            Ok((pid, OptionalChild::Running(child)))
+        };
+        #[cfg(target_os = "linux")]
+        let (pid, child) = if units::enabled() {
+            units::start(site, logs_dir, reason == StartReason::Boot)?
+        } else {
+            spawn_local()?
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (pid, child) = spawn_local()?;
         guard.insert(
             site.id.clone(),
             ManagedProc {
-                child: OptionalChild::Running(child),
+                child,
                 pid: Some(pid),
                 pid_file: Some(pid_file),
                 restart_count: if is_auto_heal { prev_restarts + 1 } else { 0 },
@@ -466,8 +606,14 @@ impl ProcessSupervisor {
 
     pub fn stop_site(&self, site_id: &str) -> Result<(), AppError> {
         let mut guard = self.procs.lock().expect("supervisor poisoned");
-        if let Some(mut proc_info) = guard.remove(site_id) {
-            proc_info.stop();
+        if let Some(proc_info) = guard.get_mut(site_id) {
+            proc_info.stop()?;
+            guard.remove(site_id);
+        } else {
+            #[cfg(target_os = "linux")]
+            if units::enabled() {
+                units::stop(&units::name(site_id))?;
+            }
         }
         Ok(())
     }
@@ -475,7 +621,8 @@ impl ProcessSupervisor {
     /// Reconcile running children against desired DB state:
     /// - Bootstraps sites with `desired_running == true` on panel startup;
     /// - Automatically restarts crashed processes when `auto_restart == true`, with crash-loop backoff.
-    pub fn reconcile(&self, sites: &[WebsiteRecord], logs_dir: &Path) {
+    pub fn reconcile(&self, sites: &[WebsiteRecord], logs_dir: &Path) -> Vec<(String, String)> {
+        let mut crashes = Vec::new();
         let now = Utc::now().timestamp();
         for site in sites {
             if matches!(site.kind, WebsiteKind::Proxy | WebsiteKind::Static) {
@@ -512,6 +659,7 @@ impl ProcessSupervisor {
             }
 
             if entered_backoff {
+                crashes.push((site.id.clone(), site.name.clone()));
                 let log_path = logs_dir.join("sites").join(format!("{}.log", site.id));
                 if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
                     let _ = writeln!(
@@ -535,6 +683,7 @@ impl ProcessSupervisor {
                 }
             }
         }
+        crashes
     }
 }
 
@@ -559,7 +708,19 @@ pub fn spawn_website_supervisor(state: AppState) {
             let _ = tokio::task::spawn_blocking(move || {
                 if let Ok(sites) = st.db.list_websites() {
                     let logs_dir = st.config_snapshot().logs_dir();
-                    st.supervisor.reconcile(&sites, &logs_dir);
+                    for (id, name) in st.supervisor.reconcile(&sites, &logs_dir) {
+                        let state = st.clone();
+                        tokio::task::spawn_blocking(move || {
+                            crate::notify::notify_throttled(
+                                &state,
+                                crate::notify::NotifyEvent::Website,
+                                &format!("site_crash_{id}"),
+                                3600,
+                                "网站连续崩溃",
+                                &format!("网站「{name}」30 秒内异常退出 5 次，已暂停重启 60 秒"),
+                            )
+                        });
+                    }
                 }
             })
             .await;
@@ -848,46 +1009,44 @@ pub fn generate_nginx_config_full(
         }
     };
 
-    if let Some(cert) = ssl_cert {
-        let mut out = String::new();
-        if site.force_https {
-            let acme_http_loc = if let Some(dd) = data_dir {
-                let acme_root =
-                    quote_nginx_path(&files::normalize_display_path(&dd.join("acme-webroot")));
-                format!(
-                    "    location ^~ /.well-known/acme-challenge/ {{\n        root {};\n        default_type \"text/plain\";\n        allow all;\n    }}\n    location / {{\n        return 301 https://$host$request_uri;\n    }}",
-                    acme_root
-                )
-            } else {
-                "    return 301 https://$host$request_uri;".to_string()
-            };
-            out.push_str(&format!(
-                "server {{\n    listen 80;\n    listen [::]:80;\n    server_name {server_names};\n{acme_http_loc}\n}}\n\n"
-            ));
-        }
-        let listen_https = if modern_http2_directive {
-            "    listen 443 ssl;\n    listen [::]:443 ssl;\n    http2 on;"
-        } else {
-            "    listen 443 ssl http2;\n    listen [::]:443 ssl http2;"
-        };
-        let cert_q = quote_nginx_path(&cert.cert_path);
-        let key_q = quote_nginx_path(&cert.key_path);
-        out.push_str(&format!(
-            "# Managed by zmpanel ({kind} site: {name})\nserver {{\n{listen_https}\n    server_name {server_names};\n\n    ssl_certificate {cert_path};\n    ssl_certificate_key {key_path};\n    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_ciphers HIGH:!aNULL:!MD5;\n\n{location_block}\n}}\n",
-            kind = site.kind.as_str(),
-            name = site.name.replace(['\r', '\n'], " "),
-            listen_https = listen_https,
-            cert_path = cert_q,
-            key_path = key_q,
-        ));
-        out
-    } else {
+    let header = format!(
+        "# Managed by zmpanel ({} site: {})\n",
+        site.kind.as_str(),
+        site.name.replace(['\r', '\n'], " ")
+    );
+    let http_server = |body: &str| {
         format!(
-            "# Managed by zmpanel ({kind} site: {name})\nserver {{\n    listen 80;\n    listen [::]:80;\n    server_name {server_names};\n\n{location_block}\n}}\n",
-            kind = site.kind.as_str(),
-            name = site.name.replace(['\r', '\n'], " "),
+            "server {{\n    listen 80;\n    listen [::]:80;\n    server_name {server_names};\n\n{body}\n}}\n"
         )
-    }
+    };
+    let Some(cert) = ssl_cert else {
+        return format!("{}{}", header, http_server(&location_block));
+    };
+
+    // 绑定证书后 80 端口始终保留：强制 HTTPS 时只放行 ACME 验证并跳转，否则照常提供 HTTP 访问。
+    // 缺少这个 server 块会导致 HTTP 访问落到默认站点，HTTP-01 续期也会失败。
+    let http_body = if !site.force_https {
+        location_block.clone()
+    } else if let Some(dd) = data_dir {
+        let acme_root = quote_nginx_path(&files::normalize_display_path(&dd.join("acme-webroot")));
+        format!(
+            "    location ^~ /.well-known/acme-challenge/ {{\n        root {};\n        default_type \"text/plain\";\n        allow all;\n    }}\n    location / {{\n        return 301 https://$host$request_uri;\n    }}",
+            acme_root
+        )
+    } else {
+        "    return 301 https://$host$request_uri;".to_string()
+    };
+    let listen_https = if modern_http2_directive {
+        "    listen 443 ssl;\n    listen [::]:443 ssl;\n    http2 on;"
+    } else {
+        "    listen 443 ssl http2;\n    listen [::]:443 ssl http2;"
+    };
+    format!(
+        "{header}{http}\nserver {{\n{listen_https}\n    server_name {server_names};\n\n    ssl_certificate {cert_path};\n    ssl_certificate_key {key_path};\n    ssl_protocols TLSv1.2 TLSv1.3;\n    ssl_ciphers HIGH:!aNULL:!MD5;\n\n{location_block}\n}}\n",
+        http = http_server(&http_body),
+        cert_path = quote_nginx_path(&cert.cert_path),
+        key_path = quote_nginx_path(&cert.key_path),
+    )
 }
 
 /// Inspect `/etc/nginx/nginx.conf`, neutralize conflicting `http`-level `client_max_body_size` (e.g. Alpine `1m`),
@@ -1283,6 +1442,24 @@ mod tests {
         let legacy = generate_nginx_config_full(&site, Some(&cert), Some(dir.path()), false);
         assert!(legacy.contains("listen 443 ssl http2;"));
         assert!(!legacy.contains("http2 on;"));
+
+        // 强制 HTTPS：80 端口只放行 ACME 验证并跳转
+        assert!(modern.contains("return 301 https://$host$request_uri;"));
+        assert_eq!(
+            modern.matches("proxy_pass http://127.0.0.1:8080;").count(),
+            1
+        );
+        assert!(modern.contains("/.well-known/acme-challenge/"));
+
+        // 绑定证书但不强制 HTTPS：80 与 443 都完整提供服务（HTTP-01 续期也走 80 端口）
+        let mut plain = site.clone();
+        plain.force_https = false;
+        let both = generate_nginx_config_full(&plain, Some(&cert), Some(dir.path()), true);
+        assert!(both.contains("listen 80;"));
+        assert!(both.contains("listen 443 ssl;"));
+        assert!(!both.contains("return 301"));
+        assert_eq!(both.matches("proxy_pass http://127.0.0.1:8080;").count(), 2);
+        assert_eq!(both.matches("/.well-known/acme-challenge/").count(), 2);
     }
 
     #[test]

@@ -498,6 +498,31 @@ fn validate_manifest(url: &str, manifest: &UpdateManifest) -> Result<(), AppErro
     Ok(())
 }
 
+pub(crate) fn official_https_bytes(
+    direct: &str,
+    proxy: &DownloadProxyConfig,
+) -> Result<Vec<u8>, AppError> {
+    let out = Command::new("curl")
+        .args(build_curl_base_args(&proxy.http_proxy, 10, 25))
+        .args([
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--globoff",
+            "--",
+            direct,
+        ])
+        .output()
+        .map_err(|e| AppError::Internal(format!("读取官方清单失败: {e}")))?;
+    if !out.status.success() {
+        return Err(AppError::BadRequest(
+            "无法通过 HTTPS 独立核验 GitHub 官方清单，请检查直连或 HTTP/SOCKS 代理".into(),
+        ));
+    }
+    Ok(out.stdout)
+}
+
 /// Fetch user-configured (or official default) self-update manifest JSON (zero background telemetry; only called on explicit user click).
 pub fn fetch_manifest(manifest_url: &str) -> Result<UpdateManifest, AppError> {
     fetch_manifest_with_proxy(manifest_url, &DownloadProxyConfig::default())
@@ -525,25 +550,7 @@ pub fn fetch_manifest_with_proxy(
     let direct = strip_github_proxy_prefix(trimmed).unwrap_or_else(|| trimmed.to_owned());
     let official = direct.starts_with(OFFICIAL_RELEASES_PREFIX);
     let bytes = if official {
-        let out = Command::new("curl")
-            .args(build_curl_base_args(&proxy.http_proxy, 10, 25))
-            .args([
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--globoff",
-                "--",
-                &direct,
-            ])
-            .output()
-            .map_err(|e| AppError::Internal(format!("读取官方清单失败: {e}")))?;
-        if !out.status.success() {
-            return Err(AppError::BadRequest(
-                "无法通过 HTTPS 独立核验 GitHub 官方清单，请检查直连或 HTTP/SOCKS 代理".into(),
-            ));
-        }
-        out.stdout
+        official_https_bytes(&direct, proxy)?
     } else {
         curl_download_bytes(trimmed, proxy, 25)?.0
     };

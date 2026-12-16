@@ -2662,8 +2662,177 @@ async fn test_security_hardening_totp_guard_origin_check_and_nginx_validation() 
     assert_eq!(bad_ws_resp.status(), StatusCode::FORBIDDEN);
 }
 
+fn local_session(state: &AppState) -> String {
+    let token = auth::generate_random_token(32);
+    let owner = state.db.find_primary_admin().unwrap().unwrap();
+    state
+        .db
+        .create_session(
+            &auth::sha256_hex(&token),
+            owner.id,
+            "127.0.0.1",
+            "integration",
+            chrono::Utc::now().timestamp() + 3600,
+        )
+        .unwrap();
+    format!("Bearer {token}")
+}
 
+#[tokio::test]
+async fn manual_wildcard_and_separate_dns_credentials() {
+    let (state, _dir) = make_test_state();
+    let auth = local_session(&state);
+    let app = routes::build_app(state);
+    let request = |url: &str, data: Value| {
+        Request::builder()
+            .method(Method::POST)
+            .uri(format!("/zm_secret/api/ssl/{url}"))
+            .header(header::AUTHORIZATION, &auth)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(data.to_string()))
+            .unwrap()
+    };
+    let mut spec = json!({"provider":"zerossl","domains":["example.com","*.example.com"],"challenge_type":"http01","issue_now":false});
+    let bad = app
+        .clone()
+        .oneshot(request("certs/acme", spec.clone()))
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    spec["challenge_type"] = json!("dns01");
+    spec["dns_provider"] = json!("manual");
+    let saved = read_json(
+        app.clone()
+            .oneshot(request("certs/acme", spec))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let data = &saved["data"];
+    assert_eq!(data["domains"].as_array().unwrap().len(), 2);
+    assert_eq!(data["dns_provider"], "manual");
+    assert!(data["dns_account_id"].is_null());
+    assert_eq!(data["issuing"], false);
+    let secret = auth::generate_random_token(32);
+    let payload = json!({"name":"demo","provider":"tencentcloud","fields":{"secret_id":"example","secret_key":secret}});
+    let response = read_json(
+        app.clone()
+            .oneshot(request("dns-accounts", payload))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(response["data"]["fields"]["secret_id"], "example");
+    assert!(!response.to_string().contains(&secret));
+    let list = read_json(
+        app.oneshot(
+            Request::builder()
+                .uri("/zm_secret/api/ssl/dns-accounts")
+                .header(header::AUTHORIZATION, auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(list["data"][0]["fields"]["secret_key"], "");
+    assert!(!list.to_string().contains(&secret));
+}
 
+#[tokio::test]
+async fn interrupted_and_unconfirmed_uploads_preserve_original() {
+    let (state, dir) = make_test_state();
+    let auth = local_session(&state);
+    let app = routes::build_app(state);
+    let input = dir.path().join("input");
+    std::fs::create_dir(&input).unwrap();
+    let file = input.join("sample.txt");
+    std::fs::write(&file, "before").unwrap();
+    let path = zmpanel_server::httpc::url_encode(&input.to_string_lossy());
+    let upload = |overwrite: bool, suffix: &str| {
+        Request::builder().method(Method::POST)
+        .uri(format!("/zm_secret/api/files/upload?path={path}&overwrite={overwrite}"))
+        .header(header::AUTHORIZATION,&auth).header(header::CONTENT_TYPE,"multipart/form-data; boundary=demo")
+        .body(Body::from(format!("--demo\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.txt\"\r\n\r\nafter{suffix}"))).unwrap()
+    };
+    let end = "\r\n--demo--\r\n";
+    assert_eq!(
+        app.clone()
+            .oneshot(upload(false, end))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(upload(true, ""))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before");
+    assert_eq!(std::fs::read_dir(&input).unwrap().count(), 1);
+    assert_eq!(
+        app.oneshot(upload(true, end)).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "after");
+}
 
-
-
+#[tokio::test]
+async fn async_operation_requires_auth_and_returns_original_status() {
+    let (state, _dir) = make_test_state();
+    let auth = local_session(&state);
+    let app = routes::build_app(state);
+    let started = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/zm_secret/api/cron/jobs/missing/run")
+                .header("prefer", "respond-async")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(started.status(), StatusCode::ACCEPTED);
+    let id = read_json(started).await["data"]["operation"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let path = format!("/zm_secret/api/operations/{id}");
+    let anon = app
+        .clone()
+        .oneshot(Request::builder().uri(&path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(anon.status(), StatusCode::UNAUTHORIZED);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(&path)
+                        .header(header::AUTHORIZATION, &auth)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            if response.status() != StatusCode::ACCEPTED {
+                assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                assert_eq!(read_json(response).await["ok"], false);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}

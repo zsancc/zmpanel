@@ -142,7 +142,24 @@ const notifyCfg = ref({
   telegram_chat_id: '',
   notify_on_ban: true,
   notify_on_node_offline: true,
+  notify_on_ssl: true,
+  notify_on_traffic: true,
+  notify_on_cron: false,
+  notify_on_website: false,
+  notify_on_disk: false,
+  traffic_reset_day: 1,
+  traffic_limit_gib: 0,
 })
+
+const notifySwitches = [
+  { key: 'notify_on_ban', label: '安全中心封禁 IP' },
+  { key: 'notify_on_node_offline', label: '集群节点离线' },
+  { key: 'notify_on_ssl', label: 'SSL 续期失败 / 手动证书将到期' },
+  { key: 'notify_on_website', label: '网站连续崩溃' },
+  { key: 'notify_on_disk', label: '磁盘使用达到 90%' },
+  { key: 'notify_on_cron', label: '计划任务失败' },
+  { key: 'notify_on_traffic', label: '月流量达到阈值' },
+] as const
 
 function setMsg(ok: string, err = '') {
   feedback.value = ok
@@ -985,10 +1002,24 @@ onMounted(() => {
         <label class="flex items-center gap-2 cursor-pointer">
           <input v-model="notifyCfg.enabled" type="checkbox" /> 启用告警推送（默认关闭，保持零外联）
         </label>
+        <div class="grid grid-cols-2 gap-2 text-xs">
+          <label>流量重置日（UTC）
+            <input v-model.number="notifyCfg.traffic_reset_day" type="number" min="1" max="31" class="zm-input" />
+          </label>
+          <label>收发合计告警阈值（GiB，0 关闭）
+            <input v-model.number="notifyCfg.traffic_limit_gib" type="number" min="0" class="zm-input" />
+          </label>
+        </div>
+        <p class="opacity-70 text-xs">短月取月底。更换重置日会切换至独立统计周期，不回算历史流量。</p>
         <input v-model="notifyCfg.webhook_url" class="zm-input font-mono" placeholder="Webhook URL (可选)" />
         <div class="grid grid-cols-2 gap-2">
           <input v-model="notifyCfg.telegram_bot_token" type="password" class="zm-input font-mono" placeholder="Telegram Bot Token" />
           <input v-model="notifyCfg.telegram_chat_id" class="zm-input font-mono" placeholder="Telegram Chat ID" />
+        </div>
+        <div class="grid grid-cols-2 gap-x-4 gap-y-1 text-xs" :class="{ 'opacity-50': !notifyCfg.enabled }">
+          <label v-for="s in notifySwitches" :key="s.key" class="flex items-center gap-2 cursor-pointer">
+            <input v-model="notifyCfg[s.key]" type="checkbox" :disabled="!notifyCfg.enabled" /> {{ s.label }}
+          </label>
         </div>
         <div class="flex gap-2">
           <button class="zm-btn zm-btn-primary text-xs" @click="saveNotify">保存配置</button>

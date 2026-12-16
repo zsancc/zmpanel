@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use zmpanel_core::{AppError, FirewallRule, SecurityBanItem, SecurityConfig, SshHardeningStatus};
+use zmpanel_core::{SecurityBanItem, SecurityConfig};
 
 use crate::firewall;
+use crate::notify;
 use crate::state::AppState;
 
 #[derive(Debug, Clone)]
@@ -60,7 +61,21 @@ struct SecurityRuntimeInner {
     ssh_hits: HashMap<String, Vec<(i64, String)>>,
     port_scan_hits: HashMap<String, Vec<(i64, u16, String)>>,
     web_hits: HashMap<String, Vec<WebHitEntry>>,
+    ban_alerts: BanAlertDigest,
 }
+
+/// 新封禁 IP 的告警汇总：攻击持续时每个巡检周期都可能封禁新 IP，逐条推送会刷屏，
+/// 因此先攒起来，按 `BAN_ALERT_INTERVAL_SECS` 节流合并成一条。
+#[derive(Debug, Default)]
+struct BanAlertDigest {
+    lines: Vec<String>,
+    /// 超出 `BAN_ALERT_MAX_LINES` 未列出的条数
+    omitted: usize,
+    last_sent: i64,
+}
+
+const BAN_ALERT_INTERVAL_SECS: i64 = 300;
+const BAN_ALERT_MAX_LINES: usize = 20;
 
 /// Per-instance incremental log reader and sliding-window IPS state.
 /// Guarantees each log line is consumed at most once (eliminating permanent re-bans after expiry)
@@ -73,6 +88,30 @@ pub struct SecurityRuntime {
 impl SecurityRuntime {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    fn queue_ban_alert(&self, line: String) {
+        let mut rt = self.inner.lock().expect("security_rt poisoned");
+        let digest = &mut rt.ban_alerts;
+        if digest.lines.len() < BAN_ALERT_MAX_LINES {
+            digest.lines.push(line);
+        } else {
+            digest.omitted += 1;
+        }
+    }
+
+    /// 距上次推送已满节流间隔且有待推送内容时取出汇总，并把本次记为已推送时间。
+    fn take_ban_alerts(&self, now: i64) -> Option<(Vec<String>, usize)> {
+        let mut rt = self.inner.lock().expect("security_rt poisoned");
+        let digest = &mut rt.ban_alerts;
+        if digest.lines.is_empty() || now - digest.last_sent < BAN_ALERT_INTERVAL_SECS {
+            return None;
+        }
+        digest.last_sent = now;
+        Some((
+            std::mem::take(&mut digest.lines),
+            std::mem::take(&mut digest.omitted),
+        ))
     }
 
     /// Clear accumulated sliding-window hits for an IP (called when banned or unbanned).
@@ -443,7 +482,24 @@ pub fn run_security_cycle(state: &AppState) -> usize {
     run_security_cycle_at(state, Utc::now().timestamp())
 }
 
+/// 推送上一批新封禁 IP 的汇总告警（开关见「告警通知 → 安全中心封禁 IP」）。
+fn flush_ban_alerts(state: &AppState, now: i64) {
+    let Some((lines, omitted)) = state.security_rt.take_ban_alerts(now) else {
+        return;
+    };
+    let total = lines.len() + omitted;
+    let mut body = lines.join("\n");
+    if omitted > 0 {
+        body.push_str(&format!("\n……另有 {} 个未列出", omitted));
+    }
+    let title = format!("安全中心自动封禁了 {} 个 IP", total);
+    if let Err(e) = notify::notify_event(state, notify::NotifyEvent::Ban, &title, &body) {
+        tracing::warn!("封禁告警推送失败: {}", e);
+    }
+}
+
 pub fn run_security_cycle_at(state: &AppState, now: i64) -> usize {
+    flush_ban_alerts(state, now);
     let mut need_fw_sync = false;
 
     // 1. Unban expired IPs and clear their sliding-window counters so they are never immediately re-banned
@@ -574,6 +630,9 @@ pub fn apply_findings(
                 "auto_banned",
                 &f.sample,
             );
+            state
+                .security_rt
+                .queue_ban_alert(format!("{} [{}] {}", f.ip, f.category, f.reason));
             newly_banned += 1;
         }
     }
@@ -592,12 +651,7 @@ pub fn resync_firewall(state: &AppState) -> String {
     let policy = firewall::load_default_policy(&state.db);
     let sec_cfg = load_security_config(state);
     let log_port_scan = sec_cfg.enabled && sec_cfg.port_scan_enabled;
-    let ssh_port = firewall::detect_ssh_port();
-    let panel_port = state.config_snapshot().port;
-    let mut protected = vec![ssh_port];
-    if panel_port != ssh_port {
-        protected.push(panel_port);
-    }
+    let protected = firewall::protected_ports(state.config_snapshot().port);
     firewall::sync_system_firewall_full(&rules, &bans, &policy, &protected, log_port_scan)
 }
 
@@ -979,219 +1033,32 @@ fn is_local_or_private_safe(ip_str: &str) -> bool {
     ip.is_loopback()
 }
 
-// ---------- SSH Hardening ----------
-
-pub fn read_ssh_hardening() -> SshHardeningStatus {
-    let path = "/etc/ssh/sshd_config";
-    let Ok(content) = fs::read_to_string(path) else {
-        return SshHardeningStatus {
-            config_path: path.to_string(),
-            readable: false,
-            port: 22,
-            password_auth: true,
-            permit_root_login: "yes".to_string(),
-            pubkey_auth: true,
-        };
-    };
-
-    let mut port = 22u16;
-    let mut password_auth = true;
-    let mut permit_root_login = "prohibit-password".to_string();
-    let mut pubkey_auth = true;
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut parts = trimmed.split_whitespace();
-        let (Some(k), Some(v)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        if k.eq_ignore_ascii_case("Port") {
-            if let Ok(p) = v.parse::<u16>() {
-                port = p;
-            }
-        } else if k.eq_ignore_ascii_case("PasswordAuthentication") {
-            password_auth = !v.eq_ignore_ascii_case("no");
-        } else if k.eq_ignore_ascii_case("PermitRootLogin") {
-            permit_root_login = v.to_lowercase();
-        } else if k.eq_ignore_ascii_case("PubkeyAuthentication") {
-            pubkey_auth = !v.eq_ignore_ascii_case("no");
-        }
-    }
-
-    SshHardeningStatus {
-        config_path: path.to_string(),
-        readable: true,
-        port,
-        password_auth,
-        permit_root_login,
-        pubkey_auth,
-    }
-}
-
-/// Ensure the target SSH port has an explicit enabled `allow` rule in panel DB and system firewall
-/// BEFORE reloading `sshd`, eliminating the risk of locking out remote admins when changing SSH port.
-pub fn ensure_ssh_port_allowed_in_firewall(state: &AppState, port: u16) {
-    let port_str = port.to_string();
-    let existing = state.db.list_firewall_rules().unwrap_or_default();
-    let already_allowed = existing.iter().any(|r| {
-        r.enabled
-            && r.action == "allow"
-            && (r.protocol == "tcp" || r.protocol == "both")
-            && (r.source == "any" || r.source.is_empty())
-            && r.port == port_str
-    });
-    if !already_allowed {
-        let rule = FirewallRule {
-            id: uuid::Uuid::new_v4().to_string(),
-            port: port_str.clone(),
-            protocol: "tcp".to_string(),
-            action: "allow".to_string(),
-            source: "any".to_string(),
-            remark: format!("SSH 端口 ({}) 防自锁自动放行", port),
-            enabled: true,
-            created_at: Utc::now().timestamp(),
-        };
-        let _ = state.db.upsert_firewall_rule(&rule);
-    }
-    let _ = resync_firewall(state);
-    // Anti-lockout safety net only if legacy UFW is still active before the user clicks Takeover
-    #[cfg(target_os = "linux")]
-    if firewall::detect_conflict_firewall().0 == "ufw" {
-        let _ = Command::new("ufw")
-            .args(["allow", &format!("{}/tcp", port)])
-            .output();
-    }
-}
-
-pub fn apply_ssh_hardening(
-    state: &AppState,
-    port: u16,
-    password_auth: bool,
-    permit_root_login: &str,
-    pubkey_auth: bool,
-) -> Result<String, AppError> {
-    if port == 0 {
-        return Err(AppError::BadRequest(
-            "SSH 端口必须在 1~65535 之间".to_string(),
-        ));
-    }
-    let root_val = match permit_root_login {
-        "yes" | "no" | "prohibit-password" => permit_root_login,
-        _ => {
-            return Err(AppError::BadRequest(
-                "PermitRootLogin 仅支持 yes / prohibit-password / no".to_string(),
-            ));
-        }
-    };
-    if !password_auth && !pubkey_auth {
-        return Err(AppError::Forbidden(
-            "防自锁拦截：禁止同时关闭密码登录与公钥登录！".to_string(),
-        ));
-    }
-
-    // Pre-allow new SSH port in firewall before touching sshd!
-    ensure_ssh_port_allowed_in_firewall(state, port);
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = root_val;
-        return Err(AppError::BadRequest(
-            "SSH 服务加固仅支持 Linux 服务器环境（已同步防火墙防自锁放行规则）".to_string(),
-        ));
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let path = "/etc/ssh/sshd_config";
-        let orig = fs::read_to_string(path).map_err(|e| {
-            AppError::Forbidden(format!("读取 {} 失败（需 root 权限）: {}", path, e))
-        })?;
-        let backup_path = "/etc/ssh/sshd_config.zmpanel.bak";
-        let _ = fs::write(backup_path, &orig);
-
-        let updated = update_sshd_directives(
-            &orig,
-            &[
-                ("Port", port.to_string()),
-                (
-                    "PasswordAuthentication",
-                    if password_auth { "yes" } else { "no" }.to_string(),
-                ),
-                ("PermitRootLogin", root_val.to_string()),
-                (
-                    "PubkeyAuthentication",
-                    if pubkey_auth { "yes" } else { "no" }.to_string(),
-                ),
-            ],
-        );
-
-        fs::write(path, &updated)
-            .map_err(|e| AppError::Forbidden(format!("写入 {} 失败: {}", path, e)))?;
-
-        // Validate sshd config syntax before reloading; rollback immediately on failure!
-        if let Ok(check) = Command::new("sshd").arg("-t").output()
-            && !check.status.success()
-        {
-            let _ = fs::write(path, &orig);
-            return Err(AppError::BadRequest(format!(
-                "sshd -t 语法校验失败，已自动回滚原配置: {}",
-                String::from_utf8_lossy(&check.stderr)
-            )));
-        }
-
-        // Reload sshd across systemd / OpenRC
-        let _ = Command::new("systemctl").args(["reload", "ssh"]).status();
-        let _ = Command::new("systemctl").args(["reload", "sshd"]).status();
-        let _ = Command::new("rc-service").args(["sshd", "reload"]).status();
-
-        Ok(format!(
-            "SSH 加固配置已生效并自动放行防火墙端口 {}（密码登录 {}，Root 登录 {}）",
-            port,
-            if password_auth { "允许" } else { "禁用" },
-            root_val
-        ))
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn update_sshd_directives(orig: &str, updates: &[(&str, String)]) -> String {
-    let mut remaining: HashMap<String, String> = updates
-        .iter()
-        .map(|(k, v)| (k.to_lowercase(), format!("{} {}", k, v)))
-        .collect();
-    let mut lines_out = Vec::new();
-    for line in orig.lines() {
-        let trimmed = line.trim();
-        let key_opt = if !trimmed.starts_with('#') {
-            trimmed.split_whitespace().next().map(|s| s.to_lowercase())
-        } else {
-            None
-        };
-        if let Some(k) = key_opt
-            && let Some(replacement) = remaining.remove(&k)
-        {
-            lines_out.push(replacement);
-            continue;
-        }
-        lines_out.push(line.to_string());
-    }
-    if !remaining.is_empty() {
-        lines_out.push("\n# Managed by zmpanel SSH Hardening".to_string());
-        for (_, directive) in remaining {
-            lines_out.push(directive);
-        }
-    }
-    lines_out.join("\n") + "\n"
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db::Database;
     use zmpanel_core::{PanelConfig, RunMode};
+
+    #[test]
+    fn ban_alerts_are_digested_and_throttled() {
+        let rt = SecurityRuntime::default();
+        assert!(rt.take_ban_alerts(1_000).is_none());
+        for i in 0..(BAN_ALERT_MAX_LINES + 3) {
+            rt.queue_ban_alert(format!("203.0.113.{}", i));
+        }
+        let (lines, omitted) = rt.take_ban_alerts(1_000).unwrap();
+        assert_eq!(lines.len(), BAN_ALERT_MAX_LINES);
+        assert_eq!(omitted, 3);
+
+        rt.queue_ban_alert("198.51.100.1".to_string());
+        assert!(
+            rt.take_ban_alerts(1_000 + BAN_ALERT_INTERVAL_SECS - 1)
+                .is_none()
+        );
+        let (lines, omitted) = rt.take_ban_alerts(1_000 + BAN_ALERT_INTERVAL_SECS).unwrap();
+        assert_eq!(lines, vec!["198.51.100.1".to_string()]);
+        assert_eq!(omitted, 0);
+    }
 
     fn make_sec_state() -> (AppState, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");

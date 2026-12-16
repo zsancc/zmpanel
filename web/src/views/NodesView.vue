@@ -272,9 +272,9 @@ async function createNode() {
         scriptUrl = `${pfx.replace(/\/+$/, '')}/${rawScriptUrl}`
       }
     }
-    const envPrefix = pfx ? `GH_PROXY="${pfx}" ` : ''
-    const sudoCmd = pfx ? 'sudo -E bash' : 'sudo bash'
-    const cmd = `${envPrefix}curl -fsSL "${scriptUrl}" | ${sudoCmd} -s -- --mode agent --master-url "${wsUrlFull}" --node-id "${res.node.id}" --node-token "${res.node_token}"`
+    const quoteArg = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'"
+    const proxyArg = pfx ? ' --gh-proxy ' + quoteArg(pfx) : ''
+    const cmd = 'curl -fsSL -- ' + quoteArg(scriptUrl) + ' | sudo bash -s -- --mode agent --master-url ' + quoteArg(wsUrlFull) + ' --node-id ' + quoteArg(res.node.id) + ' --prompt-node-token' + proxyArg
     createdCred.value = {
       node_id: res.node.id,
       token: res.node_token,
@@ -1063,6 +1063,8 @@ onMounted(loadAll)
               class="p-2.5 rounded-lg font-mono text-[11px] overflow-x-auto select-all m-0"
               style="background: var(--zm-term-bg); color: var(--zm-term-fg)"
             >{{ createdCred.cmd }}</pre>
+            <p>执行安装命令后，在终端提示时粘贴节点令牌（输入不回显）。</p>
+            <button class="zm-btn text-xs" @click="copyText(createdCred.token)">复制节点令牌</button>
             <div class="flex justify-end">
               <button class="zm-btn !py-1 text-xs" @click="copyText(createdCred.cmd)">
                 <Copy class="h-3.5 w-3.5" /> 复制 Agent 安装命令

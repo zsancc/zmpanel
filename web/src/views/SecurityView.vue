@@ -43,6 +43,11 @@ interface WhitelistItem {
 }
 
 interface SshHardeningStatus {
+  pending_deadline?: number
+  pending_summary?: string
+  source?: string
+  ports?: number[]
+  socket_activated?: boolean
   config_path: string
   readable: boolean
   port: number
@@ -339,6 +344,17 @@ async function addWhitelist() {
 
 async function removeWhitelist(ip: string) {
   await apiRequest(`/security/whitelist/${encodeURIComponent(ip)}`, { method: 'DELETE' })
+  await loadOverview()
+}
+
+async function resolveSsh(action: 'confirm' | 'rollback') {
+  if (action === 'confirm' && !window.confirm('已用新的 SSH 会话验证登录成功？确认后将取消自动回滚。')) return
+  errorMsg.value = ''
+  try {
+    notice.value = await apiRequest<string>(`/security/ssh/${action}`, { method: 'POST' })
+  } catch (err: any) {
+    errorMsg.value = err.message
+  }
   await loadOverview()
 }
 
@@ -856,6 +872,13 @@ onMounted(() => {
     <!-- Tab 4: SSH Hardening -->
     <div v-if="activeTab === 'ssh'" class="zm-card p-5 max-w-xl space-y-4 text-xs">
       <div class="font-semibold text-sm">SSH 服务安全加固 ({{ sshStatus.config_path }})</div>
+      <p v-if="sshStatus.source" class="text-xs opacity-75">配置来源 {{ sshStatus.source }} · 端口 {{ sshStatus.ports?.join('、') }} {{ sshStatus.socket_activated ? '· ssh.socket' : '' }}</p>
+      <div v-if="sshStatus.pending_deadline" class="p-3 space-y-2 rounded-lg border" style="border-color:var(--zm-warning)">
+        <p>{{ sshStatus.pending_summary }}</p>
+        <p>请保留旧连接，另开 SSH 会话测试登录。未确认将在 {{ new Date(sshStatus.pending_deadline * 1000).toLocaleString() }} 自动回滚。</p>
+        <button class="zm-btn zm-btn-primary" @click="resolveSsh('confirm')">确认保留</button>
+        <button class="zm-btn" @click="resolveSsh('rollback')">立即回滚</button>
+      </div>
       <div v-if="!sshStatus.readable" class="p-3 rounded-lg" style="background: rgba(245,158,11,0.12); color: var(--zm-warning)">
         当前未能读取 /etc/ssh/sshd_config（非 Linux 环境或权限不足），在 Linux 服务器以 root 运行面板时可直接修改并校验生效。
       </div>
@@ -881,7 +904,7 @@ onMounted(() => {
           <input v-model="sshStatus.password_auth" type="checkbox" /> 允许密码登录 (PasswordAuthentication，建议配置好密钥后关闭)
         </label>
       </div>
-      <button class="zm-btn zm-btn-primary text-xs" @click="applySsh">
+      <button class="zm-btn zm-btn-primary text-xs" :disabled="!!sshStatus.pending_deadline || !sshStatus.readable" @click="applySsh">
         校验 (sshd -t) 并应用加固配置
       </button>
     </div>

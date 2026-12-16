@@ -185,7 +185,10 @@ pub async fn create_node(
         && !panel_url.starts_with("http://")
         && !panel_url.starts_with("https://")
     {
-        return Err(AppError::BadRequest("独立面板直连地址需以 http:// 或 https:// 开头".to_string()).into());
+        return Err(AppError::BadRequest(
+            "独立面板直连地址需以 http:// 或 https:// 开头".to_string(),
+        )
+        .into());
     }
 
     let node = state
@@ -236,7 +239,10 @@ pub async fn update_node(
         && !panel_url.starts_with("http://")
         && !panel_url.starts_with("https://")
     {
-        return Err(AppError::BadRequest("独立面板直连地址需以 http:// 或 https:// 开头".to_string()).into());
+        return Err(AppError::BadRequest(
+            "独立面板直连地址需以 http:// 或 https:// 开头".to_string(),
+        )
+        .into());
     }
     state
         .db
@@ -410,8 +416,10 @@ pub async fn batch_self_update(
     let auto_mode = payload.auto_official || (raw_url.is_empty() && raw_sha.is_empty());
 
     // Resolve each node's CPU arch from DB so x86_64 and aarch64 nodes ALWAYS receive their matching binary + SHA256.
-    let mut node_arches: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut needed_targets: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
+    let mut node_arches: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut needed_targets: std::collections::HashSet<&'static str> =
+        std::collections::HashSet::new();
     let manual_url_target = updater::detect_arch_target_in_url(&raw_url);
     let manual_is_official = !raw_url.is_empty() && updater::is_official_release_url(&raw_url);
 
@@ -452,7 +460,9 @@ pub async fn batch_self_update(
                 } else {
                     "x86_64"
                 };
-                if let Ok(m) = updater::fetch_official_manifest_for_arch(ver_opt, arch_key, &proxy_for_fetch) {
+                if let Ok(m) =
+                    updater::fetch_official_manifest_for_arch(ver_opt, arch_key, &proxy_for_fetch)
+                {
                     out.insert(target.to_string(), m);
                 }
             }
@@ -543,7 +553,11 @@ pub async fn batch_self_update(
         payload_summary: format!(
             "批量升级 Agent 至 {} ({})",
             display_ver,
-            if auto_mode { "按节点架构自动匹配官方包" } else { "指定包/自动纠偏架构" }
+            if auto_mode {
+                "按节点架构自动匹配官方包"
+            } else {
+                "指定包/自动纠偏架构"
+            }
         ),
         created_at: Utc::now().timestamp(),
         results,
@@ -684,7 +698,9 @@ pub async fn get_proxy_config(
     State(state): State<AppState>,
     _auth: AuthUser,
 ) -> ServerResult<Json<ApiResponse<DownloadProxyConfig>>> {
-    Ok(Json(ApiResponse::success(updater::load_proxy_config(&state.db))))
+    Ok(Json(ApiResponse::success(updater::load_proxy_config(
+        &state.db,
+    ))))
 }
 
 pub async fn save_proxy_config(
@@ -880,7 +896,9 @@ pub async fn get_notify_config(
     State(state): State<AppState>,
     _auth: AuthUser,
 ) -> ServerResult<Json<ApiResponse<NotifyConfig>>> {
-    Ok(Json(ApiResponse::success(notify::load_notify_config(&state))))
+    Ok(Json(ApiResponse::success(notify::load_notify_config(
+        &state,
+    ))))
 }
 
 pub async fn save_notify_config(
@@ -889,6 +907,9 @@ pub async fn save_notify_config(
     Json(payload): Json<NotifyConfig>,
 ) -> ServerResult<Json<ApiResponse<NotifyConfig>>> {
     let raw = serde_json::to_string(&payload).map_err(|e| AppError::Internal(e.to_string()))?;
+    if !(1..=31).contains(&payload.traffic_reset_day) {
+        return Err(AppError::BadRequest("重置日须为 1 至 31".into()).into());
+    }
     state.db.set_setting("notify_config", &raw)?;
     let _ = state.db.write_audit(
         &auth.user.username,
@@ -905,9 +926,11 @@ pub async fn test_notify(
     _auth: AuthUser,
 ) -> ServerResult<Json<ApiResponse<String>>> {
     let cfg = notify::load_notify_config(&state);
+    let proxy = updater::load_proxy_config(&state.db).http_proxy;
     let msg = tokio::task::spawn_blocking(move || {
         notify::send_notification(
             &cfg,
+            Some(&proxy),
             "告警测试",
             "这是一条来自 zmpanel 的本地主动测试通知，通道正常。",
         )

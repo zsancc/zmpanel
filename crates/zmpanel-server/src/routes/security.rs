@@ -13,6 +13,7 @@ use crate::auth::AuthUser;
 use crate::error::ServerResult;
 use crate::firewall;
 use crate::security;
+use crate::ssh_config;
 use crate::state::AppState;
 use crate::vuln;
 
@@ -60,9 +61,10 @@ pub async fn overview(
     let bans = state.db.list_security_bans()?;
     let events = state.db.list_security_events(120)?;
     let whitelist = state.db.list_security_whitelist()?;
-    let ssh_hardening = tokio::task::spawn_blocking(security::read_ssh_hardening)
+    let st = state.clone();
+    let ssh_hardening = tokio::task::spawn_blocking(move || ssh_config::read_status(&st))
         .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+        .map_err(|e| AppError::Internal(e.to_string()))??;
 
     Ok(Json(ApiResponse::success(SecurityOverviewResponse {
         config,
@@ -110,11 +112,9 @@ pub async fn manual_ban(
         return Err(AppError::BadRequest("不能封禁 any，请输入具体 IP 地址".to_string()).into());
     }
     if state.db.is_ip_whitelisted(&ip)? {
-        return Err(AppError::Forbidden(format!(
-            "IP {} 在安全白名单中，请先移除白名单再封禁",
-            ip
-        ))
-        .into());
+        return Err(
+            AppError::Forbidden(format!("IP {} 在安全白名单中，请先移除白名单再封禁", ip)).into(),
+        );
     }
     let now = Utc::now().timestamp();
     let duration = payload.duration_secs.unwrap_or(86400);
@@ -251,7 +251,11 @@ pub async fn analyze_sample(
         "ssh" => security::analyze_ssh_lines(&lines, cfg.ssh_max_failures),
         "port_scan" => security::analyze_port_scan_lines(&lines, cfg.port_scan_threshold),
         "web" => security::analyze_web_lines(&lines, cfg.web_scan_threshold),
-        _ => return Err(AppError::BadRequest("检测类型仅支持 ssh / port_scan / web".to_string()).into()),
+        _ => {
+            return Err(
+                AppError::BadRequest("检测类型仅支持 ssh / port_scan / web".to_string()).into(),
+            );
+        }
     };
     let st = state.clone();
     let count = tokio::task::spawn_blocking(move || {
@@ -281,7 +285,7 @@ pub async fn update_ssh_hardening(
 ) -> ServerResult<Json<ApiResponse<String>>> {
     let st = state.clone();
     let msg = tokio::task::spawn_blocking(move || {
-        security::apply_ssh_hardening(
+        ssh_config::apply(
             &st,
             payload.port,
             payload.password_auth,
@@ -296,7 +300,45 @@ pub async fn update_ssh_hardening(
         &auth.user.username,
         &auth.client_ip,
         "security.ssh_hardening",
-        "/etc/ssh/sshd_config",
+        ssh_config::SSHD_CONFIG,
+        &msg,
+    );
+    Ok(Json(ApiResponse::success(msg)))
+}
+
+/// 确认保留刚生效的 SSH 改动（取消超时自动回滚）。
+pub async fn confirm_ssh_hardening(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> ServerResult<Json<ApiResponse<String>>> {
+    let st = state.clone();
+    let msg = tokio::task::spawn_blocking(move || ssh_config::confirm(&st))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+    let _ = state.db.write_audit(
+        &auth.user.username,
+        &auth.client_ip,
+        "security.ssh_confirm",
+        ssh_config::SSHD_CONFIG,
+        &msg,
+    );
+    Ok(Json(ApiResponse::success(msg)))
+}
+
+/// 立即回滚等待确认的 SSH 改动。
+pub async fn rollback_ssh_hardening(
+    State(state): State<AppState>,
+    auth: AuthUser,
+) -> ServerResult<Json<ApiResponse<String>>> {
+    let st = state.clone();
+    let msg = tokio::task::spawn_blocking(move || ssh_config::rollback(&st, None))
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))??;
+    let _ = state.db.write_audit(
+        &auth.user.username,
+        &auth.client_ip,
+        "security.ssh_rollback",
+        ssh_config::SSHD_CONFIG,
         &msg,
     );
     Ok(Json(ApiResponse::success(msg)))

@@ -97,7 +97,10 @@ pub fn extract_cve_ids(text: &str) -> Vec<String> {
 }
 
 /// Classify an upgradable package into security category, severity, and human-readable advisory.
-pub fn classify_package(pkg: &str, is_security_repo: bool) -> (&'static str, &'static str, &'static str) {
+pub fn classify_package(
+    pkg: &str,
+    is_security_repo: bool,
+) -> (&'static str, &'static str, &'static str) {
     let p = pkg.to_lowercase();
 
     // Linux Kernel (local privilege escalation, network stack CVEs)
@@ -135,7 +138,12 @@ pub fn classify_package(pkg: &str, is_security_repo: bool) -> (&'static str, &'s
     {
         return (
             "privilege",
-            if is_security_repo || p == "sudo" || p.starts_with("polkit") || p == "libc6" || p == "xz-utils" {
+            if is_security_repo
+                || p == "sudo"
+                || p.starts_with("polkit")
+                || p == "libc6"
+                || p == "xz-utils"
+            {
                 "critical"
             } else {
                 "high"
@@ -195,7 +203,11 @@ pub fn classify_package(pkg: &str, is_security_repo: bool) -> (&'static str, &'s
     }
 
     // Docker / Container runtimes (runc / containerd escape CVEs)
-    if p.starts_with("docker") || p.starts_with("containerd") || p == "runc" || p.starts_with("podman") {
+    if p.starts_with("docker")
+        || p.starts_with("containerd")
+        || p == "runc"
+        || p.starts_with("podman")
+    {
         return (
             "container",
             "high",
@@ -204,7 +216,11 @@ pub fn classify_package(pkg: &str, is_security_repo: bool) -> (&'static str, &'s
     }
 
     // Databases
-    if p.starts_with("redis") || p.starts_with("postgresql") || p.starts_with("mongodb") || p.starts_with("sqlite") {
+    if p.starts_with("redis")
+        || p.starts_with("postgresql")
+        || p.starts_with("mongodb")
+        || p.starts_with("sqlite")
+    {
         return (
             "database",
             if is_security_repo { "high" } else { "medium" },
@@ -230,7 +246,10 @@ pub fn parse_apt_upgradable(output: &str) -> Vec<VulnPackageItem> {
     let mut items = Vec::new();
     for line in output.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("Listing") || !trimmed.contains("[upgradable from:") {
+        if trimmed.is_empty()
+            || trimmed.starts_with("Listing")
+            || !trimmed.contains("[upgradable from:")
+        {
             continue;
         }
         let Some((pkg_repo, rest)) = trimmed.split_once(' ') else {
@@ -371,7 +390,10 @@ pub fn check_nodejs_version(ver_raw: &str) -> SecurityBaselineCheck {
             title: "Node.js 使用非 LTS 过渡版本".to_string(),
             severity: "medium".to_string(),
             status: "warn".to_string(),
-            detail: format!("当前 Node.js 版本为 v{}（奇数非 LTS 分支，安全维护周期极短）", clean),
+            detail: format!(
+                "当前 Node.js 版本为 v{}（奇数非 LTS 分支，安全维护周期极短）",
+                clean
+            ),
             remediation: "生产服务器建议切换为偶数 LTS 分支（如 v22 LTS / v24 LTS）".to_string(),
             cves: Vec::new(),
         }
@@ -382,7 +404,10 @@ pub fn check_nodejs_version(ver_raw: &str) -> SecurityBaselineCheck {
             title: "Node.js 运行时版本在活跃 LTS 分支".to_string(),
             severity: "pass".to_string(),
             status: "pass".to_string(),
-            detail: format!("当前 Node.js 版本为 v{}（请保持小版本同步更新安全补丁）", clean),
+            detail: format!(
+                "当前 Node.js 版本为 v{}（请保持小版本同步更新安全补丁）",
+                clean
+            ),
             remediation: "无需处理，关注官方小版本安全发布即可".to_string(),
             cves: Vec::new(),
         }
@@ -417,7 +442,9 @@ pub fn check_openssh_version(ver_raw: &str) -> SecurityBaselineCheck {
             remediation: "请通过下方安全补丁升级 openssh-server，或升级系统发行版".to_string(),
             cves: Vec::new(),
         },
-        Some((maj, min)) if ((maj == 8 && min >= 5) || (maj == 9 && min <= 7)) && !is_backported_distro => {
+        Some((maj, min))
+            if ((maj == 8 && min >= 5) || (maj == 9 && min <= 7)) && !is_backported_distro =>
+        {
             SecurityBaselineCheck {
                 id: "ssh-version".to_string(),
                 category: "ssh".to_string(),
@@ -480,7 +507,10 @@ pub fn check_passwd_shadow_baseline(
             title: "发现非 root 的 UID=0 超级特权账户".to_string(),
             severity: "critical".to_string(),
             status: "risk".to_string(),
-            detail: format!("异常 UID=0 账户: {}（高度疑似后门或危险提权配置）", extra_uid0.join(", ")),
+            detail: format!(
+                "异常 UID=0 账户: {}（高度疑似后门或危险提权配置）",
+                extra_uid0.join(", ")
+            ),
             remediation: "立即核查 /etc/passwd 并使用 userdel 删除不明账户".to_string(),
             cves: Vec::new(),
         });
@@ -524,10 +554,30 @@ pub fn check_passwd_shadow_baseline(
 /// Check `ss -tlnH` listening sockets for sensitive services exposed directly to 0.0.0.0 / [::].
 pub fn check_exposed_ports_baseline(ss_output: &str) -> Vec<SecurityBaselineCheck> {
     let watched = [
-        (2375u16, "Docker 未加密 API (2375)", "critical", "公网暴露 2375 等于直接交出宿主机 root 权限，请立即关闭 Docker TCP 监听或仅绑定 127.0.0.1"),
-        (6379u16, "Redis (6379)", "high", "Redis 直接暴露公网极易被未授权写入 SSH 公钥或定时任务提权，请改 bind 127.0.0.1 并设置强密码"),
-        (5432u16, "PostgreSQL (5432)", "medium", "建议仅监听 127.0.0.1，或在防火墙限制仅允许特定源 IP 访问"),
-        (27017u16, "MongoDB (27017)", "high", "MongoDB 暴露公网极易遭遇勒索删库，请绑定 127.0.0.1 并启用认证"),
+        (
+            2375u16,
+            "Docker 未加密 API (2375)",
+            "critical",
+            "公网暴露 2375 等于直接交出宿主机 root 权限，请立即关闭 Docker TCP 监听或仅绑定 127.0.0.1",
+        ),
+        (
+            6379u16,
+            "Redis (6379)",
+            "high",
+            "Redis 直接暴露公网极易被未授权写入 SSH 公钥或定时任务提权，请改 bind 127.0.0.1 并设置强密码",
+        ),
+        (
+            5432u16,
+            "PostgreSQL (5432)",
+            "medium",
+            "建议仅监听 127.0.0.1，或在防火墙限制仅允许特定源 IP 访问",
+        ),
+        (
+            27017u16,
+            "MongoDB (27017)",
+            "high",
+            "MongoDB 暴露公网极易遭遇勒索删库，请绑定 127.0.0.1 并启用认证",
+        ),
     ];
 
     let mut exposed = Vec::new();
@@ -577,7 +627,10 @@ pub fn check_exposed_ports_baseline(ss_output: &str) -> Vec<SecurityBaselineChec
                 title: format!("{} 直接监听在全网地址 (0.0.0.0)", label),
                 severity: sev.to_string(),
                 status: "risk".to_string(),
-                detail: format!("检测到端口 {} 绑定在全网接口，若防火墙未拦截将暴露于公网", port),
+                detail: format!(
+                    "检测到端口 {} 绑定在全网接口，若防火墙未拦截将暴露于公网",
+                    port
+                ),
                 remediation: rem.to_string(),
                 cves: Vec::new(),
             })
@@ -631,7 +684,10 @@ pub fn run_vuln_scan(refresh_index: bool) -> VulnScanReport {
             // Enrich security / high-priority upgradable packages with real CVE / DSA / USN IDs from apt changelog
             let mut enriched = 0usize;
             for item in &mut packages {
-                if !(item.is_security_repo || item.severity == "critical" || item.severity == "high") {
+                if !(item.is_security_repo
+                    || item.severity == "critical"
+                    || item.severity == "high")
+                {
                     continue;
                 }
                 if enriched >= 16 {
@@ -697,8 +753,8 @@ pub fn run_vuln_scan(refresh_index: bool) -> VulnScanReport {
         }
 
         // 4. SSH config baseline
-        let ssh_cfg = crate::security::read_ssh_hardening();
-        if ssh_cfg.readable {
+        if let Some((ssh_cfg, _)) = crate::ssh_config::read_effective() {
+            let port = crate::ssh_config::join_ports(&ssh_cfg.ports);
             if ssh_cfg.password_auth && ssh_cfg.permit_root_login == "yes" {
                 baselines.push(SecurityBaselineCheck {
                     id: "ssh-root-password".to_string(),
@@ -708,7 +764,7 @@ pub fn run_vuln_scan(refresh_index: bool) -> VulnScanReport {
                     status: "risk".to_string(),
                     detail: format!(
                         "端口 {} 允许 PermitRootLogin=yes 且 PasswordAuthentication=yes，极易成为 SSH 爆破目标",
-                        ssh_cfg.port
+                        port
                     ),
                     remediation: "前往「SSH 安全加固」配置密钥登录并关闭 Root 密码登录".to_string(),
                     cves: Vec::new(),
@@ -722,7 +778,7 @@ pub fn run_vuln_scan(refresh_index: bool) -> VulnScanReport {
                     status: "pass".to_string(),
                     detail: format!(
                         "端口 {} | PermitRootLogin={} | PasswordAuth={}",
-                        ssh_cfg.port, ssh_cfg.permit_root_login, ssh_cfg.password_auth
+                        port, ssh_cfg.permit_root_login, ssh_cfg.password_auth
                     ),
                     remediation: "保持密钥优先登录并配合内置 SSH 防爆破引擎".to_string(),
                     cves: Vec::new(),
@@ -749,7 +805,8 @@ pub fn run_vuln_scan(refresh_index: bool) -> VulnScanReport {
                     severity: "pass".to_string(),
                     status: "pass".to_string(),
                     detail: format!("已安装 {}", ver),
-                    remediation: "可在「软件商店 → Nginx 安全防护」开启隐藏版本号与敏感路径拦截".to_string(),
+                    remediation: "可在「软件商店 → Nginx 安全防护」开启隐藏版本号与敏感路径拦截"
+                        .to_string(),
                     cves: Vec::new(),
                 });
             }
@@ -771,7 +828,9 @@ pub fn run_vuln_scan(refresh_index: bool) -> VulnScanReport {
                 title: "/etc/sudoers 存在无密码全局提权 (NOPASSWD: ALL)".to_string(),
                 severity: "medium".to_string(),
                 status: "warn".to_string(),
-                detail: "检测到非注释行配置了 NOPASSWD: ALL，普通用户被入侵后可直接无密码提权至 root".to_string(),
+                detail:
+                    "检测到非注释行配置了 NOPASSWD: ALL，普通用户被入侵后可直接无密码提权至 root"
+                        .to_string(),
                 remediation: "按需缩小 sudo 授权范围，非必要不配置 NOPASSWD: ALL".to_string(),
                 cves: Vec::new(),
             });
@@ -802,7 +861,10 @@ pub fn run_vuln_scan(refresh_index: bool) -> VulnScanReport {
     }
 
     let critical_count = packages.iter().filter(|p| p.severity == "critical").count()
-        + baselines.iter().filter(|b| b.status == "risk" && b.severity == "critical").count();
+        + baselines
+            .iter()
+            .filter(|b| b.status == "risk" && b.severity == "critical")
+            .count();
     let high_count = packages.iter().filter(|p| p.severity == "high").count()
         + baselines
             .iter()
@@ -887,7 +949,9 @@ pub fn fix_packages(packages: &[String], fix_all_security: bool) -> Result<Strin
                 .map(|p| p.package)
                 .collect()
         } else {
-            return Err(AppError::BadRequest("请选择至少一个要修复的软件包".to_string()));
+            return Err(AppError::BadRequest(
+                "请选择至少一个要修复的软件包".to_string(),
+            ));
         };
 
         if target_pkgs.is_empty() {
@@ -948,7 +1012,9 @@ pub fn fix_packages(packages: &[String], fix_all_security: bool) -> Result<Strin
                 .unwrap_or(false);
             if test_ok {
                 let _ = Command::new("nginx").args(["-s", "reload"]).output();
-                combined.push_str("\n[zmpanel] 已自动校验并平滑重载 Nginx (nginx -t && nginx -s reload)");
+                combined.push_str(
+                    "\n[zmpanel] 已自动校验并平滑重载 Nginx (nginx -t && nginx -s reload)",
+                );
             }
         }
         if target_pkgs
@@ -1043,7 +1109,11 @@ pub fn run_watch_cycle(state: &AppState) {
     for p in &alert_pkgs {
         let key = format!("pkg:{}@{}", p.package, p.candidate_version);
         if !seen.contains(&key) {
-            let sev_cn = if p.severity == "critical" { "严重" } else { "高危" };
+            let sev_cn = if p.severity == "critical" {
+                "严重"
+            } else {
+                "高危"
+            };
             let cve_str = if p.cves.is_empty() {
                 String::new()
             } else {
@@ -1063,7 +1133,11 @@ pub fn run_watch_cycle(state: &AppState) {
     for b in &alert_bases {
         let key = format!("base:{}:{}", b.id, b.severity);
         if !seen.contains(&key) {
-            let sev_cn = if b.severity == "critical" { "严重" } else { "高危" };
+            let sev_cn = if b.severity == "critical" {
+                "严重"
+            } else {
+                "高危"
+            };
             let cve_str = if b.cves.is_empty() {
                 String::new()
             } else {
@@ -1090,6 +1164,18 @@ pub fn run_watch_cycle(state: &AppState) {
         }
     }
 
+    // 已告警指纹只保留本次扫描仍存在的漏洞：修复后的条目自然淘汰，集合不会无限增长
+    let current_keys: BTreeSet<String> = alert_pkgs
+        .iter()
+        .map(|p| format!("pkg:{}@{}", p.package, p.candidate_version))
+        .chain(
+            alert_bases
+                .iter()
+                .map(|b| format!("base:{}:{}", b.id, b.severity)),
+        )
+        .collect();
+    seen.retain(|k| current_keys.contains(k));
+
     if !new_lines.is_empty() {
         let host = sysinfo::System::host_name().unwrap_or_else(|| "server".to_string());
         let title = format!("高危安全漏洞告警 ({})", host);
@@ -1099,9 +1185,9 @@ pub fn run_watch_cycle(state: &AppState) {
             new_lines.join("\n"),
             auto_fix_note
         );
-        let ncfg = notify::load_notify_config(state);
-        if ncfg.enabled {
-            if let Ok(channel) = notify::send_notification(&ncfg, &title, &body) {
+        // 只有真正送达才记为已告警；未开启通知或推送失败时，下次扫描会再次尝试
+        match notify::notify_event(state, notify::NotifyEvent::Vuln, &title, &body) {
+            Ok(Some(channel)) => {
                 cfg.last_alert_at = now;
                 let _ = state.db.insert_security_event(
                     "system",
@@ -1110,16 +1196,15 @@ pub fn run_watch_cycle(state: &AppState) {
                     &channel,
                     &new_lines.join(" | "),
                 );
+                seen.extend(new_keys);
             }
+            Ok(None) => {}
+            Err(e) => tracing::warn!("漏洞告警推送失败: {}", e),
         }
-        for k in new_keys {
-            seen.insert(k);
-        }
-        // Trim stale keys if set grows large
-        let keys_vec: Vec<String> = seen.into_iter().take(500).collect();
-        if let Ok(raw_keys) = serde_json::to_string(&keys_vec) {
-            let _ = state.db.set_setting("vuln_notified_keys", &raw_keys);
-        }
+    }
+    let keys_vec: Vec<String> = seen.into_iter().collect();
+    if let Ok(raw_keys) = serde_json::to_string(&keys_vec) {
+        let _ = state.db.set_setting("vuln_notified_keys", &raw_keys);
     }
 
     let _ = save_watch_config(state, &cfg);
@@ -1243,7 +1328,10 @@ nginx (1.26.2-1) stable; urgency=medium
         let (pkgs, bases) = filter_alertable_vulns(&report, "high");
         assert_eq!(pkgs.len(), 2);
         assert_eq!(bases.len(), 1);
-        assert!(pkgs.iter().all(|p| p.severity == "critical" || p.severity == "high"));
+        assert!(
+            pkgs.iter()
+                .all(|p| p.severity == "critical" || p.severity == "high")
+        );
         assert_eq!(bases[0].id, "b2");
     }
 
@@ -1261,10 +1349,26 @@ nodejs/stable-security 20.18.2+dfsg-1 amd64 [upgradable from: 20.18.0+dfsg-1]
         let items = parse_apt_upgradable(sample);
         assert_eq!(items.len(), 6);
         assert_eq!(items[0].severity, "critical");
-        assert!(items.iter().any(|i| i.package == "sudo" && i.category == "privilege" && i.severity == "critical"));
-        assert!(items.iter().any(|i| i.package == "nginx" && i.category == "web" && i.severity == "high"));
-        assert!(items.iter().any(|i| i.package == "nodejs" && i.category == "runtime" && i.severity == "high"));
-        assert!(items.iter().any(|i| i.package == "vim-tiny" && i.severity == "low"));
+        assert!(
+            items.iter().any(|i| i.package == "sudo"
+                && i.category == "privilege"
+                && i.severity == "critical")
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| i.package == "nginx" && i.category == "web" && i.severity == "high")
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| i.package == "nodejs" && i.category == "runtime" && i.severity == "high")
+        );
+        assert!(
+            items
+                .iter()
+                .any(|i| i.package == "vim-tiny" && i.severity == "low")
+        );
     }
 
     #[test]

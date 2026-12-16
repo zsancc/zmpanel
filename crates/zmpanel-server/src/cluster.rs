@@ -7,7 +7,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -30,14 +30,21 @@ use crate::auth::TunnelTrustedAuth;
 use crate::backup::{self, CreateBackupRequest};
 use crate::db::Database;
 use crate::files;
+use crate::notify;
 use crate::panel_tls;
 use crate::routes;
 use crate::state::AppState;
-use crate::terminal::{self, ClientMsg as TermClientMsg, PtyEvent, PtySessionHandle, ServerMsg as TermServerMsg};
+use crate::terminal::{
+    self, ClientMsg as TermClientMsg, PtyEvent, PtySessionHandle, ServerMsg as TermServerMsg,
+};
 use crate::updater;
 
 pub const SETTING_CLUSTER_LINK: &str = "cluster_link_config";
 pub const MAX_TUNNEL_HTTP_BYTES: usize = 32 * 1024 * 1024; // 32 MiB bounded cap for 256MB NAT VPS safety
+/// 经隧道转发的 API 请求最长等待时间。节点掉线由连接层空闲检测（`AGENT_IDLE_TIMEOUT`）发现并立即
+/// 让等待中的请求失败，这里只兜底「节点在线但处理卡死」；部署 Docker、装软件、打包备份等本地同样
+/// 要跑几分钟的操作不能被它提前截断。
+pub const TUNNEL_HTTP_TIMEOUT_SECS: u64 = 30 * 60;
 
 #[derive(Debug, Clone)]
 pub struct PendingResult {
@@ -79,11 +86,29 @@ pub struct ClusterHub {
     http_pending: Mutex<HashMap<String, (String, oneshot::Sender<ProxiedHttpResponse>)>>,
     terminal_sessions: Mutex<HashMap<String, (String, mpsc::Sender<RemoteTerminalEvent>)>>,
     chunk_sinks: Mutex<HashMap<String, PathBuf>>,
+    /// 已推送过离线告警、尚未恢复的节点（恢复上线时补发一条恢复通知，同一次离线不重复告警）
+    offline_alerted: Mutex<HashSet<String>>,
 }
 
 impl ClusterHub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// 标记节点进入「已告警离线」状态；已经标记过返回 false（避免同一次离线重复推送）。
+    fn begin_offline_alert(&self, node_id: &str) -> bool {
+        self.offline_alerted
+            .lock()
+            .expect("offline_alerted poisoned")
+            .insert(node_id.to_string())
+    }
+
+    /// 清除离线告警标记，返回此前是否推送过离线告警。
+    fn clear_offline_alert(&self, node_id: &str) -> bool {
+        self.offline_alerted
+            .lock()
+            .expect("offline_alerted poisoned")
+            .remove(node_id)
     }
 
     /// Register a new Agent WebSocket connection with a monotonic generation ID.
@@ -133,6 +158,7 @@ impl ClusterHub {
 
     /// Forcefully remove a node and actively terminate its live WebSocket (used on node deletion).
     pub fn disconnect(&self, node_id: &str) {
+        self.clear_offline_alert(node_id);
         let prev = self
             .agents
             .lock()
@@ -218,7 +244,9 @@ impl ClusterHub {
             .expect("hub lock poisoned")
             .get(node_id)
             .map(|e| e.tx.clone())
-            .ok_or_else(|| AppError::NotFound(format!("节点 {} 当前离线，无法远程管理", node_id)))?;
+            .ok_or_else(|| {
+                AppError::NotFound(format!("节点 {} 当前离线，无法远程管理", node_id))
+            })?;
 
         let req_id = Uuid::new_v4().to_string();
         let (resp_tx, resp_rx) = oneshot::channel();
@@ -226,6 +254,18 @@ impl ClusterHub {
             .lock()
             .expect("http_pending poisoned")
             .insert(req_id.clone(), (node_id.to_string(), resp_tx));
+        // 无论超时、发送失败，还是浏览器中途取消导致本 future 被丢弃，都要移除等待项
+        struct PendingGuard<'a>(&'a ClusterHub, &'a str);
+        impl Drop for PendingGuard<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .http_pending
+                    .lock()
+                    .expect("http_pending poisoned")
+                    .remove(self.1);
+            }
+        }
+        let _pending = PendingGuard(self, &req_id);
 
         let msg = MasterToAgentMsg::ProxyHttpReq {
             request_id: req_id.clone(),
@@ -242,10 +282,6 @@ impl ClusterHub {
         };
 
         if tx.send(msg).await.is_err() {
-            self.http_pending
-                .lock()
-                .expect("http_pending poisoned")
-                .remove(&req_id);
             return Err(AppError::Internal(format!(
                 "向节点 {} 转发请求失败（通道已关闭）",
                 node_id
@@ -258,16 +294,10 @@ impl ClusterHub {
                 "节点 {} 在请求处理期间断开了连接",
                 node_id
             ))),
-            Err(_) => {
-                self.http_pending
-                    .lock()
-                    .expect("http_pending poisoned")
-                    .remove(&req_id);
-                Err(AppError::Internal(format!(
-                    "等待节点 {} 响应超时 ({}s)",
-                    node_id, timeout_secs
-                )))
-            }
+            Err(_) => Err(AppError::Internal(format!(
+                "等待节点 {} 响应超时 ({}s)",
+                node_id, timeout_secs
+            ))),
         }
     }
 
@@ -388,7 +418,10 @@ impl ClusterHub {
                 .lock()
                 .expect("pending lock poisoned")
                 .remove(&request_id);
-            return Err(AppError::Internal(format!("向节点 {} 发送指令失败", node_id)));
+            return Err(AppError::Internal(format!(
+                "向节点 {} 发送指令失败",
+                node_id
+            )));
         }
 
         match tokio::time::timeout(Duration::from_secs(timeout_secs), resp_rx).await {
@@ -408,6 +441,83 @@ impl ClusterHub {
     }
 }
 
+/// 节点心跳间隔 10 秒、Agent 侧 Ping 间隔 15 秒；任一端超过该时长收不到任何帧即视为连接失效。
+const AGENT_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+const AGENT_PING_INTERVAL: Duration = Duration::from_secs(15);
+/// 断线后等待重连的宽限期：节点自更新重启、短暂网络抖动通常在此期间内恢复，不告警。
+const OFFLINE_ALERT_GRACE: Duration = Duration::from_secs(90);
+
+#[derive(Debug, Clone, Copy)]
+enum NodeAlert {
+    Offline,
+    Recovered,
+}
+
+fn spawn_node_alert(state: AppState, node_id: String, kind: NodeAlert) {
+    tokio::spawn(async move {
+        if let NodeAlert::Offline = kind {
+            tokio::time::sleep(OFFLINE_ALERT_GRACE).await;
+            if state.cluster.is_online(&node_id) || !state.cluster.begin_offline_alert(&node_id) {
+                return;
+            }
+            // 标记与上线登记之间可能恰好重连：再确认一次，避免误报且残留标记
+            if state.cluster.is_online(&node_id) {
+                state.cluster.clear_offline_alert(&node_id);
+                return;
+            }
+        }
+        let st = state.clone();
+        let _ = tokio::task::spawn_blocking(move || send_node_alert(&st, &node_id, kind)).await;
+    });
+}
+
+fn send_node_alert(state: &AppState, node_id: &str, kind: NodeAlert) {
+    // 宽限期内节点被删除：不告警
+    let Ok(Some(node)) = state.db.get_cluster_node(node_id) else {
+        state.cluster.clear_offline_alert(node_id);
+        return;
+    };
+    let label = if node.hostname.is_empty() || node.hostname == node.name {
+        node.name.clone()
+    } else {
+        format!("{}（{}）", node.name, node.hostname)
+    };
+    let (title, body) = match kind {
+        NodeAlert::Offline => {
+            let last_seen = chrono::DateTime::from_timestamp(node.last_seen, 0)
+                .map(|t| {
+                    t.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M:%S")
+                        .to_string()
+                })
+                .unwrap_or_else(|| "未知".to_string());
+            (
+                format!("节点离线：{}", node.name),
+                format!(
+                    "{} 与主控断开连接已超过 {} 秒，最后一次心跳：{}",
+                    label,
+                    OFFLINE_ALERT_GRACE.as_secs(),
+                    last_seen
+                ),
+            )
+        }
+        NodeAlert::Recovered => (
+            format!("节点恢复在线：{}", node.name),
+            format!("{} 已重新连接主控。", label),
+        ),
+    };
+    let sent = notify::notify_event(state, notify::NotifyEvent::NodeOffline, &title, &body);
+    if let NodeAlert::Offline = kind
+        && !matches!(sent, Ok(Some(_)))
+    {
+        // 未实际推送出离线告警时，恢复上线也不该补发「恢复」通知
+        state.cluster.clear_offline_alert(node_id);
+    }
+    if let Err(e) = sent {
+        warn!("节点告警推送失败: {}", e);
+    }
+}
+
 /// Master-side handler for an authenticated Agent WebSocket connection.
 pub async fn handle_agent_socket(state: AppState, node_id: String, socket: WebSocket) {
     let (mut ws_tx, mut ws_rx) = socket.split();
@@ -415,6 +525,9 @@ pub async fn handle_agent_socket(state: AppState, node_id: String, socket: WebSo
 
     let (conn_id, mut shutdown_rx) = state.cluster.register(&node_id, cmd_tx);
     info!("Cluster agent connected: {} (conn #{})", node_id, conn_id);
+    if state.cluster.clear_offline_alert(&node_id) {
+        spawn_node_alert(state.clone(), node_id.clone(), NodeAlert::Recovered);
+    }
 
     let send_task = tokio::spawn(async move {
         while let Some(msg) = cmd_rx.recv().await {
@@ -433,7 +546,18 @@ pub async fn handle_agent_socket(state: AppState, node_id: String, socket: WebSo
                 info!("Cluster agent socket closed (replaced or deleted): {} (conn #{})", node_id, conn_id);
                 break;
             }
-            frame = ws_rx.next() => frame,
+            frame = tokio::time::timeout(AGENT_IDLE_TIMEOUT, ws_rx.next()) => frame,
+        };
+        // 节点每 10 秒发一次心跳；长时间收不到任何帧说明连接已半开（对端断网/宕机但没有 FIN），
+        // 不主动断开的话该节点会一直显示在线、离线告警也永远不会触发。
+        let Ok(next_frame) = next_frame else {
+            warn!(
+                "Cluster agent idle for {}s, closing half-open socket: {} (conn #{})",
+                AGENT_IDLE_TIMEOUT.as_secs(),
+                node_id,
+                conn_id
+            );
+            break;
         };
         let Some(Ok(frame)) = next_frame else {
             break;
@@ -554,7 +678,11 @@ pub async fn handle_agent_socket(state: AppState, node_id: String, socket: WebSo
 
     if state.cluster.unregister_if_match(&node_id, conn_id) {
         let _ = state.db.set_cluster_node_offline(&node_id);
-        info!("Cluster agent disconnected: {} (conn #{})", node_id, conn_id);
+        info!(
+            "Cluster agent disconnected: {} (conn #{})",
+            node_id, conn_id
+        );
+        spawn_node_alert(state.clone(), node_id.clone(), NodeAlert::Offline);
     } else {
         info!(
             "Stale cluster agent socket exited without affecting newer connection: {} (conn #{})",
@@ -616,7 +744,11 @@ pub async fn dispatch_batch_per_node(
                     };
                 }
             };
-            match st.cluster.dispatch_rpc(&nid, req_id, msg, timeout_secs).await {
+            match st
+                .cluster
+                .dispatch_rpc(&nid, req_id, msg, timeout_secs)
+                .await
+            {
                 Ok(res) => ClusterJobResult {
                     node_id: nid,
                     node_name,
@@ -661,17 +793,16 @@ pub async fn pull_backup_from_agent_rpc(
         .map_err(|e| AppError::Internal(e.to_string()))?
         .ok_or_else(|| AppError::NotFound("节点不存在".to_string()))?;
 
-    let repo_dir = state
-        .config_snapshot()
-        .master_backups_dir()
-        .join(node_id);
+    let repo_dir = state.config_snapshot().master_backups_dir().join(node_id);
     fs::create_dir_all(&repo_dir)
         .map_err(|e| AppError::Internal(format!("创建主控备份仓库目录失败: {}", e)))?;
 
     let req_id = Uuid::new_v4().to_string();
     let part_path = repo_dir.join(format!("part-{}.tmp", &req_id[..8]));
     let _ = fs::remove_file(&part_path);
-    state.cluster.register_chunk_sink(&req_id, part_path.clone());
+    state
+        .cluster
+        .register_chunk_sink(&req_id, part_path.clone());
 
     let rpc_res = state
         .cluster
@@ -712,7 +843,11 @@ pub async fn pull_backup_from_agent_rpc(
     let bk_name = res
         .archive_name
         .unwrap_or_else(|| format!("{}-{}", node.name, Utc::now().format("%Y%m%d-%H%M%S")));
-    let file_path = repo_dir.join(format!("{}-{}.tar.gz", &bk_id[..8], Utc::now().format("%Y%m%d%H%M%S")));
+    let file_path = repo_dir.join(format!(
+        "{}-{}.tar.gz",
+        &bk_id[..8],
+        Utc::now().format("%Y%m%d%H%M%S")
+    ));
 
     // Support both streamed BackupChunk file and legacy inline archive_b64 fallback
     if let Some(b64) = res.archive_b64.filter(|s| !s.is_empty()) {
@@ -1035,7 +1170,11 @@ pub fn normalize_cluster_link_config(
     cfg.backup_master_url = cfg.backup_master_url.trim().to_string();
     cfg.node_id = cfg.node_id.trim().to_string();
     cfg.node_token = cfg.node_token.trim().to_string();
-    cfg.public_panel_url = cfg.public_panel_url.trim().trim_end_matches('/').to_string();
+    cfg.public_panel_url = cfg
+        .public_panel_url
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
     cfg.access_scope = match cfg.access_scope.trim().to_lowercase().as_str() {
         "monitor_only" => "monitor_only".to_string(),
         _ => "full".to_string(),
@@ -1149,9 +1288,13 @@ async fn connect_ws_to_master(
             .with_custom_certificate_verifier(Arc::new(SelfSignedMasterCertVerifier))
             .with_no_client_auth();
         let connector = tokio_tungstenite::Connector::Rustls(Arc::new(client_cfg));
-        let (ws, _) =
-            tokio_tungstenite::connect_async_tls_with_config(full_url, None, false, Some(connector))
-                .await?;
+        let (ws, _) = tokio_tungstenite::connect_async_tls_with_config(
+            full_url,
+            None,
+            false,
+            Some(connector),
+        )
+        .await?;
         Ok(ws)
     } else {
         let (ws, _) = tokio_tungstenite::connect_async(full_url).await?;
@@ -1296,8 +1439,15 @@ pub async fn run_agent_once(
     full_ws_url: String,
 ) -> anyhow::Result<()> {
     let state = AppState::from_shared(config, db);
-    run_agent_once_with_state(state, node_id, full_ws_url, String::new(), "full".to_string(), false)
-        .await
+    run_agent_once_with_state(
+        state,
+        node_id,
+        full_ws_url,
+        String::new(),
+        "full".to_string(),
+        false,
+    )
+    .await
 }
 
 pub async fn run_agent_once_with_state(
@@ -1316,7 +1466,11 @@ pub async fn run_agent_once_with_state(
 /// Strictly enforce which local API routes may be accessed over the Master reverse tunnel.
 /// Enforced locally on the target node using an explicit allowlist in `monitor_only` mode so
 /// even a compromised Master can NEVER read arbitrary files, logs, secrets, or execute mutations.
-pub fn check_tunnel_route_allowed(method: &str, path_and_query: &str, access_scope: &str) -> Result<(), String> {
+pub fn check_tunnel_route_allowed(
+    method: &str,
+    path_and_query: &str,
+    access_scope: &str,
+) -> Result<(), String> {
     let raw_path = path_and_query.split('?').next().unwrap_or(path_and_query);
     let lower_path = raw_path.to_ascii_lowercase();
     if !raw_path.starts_with("/api/")
@@ -1410,7 +1564,7 @@ async fn execute_proxied_http(
         let lower = k.to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "content-type" | "accept" | "range" | "user-agent"
+            "content-type" | "accept" | "range" | "user-agent" | "prefer"
         ) && let (Ok(hn), Ok(hv)) = (
             HeaderName::from_bytes(lower.as_bytes()),
             HeaderValue::from_str(&v),
@@ -1420,7 +1574,10 @@ async fn execute_proxied_http(
     }
 
     let Ok(mut req) = req_builder.body(Body::from(body_bytes)) else {
-        return make_err(StatusCode::INTERNAL_SERVER_ERROR, "构造内部请求失败".to_string());
+        return make_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "构造内部请求失败".to_string(),
+        );
     };
     req.extensions_mut().insert(TunnelTrustedAuth {
         actor: if actor.trim().is_empty() {
@@ -1437,7 +1594,12 @@ async fn execute_proxied_http(
 
     let resp = match inner_router.oneshot(req).await {
         Ok(r) => r,
-        Err(_) => return make_err(StatusCode::INTERNAL_SERVER_ERROR, "内部路由执行异常".to_string()),
+        Err(_) => {
+            return make_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "内部路由执行异常".to_string(),
+            );
+        }
     };
 
     let status = resp.status().as_u16();
@@ -1522,6 +1684,7 @@ async fn run_agent_session_with_state<S>(
     let hb_tx = out_tx.clone();
     let hb_node = node_id.to_string();
     let hb_db = db.clone();
+    let hb_state = state.clone();
     let hb_snapshot = state.latest_snapshot.clone();
     let hb_task = tokio::spawn(async move {
         let mut fallback_sys: Option<System> = None;
@@ -1529,40 +1692,49 @@ async fn run_agent_session_with_state<S>(
         tokio::time::sleep(Duration::from_millis(200)).await;
         loop {
             let snap_opt = hb_snapshot.read().ok().and_then(|g| g.clone());
-            let (cpu_usage, mem_used_pct, mem_total_bytes, agent_rss_bytes, net_rx_month, net_tx_month) =
-                if let Some(snap) = snap_opt {
-                    let mem_pct = if snap.mem_total > 0 {
-                        (snap.mem_used as f64 / snap.mem_total as f64 * 100.0) as f32
-                    } else {
-                        0.0
-                    };
-                    (
-                        snap.cpu_usage,
-                        mem_pct,
-                        snap.mem_total,
-                        snap.panel_rss_bytes,
-                        snap.net_rx_month,
-                        snap.net_tx_month,
-                    )
+            let (
+                cpu_usage,
+                mem_used_pct,
+                mem_total_bytes,
+                agent_rss_bytes,
+                net_rx_month,
+                net_tx_month,
+            ) = if let Some(snap) = snap_opt {
+                let mem_pct = if snap.mem_total > 0 {
+                    (snap.mem_used as f64 / snap.mem_total as f64 * 100.0) as f32
                 } else {
-                    // Fallback when monitor loop is not spawned (e.g. unit tests calling run_agent_once):
-                    // read monthly traffic strictly read-only without mutating SQLite counters.
-                    let s = fallback_sys.get_or_insert_with(System::new);
-                    s.refresh_cpu_usage();
-                    s.refresh_memory();
-                    s.refresh_processes(ProcessesToUpdate::Some(&[self_pid]), true);
-                    let total = s.total_memory();
-                    let used = s.used_memory();
-                    let mem_pct = if total > 0 {
-                        (used as f64 / total as f64 * 100.0) as f32
-                    } else {
-                        0.0
-                    };
-                    let rss = s.process(self_pid).map(|p| p.memory()).unwrap_or(0);
-                    let month_key = Utc::now().format("%Y-%m").to_string();
-                    let (rx_m, tx_m) = hb_db.get_monthly_traffic(&month_key).unwrap_or((0, 0));
-                    (s.global_cpu_usage(), mem_pct, total, rss, rx_m, tx_m)
+                    0.0
                 };
+                (
+                    snap.cpu_usage,
+                    mem_pct,
+                    snap.mem_total,
+                    snap.panel_rss_bytes,
+                    snap.net_rx_month,
+                    snap.net_tx_month,
+                )
+            } else {
+                // Fallback when monitor loop is not spawned (e.g. unit tests calling run_agent_once):
+                // read monthly traffic strictly read-only without mutating SQLite counters.
+                let s = fallback_sys.get_or_insert_with(System::new);
+                s.refresh_cpu_usage();
+                s.refresh_memory();
+                s.refresh_processes(ProcessesToUpdate::Some(&[self_pid]), true);
+                let total = s.total_memory();
+                let used = s.used_memory();
+                let mem_pct = if total > 0 {
+                    (used as f64 / total as f64 * 100.0) as f32
+                } else {
+                    0.0
+                };
+                let rss = s.process(self_pid).map(|p| p.memory()).unwrap_or(0);
+                let month_key = crate::monitor::billing_key(
+                    Utc::now().date_naive(),
+                    crate::notify::load_notify_config(&hb_state).traffic_reset_day,
+                );
+                let (rx_m, tx_m) = hb_db.get_monthly_traffic(&month_key).unwrap_or((0, 0));
+                (s.global_cpu_usage(), mem_pct, total, rss, rx_m, tx_m)
+            };
 
             let hb = AgentToMasterMsg::Heartbeat {
                 node_id: hb_node.clone(),
@@ -1581,19 +1753,40 @@ async fn run_agent_session_with_state<S>(
     });
 
     let write_task = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            if let Ok(txt) = serde_json::to_string(&msg)
-                && ws_tx
-                    .send(tokio_tungstenite::tungstenite::Message::Text(txt.into()))
-                    .await
-                    .is_err()
-            {
+        use tokio_tungstenite::tungstenite::Message as WsMsg;
+        // 主控平时不主动发消息：定期 Ping（主控的 WebSocket 栈会自动回 Pong），
+        // 让下面的读循环能用空闲超时识别主控已静默断开的半开连接。
+        let mut ping = tokio::time::interval(AGENT_PING_INTERVAL);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let frame = tokio::select! {
+                msg = out_rx.recv() => match msg {
+                    Some(msg) => match serde_json::to_string(&msg) {
+                        Ok(txt) => WsMsg::Text(txt.into()),
+                        Err(_) => continue,
+                    },
+                    None => break,
+                },
+                _ = ping.tick() => WsMsg::Ping(Default::default()),
+            };
+            if ws_tx.send(frame).await.is_err() {
                 break;
             }
         }
     });
 
-    while let Some(Ok(frame)) = ws_rx.next().await {
+    loop {
+        let frame = match tokio::time::timeout(AGENT_IDLE_TIMEOUT, ws_rx.next()).await {
+            Ok(Some(Ok(frame))) => frame,
+            Ok(_) => break,
+            Err(_) => {
+                warn!(
+                    "主控连接 {} 秒内没有任何数据（含 Pong），判定连接已失效，准备重连",
+                    AGENT_IDLE_TIMEOUT.as_secs()
+                );
+                break;
+            }
+        };
         if let tokio_tungstenite::tungstenite::Message::Text(txt) = frame
             && let Ok(cmd) = serde_json::from_str::<MasterToAgentMsg>(&txt)
         {
@@ -1661,14 +1854,19 @@ async fn run_agent_session_with_state<S>(
                             .send(AgentToMasterMsg::TerminalEvent {
                                 session_id,
                                 event_type: "error".to_string(),
-                                data: "该节点本地已设为「仅监控」权限，已禁止主控打开远程终端".to_string(),
+                                data: "该节点本地已设为「仅监控」权限，已禁止主控打开远程终端"
+                                    .to_string(),
                             })
                             .await;
                         continue;
                     }
                     let _ = db.write_audit(
                         &format!("master:{}", if actor.is_empty() { "admin" } else { &actor }),
-                        if client_ip.is_empty() { "127.0.0.1" } else { &client_ip },
+                        if client_ip.is_empty() {
+                            "127.0.0.1"
+                        } else {
+                            &client_ip
+                        },
                         "terminal.remote_open",
                         cwd.as_deref().unwrap_or("default"),
                         "主控通过加密隧道打开远程 Web 终端",
@@ -1808,7 +2006,8 @@ async fn handle_master_command(
                 return Some(AgentToMasterMsg::TaskResult {
                     request_id,
                     success: false,
-                    output: "该节点已设为「仅监控与批量更新」权限，已拒绝主控远程执行自定义命令".to_string(),
+                    output: "该节点已设为「仅监控与批量更新」权限，已拒绝主控远程执行自定义命令"
+                        .to_string(),
                     archive_b64: None,
                     archive_sha256: None,
                     archive_name: None,
@@ -1873,46 +2072,47 @@ async fn handle_master_command(
             }
             let data_dir = config.data_dir.clone();
             let db_c = db.clone();
-            let create_res = tokio::task::spawn_blocking(move || -> Result<BackupItem, AppError> {
-                let website_ids = if include_websites {
-                    db_c.list_websites()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|w| w.id)
-                        .collect()
-                } else {
-                    vec![]
-                };
-                let docker_project_ids = if include_docker {
-                    db_c.list_docker_projects()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|d| d.id)
-                        .collect()
-                } else {
-                    vec![]
-                };
-                let ssl_cert_ids = if include_ssl {
-                    db_c.list_ssl_certs()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|c| c.id)
-                        .collect()
-                } else {
-                    vec![]
-                };
-                let req = CreateBackupRequest {
-                    name,
-                    website_ids,
-                    docker_project_ids,
-                    ssl_cert_ids,
-                    custom_dirs,
-                    include_panel_db,
-                    target_repo: Some("master".to_string()),
-                };
-                backup::create_backup_archive(&data_dir, &db_c, &req)
-            })
-            .await;
+            let create_res =
+                tokio::task::spawn_blocking(move || -> Result<BackupItem, AppError> {
+                    let website_ids = if include_websites {
+                        db_c.list_websites()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|w| w.id)
+                            .collect()
+                    } else {
+                        vec![]
+                    };
+                    let docker_project_ids = if include_docker {
+                        db_c.list_docker_projects()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|d| d.id)
+                            .collect()
+                    } else {
+                        vec![]
+                    };
+                    let ssl_cert_ids = if include_ssl {
+                        db_c.list_ssl_certs()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|c| c.id)
+                            .collect()
+                    } else {
+                        vec![]
+                    };
+                    let req = CreateBackupRequest {
+                        name,
+                        website_ids,
+                        docker_project_ids,
+                        ssl_cert_ids,
+                        custom_dirs,
+                        include_panel_db,
+                        target_repo: Some("master".to_string()),
+                    };
+                    backup::create_backup_archive(&data_dir, &db_c, &req)
+                })
+                .await;
 
             let item = match create_res {
                 Ok(Ok(it)) => it,
@@ -2022,8 +2222,7 @@ async fn handle_master_command(
             let req_id_for_part = request_id.clone();
             let res = tokio::task::spawn_blocking(move || -> Result<String, AppError> {
                 let recv_dir = data_dir.join("backups");
-                fs::create_dir_all(&recv_dir)
-                    .map_err(|e| AppError::Internal(e.to_string()))?;
+                fs::create_dir_all(&recv_dir).map_err(|e| AppError::Internal(e.to_string()))?;
                 let id = Uuid::new_v4().to_string();
                 let archive_path = recv_dir.join(format!("pushed-{}.tar.gz", &id[..8]));
                 let part_file = recv_dir.join(format!("pushed-part-{}.tmp", req_id_for_part));
@@ -2247,24 +2446,56 @@ mod tests {
     #[test]
     fn monitor_only_allowlist_blocks_logs_tail_secrets_and_traversal() {
         // Full configuration and audit endpoints must stay private.
-        for path in ["/api/settings/proxy", "/api/cron/runs", "/api/cron/jobs", "/api/ssl/certs", "/api/docker/projects", "/api/system/audit"] {
+        for path in [
+            "/api/settings/proxy",
+            "/api/cron/runs",
+            "/api/cron/jobs",
+            "/api/ssl/certs",
+            "/api/docker/projects",
+            "/api/system/audit",
+        ] {
             assert!(check_tunnel_route_allowed("GET", path, "monitor_only").is_err());
         }
         assert!(check_tunnel_route_allowed("GET", "/api/system/snapshot", "monitor_only").is_ok());
         assert!(check_tunnel_route_allowed("GET", "/api/websites", "monitor_only").is_ok());
-        assert!(check_tunnel_route_allowed("GET", "/api/firewall/overview", "monitor_only").is_ok());
+        assert!(
+            check_tunnel_route_allowed("GET", "/api/firewall/overview", "monitor_only").is_ok()
+        );
 
         // Blocked sensitive GETs that previously bypassed blacklist
-        assert!(check_tunnel_route_allowed("GET", "/api/logs/tail?path=/etc/shadow", "monitor_only").is_err());
-        assert!(check_tunnel_route_allowed("GET", "/api/files/list?path=/root", "monitor_only").is_err());
-        assert!(check_tunnel_route_allowed("GET", "/api/files/content?path=/etc/passwd", "monitor_only").is_err());
+        assert!(
+            check_tunnel_route_allowed("GET", "/api/logs/tail?path=/etc/shadow", "monitor_only")
+                .is_err()
+        );
+        assert!(
+            check_tunnel_route_allowed("GET", "/api/files/list?path=/root", "monitor_only")
+                .is_err()
+        );
+        assert!(
+            check_tunnel_route_allowed(
+                "GET",
+                "/api/files/content?path=/etc/passwd",
+                "monitor_only"
+            )
+            .is_err()
+        );
         assert!(check_tunnel_route_allowed("GET", "/api/notify/config", "monitor_only").is_err());
-        assert!(check_tunnel_route_allowed("GET", "/api/store/services/redis", "monitor_only").is_err());
-        assert!(check_tunnel_route_allowed("GET", "/api/ssl/certs/c1/export", "monitor_only").is_err());
-        assert!(check_tunnel_route_allowed("GET", "/api/backups/b1/download", "monitor_only").is_err());
-        assert!(check_tunnel_route_allowed("GET", "/api/websites/s1/logs", "monitor_only").is_err());
+        assert!(
+            check_tunnel_route_allowed("GET", "/api/store/services/redis", "monitor_only").is_err()
+        );
+        assert!(
+            check_tunnel_route_allowed("GET", "/api/ssl/certs/c1/export", "monitor_only").is_err()
+        );
+        assert!(
+            check_tunnel_route_allowed("GET", "/api/backups/b1/download", "monitor_only").is_err()
+        );
+        assert!(
+            check_tunnel_route_allowed("GET", "/api/websites/s1/logs", "monitor_only").is_err()
+        );
         // Blocked path normalization bypass & write methods
-        assert!(check_tunnel_route_allowed("GET", "/api/websites/../files/content", "full").is_err());
+        assert!(
+            check_tunnel_route_allowed("GET", "/api/websites/../files/content", "full").is_err()
+        );
         assert!(check_tunnel_route_allowed("POST", "/api/websites", "monitor_only").is_err());
     }
 
@@ -2280,7 +2511,10 @@ mod tests {
         // Reconnect before stale socket #1 finishes closing: conn #2 replaces conn #1 and signals shutdown1
         let (conn2, mut shutdown2) = hub.register("node_1", tx2);
         assert_ne!(conn1, conn2);
-        assert!(shutdown1.try_recv().is_ok(), "older connection must receive immediate close signal");
+        assert!(
+            shutdown1.try_recv().is_ok(),
+            "older connection must receive immediate close signal"
+        );
 
         // Stale conn #1 finally exits: must NOT unregister conn #2!
         assert!(!hub.unregister_if_match("node_1", conn1));
@@ -2288,7 +2522,10 @@ mod tests {
 
         // Explicit disconnect (node delete) MUST signal live conn #2 and mark offline
         hub.disconnect("node_1");
-        assert!(shutdown2.try_recv().is_ok(), "deleted node must actively close its WebSocket");
+        assert!(
+            shutdown2.try_recv().is_ok(),
+            "deleted node must actively close its WebSocket"
+        );
         assert!(!hub.is_online("node_1"));
     }
 }

@@ -40,27 +40,13 @@ pub fn save_default_policy(db: &Database, policy: &str) -> Result<String, AppErr
     Ok(norm)
 }
 
-pub fn detect_ssh_port() -> u16 {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(content) = fs::read_to_string("/etc/ssh/sshd_config") {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
-                }
-                let mut parts = trimmed.split_whitespace();
-                if let (Some(k), Some(v)) = (parts.next(), parts.next())
-                    && k.eq_ignore_ascii_case("Port")
-                    && let Ok(p) = v.parse::<u16>()
-                    && p > 0
-                {
-                    return p;
-                }
-            }
-        }
+/// 需要防自锁保护的端口：sshd 实际监听的全部端口 + 面板端口。
+pub fn protected_ports(panel_port: u16) -> Vec<u16> {
+    let mut ports = crate::ssh_config::effective_ports();
+    if !ports.contains(&panel_port) {
+        ports.push(panel_port);
     }
-    22
+    ports
 }
 
 /// Pure native firewall engine detection: `nftables` primary, `iptables` fallback only when `nft` is absent.
@@ -257,15 +243,12 @@ pub fn read_system_rules_preview(backend: &str) -> String {
 }
 
 pub fn get_status(db: &Database, panel_port: u16) -> FirewallStatus {
-    let ssh_port = detect_ssh_port();
+    let protected = protected_ports(panel_port);
+    let ssh_port = protected[0];
     let default_policy = load_default_policy(db);
     let (backend, active, message) = detect_backend();
     let (conflict_firewall, conflict_warning) = detect_conflict_firewall();
     let system_rules_preview = read_system_rules_preview(&backend);
-    let mut protected = vec![ssh_port];
-    if panel_port != ssh_port {
-        protected.push(panel_port);
-    }
     FirewallStatus {
         backend,
         active,
@@ -353,8 +336,10 @@ pub fn check_anti_lockout(
     if action != "deny" {
         return Ok(());
     }
-    let ssh_port = detect_ssh_port();
-    if ssh_port >= port_start && ssh_port <= port_end {
+    if let Some(ssh_port) = crate::ssh_config::effective_ports()
+        .into_iter()
+        .find(|p| (port_start..=port_end).contains(p))
+    {
         return Err(AppError::Forbidden(format!(
             "防自锁保护已拦截：禁止封禁当前 SSH 端口 ({})！如需修改请先在安全中心变更 SSH 端口。",
             ssh_port
@@ -515,7 +500,12 @@ pub fn build_nftables_script_with_options(
 }
 
 pub fn sync_system_firewall(rules: &[FirewallRule], banned_ips: &[String]) -> String {
-    sync_system_firewall_with_policy(rules, banned_ips, "accept", &[detect_ssh_port()])
+    sync_system_firewall_with_policy(
+        rules,
+        banned_ips,
+        "accept",
+        &crate::ssh_config::effective_ports(),
+    )
 }
 
 /// Sync enabled firewall rules, default inbound policy, anti-lockout ports and banned IPs to native nftables (or iptables fallback).
@@ -1108,12 +1098,13 @@ pub fn takeover_conflicting_firewall(
         }
 
         // Always guarantee SSH port and Panel port are explicitly visible in rule table too
-        let ssh_port = detect_ssh_port();
         let now = Utc::now().timestamp();
-        for (p, label) in [
-            (ssh_port, "SSH 端口 (防自锁)"),
-            (panel_port, "zmpanel 面板端口 (防自锁)"),
-        ] {
+        let ssh_ports = crate::ssh_config::effective_ports();
+        let labeled = ssh_ports
+            .iter()
+            .map(|p| (*p, "SSH 端口 (防自锁)"))
+            .chain(std::iter::once((panel_port, "zmpanel 面板端口 (防自锁)")));
+        for (p, label) in labeled {
             imported_rules.push(FirewallRule {
                 id: Uuid::new_v4().to_string(),
                 port: p.to_string(),
@@ -1162,8 +1153,8 @@ pub fn takeover_conflicting_firewall(
         let all_rules = db
             .list_firewall_rules()
             .map_err(|e| AppError::Internal(e.to_string()))?;
-        let mut protected = vec![ssh_port];
-        if panel_port != ssh_port {
+        let mut protected = ssh_ports;
+        if !protected.contains(&panel_port) {
             protected.push(panel_port);
         }
         let log_port_scan = db

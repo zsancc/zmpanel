@@ -122,53 +122,15 @@ pub fn install_docker_engine() -> Result<String, AppError> {
                 .args(["docker", "start"])
                 .output();
         } else {
-            let _ = Command::new("apt-get")
-                .args(["update", "-qq"])
-                .env("DEBIAN_FRONTEND", "noninteractive")
-                .output();
-            let out = Command::new("apt-get")
-                .args(["install", "-y", "docker.io"])
-                .env("DEBIAN_FRONTEND", "noninteractive")
-                .output()
-                .map_err(|e| {
-                    AppError::Internal(format!("执行 apt-get 安装 docker.io 失败: {}", e))
-                })?;
-            logs.push(format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            ));
-            if !out.status.success() {
-                return Err(AppError::BadRequest(format!(
-                    "安装 docker.io 失败:\n{}",
-                    logs.join("\n").trim()
-                )));
-            }
-
-            // Best-effort install Compose plugin (Debian 12/13 & Ubuntu package names vary across releases)
-            for compose_pkg in [
-                "docker-compose-plugin",
-                "docker-compose-v2",
-                "docker-compose",
-            ] {
-                let c_out = Command::new("apt-get")
-                    .args(["install", "-y", compose_pkg])
-                    .env("DEBIAN_FRONTEND", "noninteractive")
-                    .output();
-                if let Ok(o) = c_out
-                    && o.status.success()
-                {
-                    logs.push(format!("[zmpanel] 已附带安装 {}", compose_pkg));
-                    break;
-                }
-            }
-
-            let _ = Command::new("systemctl")
-                .args(["enable", "--now", "docker"])
-                .output();
+            install_docker_apt(&os)?;
         }
 
         let st = check_docker_status();
+        if !st.available || !st.compose_available {
+            return Err(AppError::Internal(
+                "安装后 Docker 或 Compose v2 检查未通过".into(),
+            ));
+        }
         logs.push(format!(
             "[zmpanel] 安装完成检测: available={}, version={}, compose={}",
             st.available, st.version, st.compose_available
@@ -372,6 +334,35 @@ pub fn prune_system() -> Result<String, AppError> {
     run_docker(&["system", "prune", "-f"], None)
 }
 
+fn create_project_file(dir: &Path, name: &str, content: &str) -> Result<(), AppError> {
+    use std::io::Write;
+    let mut file =
+        tempfile::NamedTempFile::new_in(dir).map_err(|e| AppError::Internal(e.to_string()))?;
+    file.write_all(content.as_bytes())
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    file.persist_noclobber(dir.join(name))
+        .map_err(|e| AppError::Conflict(format!("无法新建 {name}，不会覆盖已有文件: {e}")))?;
+    Ok(())
+}
+
+fn detect_compose(dir: &Path) -> Option<&'static str> {
+    [
+        "compose.yaml",
+        "compose.yml",
+        "docker-compose.yaml",
+        "docker-compose.yml",
+    ]
+    .into_iter()
+    .find(|name| dir.join(name).is_file())
+}
+
+pub fn compose_filename<'a>(dir: &Path, saved: &'a str) -> &'a str {
+    if !saved.is_empty() && dir.join(saved).is_file() {
+        return saved;
+    }
+    detect_compose(dir).unwrap_or("docker-compose.yml")
+}
+
 pub fn init_project_workspace(
     default_base: &Path,
     name: &str,
@@ -401,24 +392,18 @@ pub fn init_project_workspace(
     fs::create_dir_all(&dir)
         .map_err(|e| AppError::Forbidden(format!("创建 Docker 项目目录失败: {}", e)))?;
 
-    let compose_path = dir.join("docker-compose.yml");
-    if let Some(content) = compose_content {
-        fs::write(&compose_path, content)
-            .map_err(|e| AppError::Forbidden(format!("写入 docker-compose.yml 失败: {}", e)))?;
-    } else if !compose_path.exists() {
-        let template = format!(
-            "services:\n  {name}:\n    image: alpine:latest\n    container_name: {name}\n    restart: unless-stopped\n    command: [\"sleep\", \"infinity\"]\n",
-            name = name.to_lowercase().replace(' ', "-")
-        );
-        fs::write(&compose_path, template)
-            .map_err(|e| AppError::Forbidden(format!("写入默认 compose 模板失败: {}", e)))?;
+    let existing = detect_compose(&dir);
+    if let Some(content) = compose_content.filter(|s| !s.trim().is_empty()) {
+        if let Some(existing) = existing {
+            return Err(AppError::Conflict(format!(
+                "已存在 {existing}，请清空初始内容以导入，或用编辑器修改"
+            )));
+        }
+        create_project_file(&dir, "docker-compose.yml", content)?;
     }
-
-    if let Some(env_txt) = env_content {
-        fs::write(dir.join(".env"), env_txt)
-            .map_err(|e| AppError::Forbidden(format!("写入 .env 失败: {}", e)))?;
+    if let Some(content) = env_content {
+        create_project_file(&dir, ".env", content)?;
     }
-
     Ok(dir)
 }
 
@@ -430,12 +415,7 @@ pub fn run_compose_action(project: &DockerProject, action: &str) -> Result<Strin
             project.work_dir
         )));
     }
-    let compose_file = if project.compose_file.trim().is_empty() {
-        "docker-compose.yml"
-    } else {
-        project.compose_file.trim()
-    };
-
+    let compose_file = compose_filename(&work_dir, project.compose_file.trim());
     let args: Vec<&str> = match action {
         "up" => vec!["compose", "-f", compose_file, "up", "-d"],
         "up_build" => vec!["compose", "-f", compose_file, "up", "-d", "--build"],
@@ -701,6 +681,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn imports_compose_without_replacing_existing_files() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("app");
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("compose.yaml"), "original").unwrap();
+        assert!(init_project_workspace(d.path(), "app", None, Some("template"), None).is_err());
+        init_project_workspace(d.path(), "app", None, None, None).unwrap();
+        assert_eq!(compose_filename(&dir, "docker-compose.yml"), "compose.yaml");
+        assert_eq!(
+            fs::read_to_string(dir.join("compose.yaml")).unwrap(),
+            "original"
+        );
+        assert!(!dir.join("docker-compose.yml").exists());
+    }
+
+    #[test]
     fn split_command_args_handles_multiline_continuations_and_windows_paths() {
         let cmd = "docker run -d \\\n  --name \"my app\" \\\r\n  -v $(pwd)/data:/data \\   \n  -e KEY=\"val ue\" \\\n  nginx:alpine";
         let tokens = split_command_args(cmd).expect("split multiline docker run");
@@ -774,4 +770,96 @@ mod tests {
             [r"C:\Program Files\app.exe", "--name", "", ""]
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+fn install_docker_apt(os: &str) -> Result<(), AppError> {
+    use std::os::unix::fs::PermissionsExt;
+    fn run(cmd: &str, args: &[&str]) -> Result<String, AppError> {
+        let out = Command::new(cmd)
+            .args(args)
+            .env("DEBIAN_FRONTEND", "noninteractive")
+            .output()
+            .map_err(|e| AppError::Internal(format!("{cmd}: {e}")))?;
+        if !out.status.success() {
+            return Err(AppError::BadRequest(format!(
+                "{cmd}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            )));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().into())
+    }
+    fn publish(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        let dir = Path::new(path).parent().unwrap();
+        fs::create_dir_all(dir)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(bytes)?;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o644))?;
+        tmp.persist(path)?;
+        Ok(())
+    }
+    let io = |e: std::io::Error| AppError::Internal(e.to_string());
+    let release = fs::read_to_string("/etc/os-release").map_err(io)?;
+    let code = release
+        .lines()
+        .find_map(|l| l.strip_prefix("VERSION_CODENAME="))
+        .unwrap_or("")
+        .trim_matches('"');
+    let arch = run("dpkg", &["--print-architecture"])?;
+    if !matches!(os, "debian" | "ubuntu")
+        || code.is_empty()
+        || !code.bytes().all(|b| b.is_ascii_lowercase())
+        || !arch.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(AppError::BadRequest(
+            "无法确定 Docker 官方源所需的发行版或架构".into(),
+        ));
+    }
+    run("apt-get", &["update", "-qq"])?;
+    run(
+        "apt-get",
+        &["install", "--no-remove", "-y", "ca-certificates", "curl"],
+    )?;
+    let base = format!("https://download.docker.com/linux/{os}");
+    let key = run(
+        "curl",
+        &[
+            "-q",
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--max-time",
+            "60",
+            &format!("{base}/gpg"),
+        ],
+    )?;
+    if !key.starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----") {
+        return Err(AppError::BadRequest("Docker 签名公钥格式无效".into()));
+    }
+    let key_path = "/etc/apt/keyrings/zmpanel-docker.asc";
+    publish(key_path, key.as_bytes()).map_err(io)?;
+    let source = format!("deb [arch={arch} signed-by={key_path}] {base} {code} stable\n");
+    publish(
+        "/etc/apt/sources.list.d/zmpanel-docker.list",
+        source.as_bytes(),
+    )
+    .map_err(io)?;
+    run("apt-get", &["update", "-qq"])?;
+    run(
+        "apt-get",
+        &[
+            "install",
+            "--no-remove",
+            "-y",
+            "docker-ce",
+            "docker-ce-cli",
+            "containerd.io",
+            "docker-buildx-plugin",
+            "docker-compose-plugin",
+        ],
+    )?;
+    run("systemctl", &["enable", "--now", "docker"])?;
+    Ok(())
 }

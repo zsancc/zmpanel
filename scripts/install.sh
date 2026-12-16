@@ -8,7 +8,7 @@ set -euo pipefail
 # 一键安装:
 #   单机模式 : curl -fsSL https://raw.githubusercontent.com/zsancc/zmpanel/main/scripts/install.sh | sudo bash
 #   主控模式 : curl -fsSL https://raw.githubusercontent.com/zsancc/zmpanel/main/scripts/install.sh | sudo bash -s -- --mode master --port 18080
-#   NAT Agent: curl -fsSL https://raw.githubusercontent.com/zsancc/zmpanel/main/scripts/install.sh | sudo bash -s -- --mode agent --master-url "wss://..." --node-id "node_xxx" --node-token "xxx"
+#   NAT Agent: curl -fsSL https://raw.githubusercontent.com/zsancc/zmpanel/main/scripts/install.sh | sudo bash -s -- --mode agent --master-url "wss://..." --node-id "node_xxx" --prompt-node-token
 #   国内加速 : GH_PROXY="https://ghfast.top/" curl -fsSL ... | sudo -E bash
 #
 # 安装完成后直接运行 `zmpanel` 即可打开交互式管理菜单（改端口/地址/入口/账号密码/升级/卸载）。
@@ -24,11 +24,13 @@ HOST="0.0.0.0"
 DATA_DIR="/opt/zmpanel/data"
 ENTRY=""
 ADMIN_PASS=""
+GENERATED_PASS=0
 BIN_SRC=""
 FROM_SOURCE=0
 MASTER_URL=""
 NODE_ID=""
 NODE_TOKEN=""
+SYSTEMD_SITES=0
 
 DAEMON_BIN="/opt/zmpanel/bin/zmpaneld"
 CLI_BIN="/usr/local/bin/zmpanel"
@@ -262,13 +264,17 @@ zmpanel 一键安装脚本 (Debian / Ubuntu / Alpine Linux)
   --host <地址>                      监听地址 (默认 0.0.0.0)
   --data-dir <目录>                  数据目录 (默认 /opt/zmpanel/data)
   --entry <入口路径>                 自定义安全入口 (留空自动随机生成)
-  --admin-pass <密码>                自定义初始密码 (留空自动生成)
+  --admin-pass <密码>                旧版兼容参数，会出现在命令行，推荐 --prompt-admin-pass
   --version <latest|v0.1.1>          指定下载版本 (默认 latest)
   --bin <本地路径>                   使用本地已有二进制文件安装
   --from-source                      直接从 GitHub 克隆并本地编译安装
   --master-url <wss://...>           Agent 模式主控 WebSocket 地址
   --node-id <node_xxx>               Agent 模式节点 ID
-  --node-token <token>               Agent 模式节点令牌
+  --gh-proxy <URL>                   GitHub 下载加速前缀
+  --systemd-sites                    systemd 下独立托管网站，面板重启时保留站点进程
+  --prompt-node-token                从终端安全输入节点令牌
+  --prompt-admin-pass                从终端安全输入初始密码
+  --node-token <token>               旧版兼容参数，推荐 --prompt-node-token
 
 卸载选项（安装后也可直接运行 `sudo zmpanel uninstall`）:
   --uninstall | --uninstall-panel | --purge-panel | --uninstall-all
@@ -282,6 +288,8 @@ EOF
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --systemd-sites) SYSTEMD_SITES=1; shift ;;
+    --gh-proxy) GH_PROXY="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
     --host) HOST="$2"; shift 2 ;;
@@ -293,6 +301,8 @@ while [ $# -gt 0 ]; do
     --from-source) FROM_SOURCE=1; shift ;;
     --master-url) MASTER_URL="$2"; shift 2 ;;
     --node-id) NODE_ID="$2"; shift 2 ;;
+    --prompt-node-token) read -rsp "节点令牌: " NODE_TOKEN </dev/tty; echo; shift ;;
+    --prompt-admin-pass) read -rsp "初始密码: " ADMIN_PASS </dev/tty; echo; shift ;;
     --node-token) NODE_TOKEN="$2"; shift 2 ;;
     --uninstall|--uninstall-panel|--purge-panel|--purge-data|--uninstall-all|--purge-docker-data|-y|--yes)
       DO_UNINSTALL=1; UNINSTALL_ARGS+=("$1"); shift ;;
@@ -328,17 +338,21 @@ need_root
 
 # Preserve existing port/host/mode/data_dir/gh_proxy if re-installing without explicit flags
 CLI_GH_PROXY="$GH_PROXY"
+CLI_NODE_TOKEN="$NODE_TOKEN"
+CLI_SYSTEMD_SITES="$SYSTEMD_SITES"
 if [ -f "$ENV_FILE" ]; then
   # shellcheck disable=SC1090
   . "$ENV_FILE"
 fi
+[ "$CLI_SYSTEMD_SITES" = 1 ] && SYSTEMD_SITES=1
+[ -n "$CLI_NODE_TOKEN" ] && NODE_TOKEN="$CLI_NODE_TOKEN"
 [ -n "$CLI_GH_PROXY" ] && GH_PROXY="$CLI_GH_PROXY"
 
 SERVICE_NAME="zmpanel"
 [ "$MODE" = "agent" ] && SERVICE_NAME="zmpanel-agent"
 
 if [ "$MODE" = "agent" ]; then
-  if [ -z "$MASTER_URL" ] || [ -z "$NODE_TOKEN" ]; then
+  if [ -z "$MASTER_URL" ] || { [ -z "$NODE_TOKEN" ] && [ ! -s "$CONF_DIR/node.token" ]; }; then
     err "Agent 模式必须提供 --master-url 和 --node-token"
     exit 1
   fi
@@ -371,6 +385,21 @@ if [[ ! "$probe" =~ ^zmpanel\ [0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$VERSION" != lat
   exit 1
 fi
 
+# Reject incompatible binary/script pairs before touching a running service.
+binary_help="$("$TMP_BIN" --help)"
+if [ "$MODE" = agent ] && [[ "$binary_help" != *--node-token-file* ]]; then
+  err "此版本不支持从文件读取节点令牌，请使用配套版本。"
+  exit 1
+fi
+if [ -n "$ADMIN_PASS" ] && [[ "$binary_help" != *--bootstrap-password* ]]; then
+  err "此版本不支持安全传入初始密码，请使用配套版本。"
+  exit 1
+fi
+if [ "$SYSTEMD_SITES" = 1 ] && { [ ! -d /run/systemd/system ] || ! command -v systemd-run >/dev/null; }; then
+  err "独立站点托管需要正在运行的 systemd 和 systemd-run。"
+  exit 1
+fi
+
 # Stop running service (and migrate cleanly if old v0.1.0 ran from /usr/local/bin/zmpanel)
 stop_service_unit "$SERVICE_NAME"
 pkill -f "/usr/local/bin/zmpanel --mode" 2>/dev/null || true
@@ -378,7 +407,15 @@ pkill -f "/usr/local/bin/zmpanel --mode" 2>/dev/null || true
 mkdir -p "$(dirname "$DAEMON_BIN")" "$DATA_DIR" "$CONF_DIR"
 install -m 0755 "$TMP_BIN" "$DAEMON_BIN"
 
-cat > "$ENV_FILE" <<EOF
+if [ -n "$NODE_TOKEN" ]; then
+    (umask 077; printf '%s' "$NODE_TOKEN" > "$CONF_DIR/node.token.tmp")
+    chmod 0600 "$CONF_DIR/node.token.tmp"
+    mv -f "$CONF_DIR/node.token.tmp" "$CONF_DIR/node.token"
+  fi
+  (umask 077; touch "$ENV_FILE")
+  chmod 0600 "$ENV_FILE"
+  cat > "$ENV_FILE" <<EOF
+SYSTEMD_SITES="${SYSTEMD_SITES}"
 MODE="${MODE}"
 PORT="${PORT}"
 HOST="${HOST}"
@@ -388,7 +425,6 @@ REPO="${REPO}"
 GH_PROXY="${GH_PROXY}"
 MASTER_URL="${MASTER_URL}"
 NODE_ID="${NODE_ID}"
-NODE_TOKEN="${NODE_TOKEN}"
 EOF
 chmod 0600 "$ENV_FILE"
 
@@ -397,11 +433,20 @@ install_cli_tool
 
 EXEC_ARGS="--mode ${MODE} --data-dir ${DATA_DIR}"
 if [ "$MODE" = "agent" ]; then
-  EXEC_ARGS="${EXEC_ARGS} --master-url ${MASTER_URL} --node-token ${NODE_TOKEN}"
+  EXEC_ARGS="${EXEC_ARGS} --master-url ${MASTER_URL} --node-token-file ${CONF_DIR}/node.token"
 else
   EXEC_ARGS="${EXEC_ARGS} --host ${HOST} --port ${PORT}"
   [ -n "$ENTRY" ] && EXEC_ARGS="${EXEC_ARGS} --entry ${ENTRY}"
-  [ -n "$ADMIN_PASS" ] && EXEC_ARGS="${EXEC_ARGS} --admin-pass ${ADMIN_PASS}"
+  if [ -z "$ADMIN_PASS" ] && [ ! -e "$DATA_DIR/zmpanel.db" ] && [[ "$binary_help" == *--bootstrap-password* ]]; then
+    ADMIN_PASS="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+    GENERATED_PASS=1
+  fi
+  if [ -n "$ADMIN_PASS" ]; then
+    pass_file="$(mktemp "$DATA_DIR/.bootstrap.XXXXXX")"
+    printf '%s' "$ADMIN_PASS" > "$pass_file"
+    mv -f "$pass_file" "$DATA_DIR/.bootstrap-password"
+    EXEC_ARGS="${EXEC_ARGS} --bootstrap-password"
+  fi
 fi
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
@@ -413,6 +458,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment=ZMPANEL_SYSTEMD_SITES=${SYSTEMD_SITES}
 Environment=ZMPANEL_NODE_ID=${NODE_ID}
 ExecStart=${DAEMON_BIN} ${EXEC_ARGS}
 Restart=always
@@ -468,6 +514,9 @@ fi
 
 echo ""
 "$CLI_BIN" info || true
+if [ "${GENERATED_PASS:-0}" = 1 ]; then
+  printf '随机初始密码（请及时修改）: %s\n' "$ADMIN_PASS"
+fi
 echo ""
 ok "安装完成！直接输入命令即可管理面板（类似宝塔 bt）："
 echo "  打开交互式管理菜单  : zmpanel"

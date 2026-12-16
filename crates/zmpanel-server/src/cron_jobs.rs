@@ -1,6 +1,5 @@
 use chrono::{Datelike, Local, Timelike, Utc};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -11,7 +10,7 @@ use crate::files;
 use crate::state::AppState;
 
 /// Pure Rust 5-field standard cron expression validator & matcher:
-/// `minute(0-59) hour(0-23) day_of_month(1-31) month(1-12) day_of_week(0-6, 0=Sun)`
+/// `minute(0-59) hour(0-23) day_of_month(1-31) month(1-12) day_of_week(0-7, 0/7=Sun)`
 pub fn validate_cron_expr(expr: &str) -> Result<(), AppError> {
     let parts: Vec<&str> = expr.split_whitespace().collect();
     if parts.len() != 5 {
@@ -20,7 +19,7 @@ pub fn validate_cron_expr(expr: &str) -> Result<(), AppError> {
                 .to_string(),
         ));
     }
-    let bounds = [(0u32, 59u32), (0, 23), (1, 31), (1, 12), (0, 6)];
+    let bounds = [(0u32, 59u32), (0, 23), (1, 31), (1, 12), (0, 7)];
     for (part, (min_v, max_v)) in parts.iter().zip(bounds.iter()) {
         validate_field(part, *min_v, *max_v)?;
     }
@@ -71,16 +70,30 @@ fn validate_field(field: &str, min_v: u32, max_v: u32) -> Result<(), AppError> {
     Ok(())
 }
 
-pub fn cron_matches_now(expr: &str, minute: u32, hour: u32, dom: u32, month: u32, dow: u32) -> bool {
+pub fn cron_matches_now(
+    expr: &str,
+    minute: u32,
+    hour: u32,
+    dom: u32,
+    month: u32,
+    dow: u32,
+) -> bool {
     let parts: Vec<&str> = expr.split_whitespace().collect();
     if parts.len() != 5 {
         return false;
     }
+    let day = field_matches(parts[2], dom, 1);
+    let weekday =
+        field_matches(parts[4], dow % 7, 0) || (dow % 7 == 0 && field_matches(parts[4], 7, 0));
+    let date_matches = if parts[2].starts_with('*') || parts[4].starts_with('*') {
+        day && weekday
+    } else {
+        day || weekday
+    };
     field_matches(parts[0], minute, 0)
         && field_matches(parts[1], hour, 0)
-        && field_matches(parts[2], dom, 1)
+        && date_matches
         && field_matches(parts[3], month, 1)
-        && field_matches(parts[4], dow, 0)
 }
 
 fn field_matches(field: &str, value: u32, min_v: u32) -> bool {
@@ -112,6 +125,32 @@ fn field_matches(field: &str, value: u32, min_v: u32) -> bool {
 }
 
 pub fn spawn_cron_scheduler(state: AppState) {
+    let housekeeping = state.clone();
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(Duration::from_secs(300));
+        let mut next_prune = 0;
+        loop {
+            timer.tick().await;
+            let st = housekeeping.clone();
+            let now = Utc::now().timestamp();
+            let prune = now >= next_prune;
+            if prune {
+                next_prune = now + 86400;
+            }
+            if let Err(e) = tokio::task::spawn_blocking(move || {
+                if prune && let Err(e) = st.db.prune_history(now) {
+                    eprintln!("清理历史失败: {e}");
+                }
+                if let Err(e) = rotate_logs(&st) {
+                    eprintln!("日志轮转失败: {e}");
+                }
+            })
+            .await
+            {
+                eprintln!("后台维护失败: {e}");
+            }
+        }
+    });
     let last_fired: Mutex<HashMap<String, i64>> = Mutex::new(HashMap::new());
     tokio::spawn(async move {
         loop {
@@ -148,15 +187,54 @@ pub fn spawn_cron_scheduler(state: AppState) {
     });
 }
 
-pub async fn execute_cron_job(state: AppState, job: CronJobItem) -> Result<(bool, String), AppError> {
+struct JobReservation {
+    state: AppState,
+    id: String,
+}
+impl Drop for JobReservation {
+    fn drop(&mut self) {
+        self.state
+            .running_jobs
+            .lock()
+            .expect("cron lock poisoned")
+            .remove(&self.id);
+    }
+}
+
+pub async fn execute_cron_job(
+    state: AppState,
+    job: CronJobItem,
+) -> Result<(bool, String), AppError> {
     let started_at = Utc::now().timestamp();
     let t0 = Instant::now();
 
-    let job_clone = job.clone();
-    let st_clone = state.clone();
-    let res = tokio::task::spawn_blocking(move || run_job_sync(&st_clone, &job_clone))
-        .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+    {
+        let mut jobs = state.running_jobs.lock().expect("cron lock poisoned");
+        if !jobs.insert(job.id.clone()) {
+            return Err(AppError::Conflict("该任务仍在执行".into()));
+        }
+    }
+    let reservation = JobReservation {
+        state: state.clone(),
+        id: job.id.clone(),
+    };
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let permit = SLOTS.acquire().await.map_err(internal)?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let worker = state.clone();
+    let task = job.clone();
+    // Keep long scripts out of the small Tokio blocking pool. The worker owns
+    // the reservation even if the client disconnects.
+    std::thread::Builder::new()
+        .name("cron".into())
+        .spawn(move || {
+            let _reservation = reservation;
+            let _permit = permit;
+            let result = run_job_sync(&worker, &task);
+            let _ = tx.send(result);
+        })
+        .map_err(internal)?;
+    let res = rx.await.map_err(|e| AppError::Internal(e.to_string()))?;
 
     let duration_ms = t0.elapsed().as_millis() as i64;
     let (success, output) = match res {
@@ -164,17 +242,32 @@ pub async fn execute_cron_job(state: AppState, job: CronJobItem) -> Result<(bool
         Err(err) => (false, err.to_string()),
     };
     let status_label = if success { "成功" } else { "失败" };
-    let _ = state
+    state
         .db
-        .update_cron_job_run_state(&job.id, started_at, status_label);
-    let _ = state.db.insert_cron_run(
-        &job.id,
-        &job.name,
-        started_at,
-        duration_ms,
-        success,
-        &output,
-    );
+        .update_cron_job_run_state(&job.id, started_at, status_label)
+        .map_err(internal)?;
+    state
+        .db
+        .insert_cron_run(
+            &job.id,
+            &job.name,
+            started_at,
+            duration_ms,
+            success,
+            &output,
+        )
+        .map_err(internal)?;
+    if !success {
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::notify::notify_event(
+                &state,
+                crate::notify::NotifyEvent::Cron,
+                "计划任务执行失败",
+                &job.name,
+            )
+        })
+        .await;
+    }
     Ok((success, output))
 }
 
@@ -194,100 +287,150 @@ fn run_shell_job(script: &str) -> Result<String, AppError> {
         return Err(AppError::BadRequest("脚本内容不能为空".to_string()));
     }
     #[cfg(windows)]
-    let out = Command::new("pwsh")
-        .args(["-NoLogo", "-NoProfile", "-Command", script])
-        .output()
-        .or_else(|_| {
-            Command::new("powershell")
-                .args(["-NoLogo", "-NoProfile", "-Command", script])
-                .output()
-        })
-        .map_err(|e| AppError::Internal(format!("执行脚本失败: {}", e)))?;
+    let mut cmd = Command::new("powershell");
+    #[cfg(windows)]
+    cmd.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        script,
+    ]);
+    #[cfg(unix)]
+    let mut cmd = Command::new("/bin/sh");
+    #[cfg(unix)]
+    cmd.args(["-c", script]);
+    run_bounded(&mut cmd, Duration::from_secs(900))
+}
 
-    #[cfg(not(windows))]
-    let out = Command::new("/bin/sh")
-        .args(["-c", script])
-        .output()
-        .map_err(|e| AppError::Internal(format!("执行脚本失败: {}", e)))?;
+fn internal(e: impl std::fmt::Display) -> AppError {
+    AppError::Internal(e.to_string())
+}
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let combined = format!(
-        "{}{}",
-        stdout,
-        if stderr.is_empty() {
-            String::new()
-        } else {
-            format!("\n{}", stderr)
+fn drain(mut stream: impl std::io::Read) -> std::io::Result<String> {
+    const LIMIT: usize = 32 * 1024;
+    let mut bytes = Vec::new();
+    let mut buf = [0; 8192];
+    let mut truncated = false;
+    loop {
+        let n = stream.read(&mut buf)?;
+        if n == 0 {
+            break;
         }
-    )
-    .trim()
-    .to_string();
-
-    if out.status.success() {
-        Ok(if combined.is_empty() {
-            "脚本执行完成（无输出）".to_string()
-        } else {
-            combined
-        })
-    } else {
-        Err(AppError::BadRequest(format!(
-            "脚本退出码 {}:\n{}",
-            out.status.code().unwrap_or(-1),
-            combined
-        )))
+        let take = n.min(LIMIT - bytes.len());
+        bytes.extend_from_slice(&buf[..take]);
+        truncated |= n > take;
     }
+    let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    if truncated {
+        text.push_str("\n…输出已截断");
+    }
+    Ok(text)
+}
+
+fn run_bounded(cmd: &mut Command, limit: Duration) -> Result<String, AppError> {
+    use std::process::Stdio;
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(internal)?;
+    let pid = child.id();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let start = Instant::now();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let err_tx = tx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send((0, drain(stdout)));
+    });
+    std::thread::spawn(move || {
+        let _ = err_tx.send((1, drain(stderr)));
+    });
+    loop {
+        match crate::websites::child_exited(&mut child) {
+            Ok(true) => break,
+            Ok(false) if start.elapsed() < limit => std::thread::sleep(Duration::from_millis(50)),
+            other => {
+                crate::websites::terminate_process_tree(pid, Some(&mut child));
+                other.map_err(internal)?;
+                return Err(AppError::BadRequest(format!(
+                    "执行超时（{} 秒）",
+                    limit.as_secs()
+                )));
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    crate::websites::terminate_process_tree(pid, Some(&mut child));
+    let status = child.wait().map_err(internal)?;
+    let mut output = [String::new(), String::new()];
+    for _ in 0..2 {
+        let (idx, data) = rx.recv_timeout(Duration::from_secs(2)).map_err(internal)?;
+        output[idx] = data.map_err(internal)?;
+    }
+    let combined = output.join("\n").trim().to_string();
+    if !status.success() {
+        return Err(AppError::BadRequest(format!(
+            "退出状态 {status}:\n{combined}"
+        )));
+    }
+    Ok(if combined.is_empty() {
+        "执行完成（无输出）".into()
+    } else {
+        combined
+    })
 }
 
 fn run_http_job(url: &str) -> Result<String, AppError> {
-    let trimmed = url.trim();
-    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+    let url = url.trim();
+    if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(AppError::BadRequest(
-            "URL 必须以 http:// 或 https:// 开头".to_string(),
+            "URL 必须以 http:// 或 https:// 开头".into(),
         ));
     }
-    let out = Command::new("curl")
-        .args([
+    run_bounded(
+        Command::new("curl").args([
+            "-q",
             "-fsSL",
             "--max-time",
             "20",
             "-w",
             "\nHTTP %{http_code} (%{time_total}s)",
-            trimmed,
-        ])
-        .output()
-        .map_err(|e| AppError::Internal(format!("执行 HTTP 探测失败 (需 curl): {}", e)))?;
-    let body = String::from_utf8_lossy(&out.stdout).to_string();
-    let err = String::from_utf8_lossy(&out.stderr).to_string();
-    if out.status.success() {
-        Ok(body.chars().take(2000).collect())
-    } else {
-        Err(AppError::BadRequest(format!("HTTP 探测失败: {}", err.trim())))
-    }
+            url,
+        ]),
+        Duration::from_secs(25),
+    )
 }
 
 fn run_backup_job(state: &AppState, job: &CronJobItem) -> Result<String, AppError> {
     let cfg = state.config_snapshot();
     // Parse custom CreateBackupRequest JSON from job.target, or fallback to backing up all websites + docker + ssl + panel db
-    let req: CreateBackupRequest = serde_json::from_str(&job.target).unwrap_or_else(|_| {
+    let req: CreateBackupRequest = if !job.target.trim().is_empty() {
+        serde_json::from_str(&job.target)
+            .map_err(|e| AppError::BadRequest(format!("无效备份范围: {e}")))?
+    } else {
         let website_ids = state
             .db
             .list_websites()
-            .unwrap_or_default()
+            .map_err(internal)?
             .into_iter()
             .map(|w| w.id)
             .collect();
         let docker_project_ids = state
             .db
             .list_docker_projects()
-            .unwrap_or_default()
+            .map_err(internal)?
             .into_iter()
             .map(|d| d.id)
             .collect();
         let ssl_cert_ids = state
             .db
             .list_ssl_certs()
-            .unwrap_or_default()
+            .map_err(internal)?
             .into_iter()
             .map(|c| c.id)
             .collect();
@@ -300,32 +443,21 @@ fn run_backup_job(state: &AppState, job: &CronJobItem) -> Result<String, AppErro
             include_panel_db: true,
             target_repo: Some("local".to_string()),
         }
-    });
-
-    let created = backup::create_backup_archive(&cfg.data_dir, &state.db, &req)?;
-
-    // Enforce retention policy (keep_count) for backups created by this cron job prefix
-    let prefix = format!("cron-{}", job.name);
-    let keep = job.keep_count.max(1) as usize;
-    let matching: Vec<_> = state
+    };
+    let created = backup::create_archive(&cfg.data_dir, &state.db, &req, Some(&job.id))?;
+    let expired = state
         .db
-        .list_backups()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|b| b.name.starts_with(&prefix))
-        .collect();
-    let mut pruned = 0usize;
-    if matching.len() > keep {
-        for old in &matching[keep..] {
-            let p = PathBuf::from(&old.file_path);
-            if p.is_file() {
-                let _ = std::fs::remove_file(p);
-            }
-            let _ = state.db.delete_backup(&old.id);
-            pruned += 1;
+        .expired_backup_paths(&job.id, job.keep_count.max(1))
+        .map_err(internal)?;
+    let pruned = expired.len();
+    for (id, path) in expired {
+        if let Err(err) = std::fs::remove_file(path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(internal(err));
         }
+        state.db.delete_backup(&id).map_err(internal)?;
     }
-
     Ok(format!(
         "定时备份成功：{} ({} bytes, SHA256 {}...)，轮转清理旧备份 {} 份",
         created.name,
@@ -337,44 +469,49 @@ fn run_backup_job(state: &AppState, job: &CronJobItem) -> Result<String, AppErro
 
 fn run_cleanup_job(state: &AppState) -> Result<String, AppError> {
     let cfg = state.config_snapshot();
-    let _ = files::empty_trash(&cfg.trash_dir(), &state.db);
-    // Truncate managed logs (process stdout/stderr, per-site Nginx access/error logs, acme.log) larger than 10MB
-    let mut truncated = 0usize;
-    let logs_root = cfg.logs_dir();
-    for sub in ["sites", "nginx"] {
-        let dir = logs_root.join(sub);
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for entry in rd.flatten() {
-                if let Ok(meta) = entry.metadata()
-                    && meta.is_file()
-                    && meta.len() > 10 * 1024 * 1024
-                    && std::fs::OpenOptions::new()
-                        .write(true)
-                        .truncate(true)
-                        .open(entry.path())
-                        .is_ok()
-                {
-                    truncated += 1;
-                }
+    files::empty_trash(&cfg.trash_dir(), &state.db)?;
+    let count = rotate_logs(state)?;
+    Ok(format!("清理完成，已轮转日志 {count} 个"))
+}
+
+fn rotate_logs(state: &AppState) -> Result<usize, AppError> {
+    use std::fs;
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().expect("rotate lock poisoned");
+    let root = state.config_snapshot().logs_dir();
+    let mut count = 0;
+    for path in [
+        root.join("sites"),
+        root.join("nginx"),
+        root.join("acme"),
+        root.clone(),
+    ] {
+        if !path.try_exists().map_err(internal)? {
+            continue;
+        }
+        for entry in fs::read_dir(&path).map_err(internal)? {
+            let entry = entry.map_err(internal)?;
+            let file = entry.path();
+            if !entry.file_type().map_err(internal)?.is_file()
+                || file.extension().is_none_or(|x| x != "log")
+                || entry.metadata().map_err(internal)?.len() < 10 * 1024 * 1024
+            {
+                continue;
             }
+            let mut input = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&file)
+                .map_err(internal)?;
+            let mut tmp = tempfile::NamedTempFile::new_in(&path).map_err(internal)?;
+            std::io::copy(&mut input, &mut tmp).map_err(internal)?;
+            tmp.persist(file.with_extension("log.1"))
+                .map_err(internal)?;
+            input.set_len(0).map_err(internal)?;
+            count += 1;
         }
     }
-    let acme_log = logs_root.join("acme.log");
-    if let Ok(meta) = std::fs::metadata(&acme_log)
-        && meta.is_file()
-        && meta.len() > 10 * 1024 * 1024
-        && std::fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(&acme_log)
-            .is_ok()
-    {
-        truncated += 1;
-    }
-    Ok(format!(
-        "定时清理完成：已清空回收站，截断超过 10MB 的站点/Nginx/ACME 日志 {} 个",
-        truncated
-    ))
+    Ok(count)
 }
 
 fn run_site_restart_job(state: &AppState, site_id: &str) -> Result<String, AppError> {
@@ -386,4 +523,36 @@ fn run_site_restart_job(state: &AppState, site_id: &str) -> Result<String, AppEr
     let logs_dir = state.config_snapshot().logs_dir();
     let pid = state.supervisor.start_site(&site, &logs_dir)?;
     Ok(format!("定时重启网站「{}」成功 (PID {})", site.name, pid))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dates_use_cron_or_with_sunday_alias() {
+        assert!(validate_cron_expr("0 3 1 * 7").is_ok());
+        assert!(cron_matches_now("0 3 1 * 7", 0, 3, 2, 4, 0));
+        assert!(cron_matches_now("0 3 1 * 7", 0, 3, 1, 4, 2));
+        assert!(!cron_matches_now("0 3 * * 7", 0, 3, 1, 4, 2));
+    }
+    #[test]
+    fn output_is_bounded_but_drained() {
+        let mut data = &[b'a'; 100000][..];
+        let text = drain(&mut data).unwrap();
+        assert!(text.len() < 33000 && text.ends_with("已截断") && data.is_empty());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn kills_script_group_on_timeout() {
+        assert!(
+            run_bounded(
+                Command::new("sh").args(["-c", "sleep 30 & wait"]),
+                Duration::from_millis(100)
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("超时")
+        );
+        assert_eq!(run_shell_job("printf ok").unwrap(), "ok");
+    }
 }

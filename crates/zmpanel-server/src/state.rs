@@ -1,6 +1,7 @@
 use std::sync::{Arc, RwLock};
 use zmpanel_core::{PanelConfig, SystemSnapshot};
 
+use crate::acme::AcmeJobs;
 use crate::auth::LoginRateLimiter;
 use crate::cluster::{ClusterHub, ClusterLinkManager};
 use crate::db::Database;
@@ -19,6 +20,9 @@ pub struct AppState {
     pub link: Arc<ClusterLinkManager>,
     pub tls: PanelTlsState,
     pub security_rt: Arc<SecurityRuntime>,
+    pub operations: Arc<crate::routes::operations::Operations>,
+    pub running_jobs: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    pub acme_jobs: Arc<AcmeJobs>,
 }
 
 impl AppState {
@@ -40,6 +44,9 @@ impl AppState {
             link: ClusterLinkManager::new(),
             tls,
             security_rt: SecurityRuntime::new(),
+            operations: Default::default(),
+            running_jobs: Default::default(),
+            acme_jobs: AcmeJobs::new(),
         }
     }
 

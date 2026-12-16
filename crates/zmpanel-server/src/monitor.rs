@@ -20,8 +20,10 @@ pub fn spawn_monitor_task(state: AppState) {
         let self_pid = Pid::from_u32(std::process::id());
 
         let mut last_persist_ts: i64 = 0;
-        let mut prev_rx_total: u64 = total_rx(&networks);
-        let mut prev_tx_total: u64 = total_tx(&networks);
+        let mut previous = counters(&networks);
+        let mut next_check = 0;
+        let mut disk_check = 0;
+        let mut cfg = crate::notify::load_notify_config(&state);
         let mut last_tick = std::time::Instant::now();
 
         // Prime CPU readings
@@ -38,19 +40,19 @@ pub fn spawn_monitor_task(state: AppState) {
             let elapsed = last_tick.elapsed().as_secs_f64().max(0.2);
             last_tick = std::time::Instant::now();
 
-            let cur_rx = total_rx(&networks);
-            let cur_tx = total_tx(&networks);
-            let rx_delta = cur_rx.saturating_sub(prev_rx_total);
-            let tx_delta = cur_tx.saturating_sub(prev_tx_total);
-            prev_rx_total = cur_rx;
-            prev_tx_total = cur_tx;
+            let current = counters(&networks);
+            let (rx_delta, tx_delta) = traffic_delta(&previous, &current);
+            previous = current;
 
             let rx_rate = ((rx_delta as f64) / elapsed) as u64;
             let tx_rate = ((tx_delta as f64) / elapsed) as u64;
 
             let now = Utc::now();
             let now_ts = now.timestamp();
-            let month_key = now.format("%Y-%m").to_string();
+            if now_ts >= next_check {
+                cfg = crate::notify::load_notify_config(&state);
+            }
+            let month_key = billing_key(now.date_naive(), cfg.traffic_reset_day);
 
             let (rx_month, tx_month) = if rx_delta > 0 || tx_delta > 0 {
                 state
@@ -61,6 +63,35 @@ pub fn spawn_monitor_task(state: AppState) {
                 state.db.get_monthly_traffic(&month_key).unwrap_or((0, 0))
             };
 
+            if now_ts >= next_check {
+                next_check = now_ts + 60;
+                let total = rx_month.saturating_add(tx_month);
+                if cfg.enabled
+                    && cfg.notify_on_traffic
+                    && cfg.traffic_limit_gib > 0
+                    && total >> 30 >= cfg.traffic_limit_gib
+                    && state
+                        .db
+                        .get_setting("traffic_notified")
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        != Some(&month_key)
+                {
+                    let st = state.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let msg = format!("本期收发合计 {:.2} GiB", total as f64 / 1073741824.);
+                        if let Ok(Some(_)) = crate::notify::notify_event(
+                            &st,
+                            crate::notify::NotifyEvent::Traffic,
+                            "流量达到阈值",
+                            &msg,
+                        ) {
+                            let _ = st.db.set_setting("traffic_notified", &month_key);
+                        }
+                    });
+                }
+            }
             let load = System::load_average();
             let cpu_usage = sys.global_cpu_usage();
             let mem_total = sys.total_memory();
@@ -89,6 +120,27 @@ pub fn spawn_monitor_task(state: AppState) {
                 })
                 .collect();
 
+            if cfg.enabled && cfg.notify_on_disk && disk_check <= now_ts {
+                disk_check = now_ts + 300;
+                let full: Vec<_> = disk_list
+                    .iter()
+                    .filter(|d| d.available_bytes <= d.total_bytes / 10)
+                    .map(|d| d.mount_point.clone())
+                    .collect();
+                if !full.is_empty() {
+                    let st = state.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::notify::notify_throttled(
+                            &st,
+                            crate::notify::NotifyEvent::Disk,
+                            "disk_warning",
+                            86400,
+                            "磁盘空间不足",
+                            &format!("使用率达到 90% 的挂载点：{}", full.join("、")),
+                        )
+                    });
+                }
+            }
             let cpu_brand = sys
                 .cpus()
                 .first()
@@ -155,25 +207,75 @@ pub fn spawn_monitor_task(state: AppState) {
     });
 }
 
-fn total_rx(networks: &Networks) -> u64 {
-    networks
-        .iter()
-        .filter(|(name, _)| !is_loopback_iface(name))
-        .map(|(_, data)| data.total_received())
-        .sum()
+pub fn billing_key(date: chrono::NaiveDate, day: u32) -> String {
+    use chrono::{Datelike, Months};
+    let first = date.with_day(1).unwrap();
+    if day <= 1 {
+        return date.format("%Y-%m").to_string();
+    }
+    let end = (first + Months::new(1)).pred_opt().unwrap().day();
+    let start = if date.day() >= day.min(end) {
+        first
+    } else {
+        first - Months::new(1)
+    };
+    format!("{}@{day}", start.format("%Y-%m"))
 }
 
-fn total_tx(networks: &Networks) -> u64 {
+fn counted(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name != "lo"
+        && ![
+            "loopback",
+            "docker",
+            "br-",
+            "veth",
+            "wg",
+            "tun",
+            "tap",
+            "virbr",
+            "cni",
+            "flannel",
+            "tailscale",
+            "kube-",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
+}
+type Counters = HashMap<String, (u64, u64)>;
+fn counters(networks: &Networks) -> Counters {
     networks
         .iter()
-        .filter(|(name, _)| !is_loopback_iface(name))
-        .map(|(_, data)| data.total_transmitted())
-        .sum()
+        .filter(|(name, _)| counted(name))
+        .map(|(name, d)| (name.clone(), (d.total_received(), d.total_transmitted())))
+        .collect()
+}
+fn traffic_delta(prev: &Counters, cur: &Counters) -> (u64, u64) {
+    cur.iter()
+        .filter_map(|(name, (rx, tx))| {
+            prev.get(name)
+                .map(|(a, b)| (rx.saturating_sub(*a), tx.saturating_sub(*b)))
+        })
+        .fold((0, 0), |(x, y), (a, b)| (x + a, y + b))
 }
 
-fn is_loopback_iface(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    lower == "lo" || lower.starts_with("loopback")
+#[cfg(test)]
+#[test]
+fn traffic_handles_short_months_and_interface_changes() {
+    let date = |d| chrono::NaiveDate::from_ymd_opt(2024, 2, d).unwrap();
+    assert_eq!(billing_key(date(28), 31), "2024-01@31");
+    assert_eq!(billing_key(date(29), 31), "2024-02@31");
+    assert_eq!(billing_key(date(1), 1), "2024-02");
+    assert!(
+        counted("eth0")
+            && counted("ens3")
+            && !counted("br-abc")
+            && !counted("wg0")
+            && !counted("veth1")
+    );
+    let prev = Counters::from([("eth0".into(), (10, 20)), ("eth1".into(), (50, 100))]);
+    let cur = Counters::from([("eth0".into(), (11, 22)), ("eth2".into(), (300, 100))]);
+    assert_eq!(traffic_delta(&prev, &cur), (1, 2));
 }
 
 static PROC_SAMPLER: OnceLock<Mutex<Option<(Instant, System)>>> = OnceLock::new();

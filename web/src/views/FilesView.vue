@@ -20,7 +20,7 @@ import {
   X,
 } from 'lucide-vue-next'
 import CodeEditor from '@/components/CodeEditor.vue'
-import { apiRequest, apiUrl, formatBytes, formatTimestamp, nodeFetchHeaders } from '@/api/client'
+import { apiRequest, apiUrl, downloadFile, formatBytes, formatTimestamp, nodeFetchHeaders } from '@/api/client'
 import { useThemeStore } from '@/stores/theme'
 import { copyTextToClipboard } from '@/utils/clipboard'
 
@@ -263,49 +263,49 @@ async function chmodItem(entry: FileEntry) {
   }
 }
 
+const uploadProgress = ref<number | null>(null)
+
 async function handleUpload(ev: Event) {
   const input = ev.target as HTMLInputElement
-  if (!input.files || input.files.length === 0) return
-  const form = new FormData()
-  for (const f of Array.from(input.files)) {
-    form.append('file', f)
-  }
+  const files = Array.from(input.files || [])
+  input.value = ''
+  if (!files.length) return
+  const duplicates = files.filter(f=>entries.value.some(e=>e.name===f.name))
+  if (duplicates.length && !window.confirm('覆盖以下同名文件？\n'+duplicates.map(f=>f.name).join('\n'))) return
+  const dir = currentPath.value
+  const nodeHeaders = nodeFetchHeaders('/files/upload')
+  uploadProgress.value = 0
+  let sent = 0
+  const total = files.reduce((n,f)=>n+f.size,0)
   try {
-    await apiRequest(`/files/upload?path=${encodeURIComponent(currentPath.value)}`, {
-      method: 'POST',
-      body: form,
-    })
-    showNotice(`成功上传 ${input.files.length} 个文件`)
+    for (const file of files) {
+      const data = new FormData()
+      data.append('file',file)
+      await new Promise<void>((resolve,reject)=>{
+        const xhr = new XMLHttpRequest()
+        xhr.open('POST',apiUrl('/files/upload')+'?path='+encodeURIComponent(dir)+'&overwrite='+duplicates.includes(file))
+        for (const [name,value] of Object.entries(nodeHeaders)) xhr.setRequestHeader(name,value)
+        xhr.responseType = 'json'
+        xhr.upload.onprogress = e=>{
+          if (e.lengthComputable && total) uploadProgress.value = Math.floor(100*(sent+file.size*e.loaded/e.total)/total)
+        }
+        xhr.onerror = xhr.onabort = ()=>reject(new Error('上传中断'))
+        xhr.onload = ()=>xhr.response?.ok ? resolve() : reject(new Error(xhr.response?.error?.message || '上传失败 '+xhr.status))
+        xhr.send(data)
+      })
+      sent += file.size
+    }
+    showNotice(`成功上传 ${files.length} 个文件`)
     await loadDir()
   } catch (err: any) {
-    errorMsg.value = err?.message || '上传失败'
+    errorMsg.value = err.message
   } finally {
-    input.value = ''
+    uploadProgress.value = null
   }
 }
 
 function downloadItem(entry: FileEntry) {
-  const path = '/files/download'
-  const url = `${apiUrl(path)}?path=${encodeURIComponent(entry.path)}`
-  // Use authenticated fetch -> blob to support Bearer auth & X-Target-Node remote tunneling cleanly
-  fetch(url, {
-    headers: nodeFetchHeaders(path),
-    credentials: 'include',
-  })
-    .then((r) => {
-      if (!r.ok) throw new Error('下载失败')
-      return r.blob()
-    })
-    .then((blob) => {
-      const a = document.createElement('a')
-      a.href = URL.createObjectURL(blob)
-      a.download = entry.name
-      a.click()
-      URL.revokeObjectURL(a.href)
-    })
-    .catch((err) => {
-      errorMsg.value = err?.message || '下载失败'
-    })
+  downloadFile('/files/download?path='+encodeURIComponent(entry.path),entry.name)
 }
 
 async function openTrash() {
@@ -381,8 +381,8 @@ onMounted(() => loadDir())
 
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2">
-          <button class="zm-btn zm-btn-primary !py-1.5 text-xs" @click="fileUploadInput?.click()">
-            <Upload class="h-3.5 w-3.5" /> 上传文件
+          <button class="zm-btn zm-btn-primary !py-1.5 text-xs" :disabled="uploadProgress !== null" @click="fileUploadInput?.click()">
+            <Upload class="h-3.5 w-3.5" /> {{ uploadProgress === null ? '上传文件' : '上传中 '+uploadProgress+'%' }}
           </button>
           <input ref="fileUploadInput" type="file" multiple class="hidden" @change="handleUpload" />
           <button class="zm-btn !py-1.5 text-xs" @click="createItem(false)">
