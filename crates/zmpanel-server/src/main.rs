@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 use zmpanel_core::{PanelConfig, RunMode};
 use zmpanel_server::{
-    acme, auth, cluster, cron_jobs, db::Database, monitor, panel_tls, routes, security,
+    acme, auth, cluster, cron_jobs, db::Database, monitor, panel_tls, routes, security, ssh_config,
     state::AppState, updater, vuln, websites,
 };
 
@@ -28,6 +28,12 @@ impl From<CliMode> for RunMode {
 
 #[derive(Debug, Subcommand)]
 enum AdminCmd {
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    RunSite { id: String },
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    StopSites,
     /// 查看当前面板安全入口、管理员用户名与 2FA 状态
     Info,
     /// 修改面板安全入口（传 random 随机生成，传 none 关闭入口）
@@ -43,7 +49,7 @@ enum AdminCmd {
     /// 重置主管理员密码（留空则自动生成强随机密码）
     ResetPassword {
         /// 指定新密码（至少 6 位）；不传则自动生成 14 位随机密码
-        #[arg(long)]
+        #[arg(long, env = "ZMPANEL_RESET_PASSWORD")]
         password: Option<String>,
     },
     /// 应急关闭主管理员 TOTP 2FA 二步验证
@@ -61,7 +67,11 @@ enum AdminCmd {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "zmpanel", version, about = "轻量、安全、无外联的现代化 Linux 运维面板")]
+#[command(
+    name = "zmpanel",
+    version,
+    about = "轻量、安全、无外联的现代化 Linux 运维面板"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<AdminCmd>,
@@ -79,7 +89,12 @@ struct Cli {
     port: u16,
 
     /// 数据与配置存储目录
-    #[arg(long, global = true, default_value = "./zmpanel-data", env = "ZMPANEL_DATA_DIR")]
+    #[arg(
+        long,
+        global = true,
+        default_value = "./zmpanel-data",
+        env = "ZMPANEL_DATA_DIR"
+    )]
     data_dir: PathBuf,
 
     /// 显式指定安全入口路径（留空则读取数据库或首次自动随机生成）
@@ -101,6 +116,11 @@ struct Cli {
     /// Agent 节点认证令牌（阶段 4 启用）
     #[arg(long, env = "ZMPANEL_NODE_TOKEN")]
     node_token: Option<String>,
+    #[arg(long)]
+    node_token_file: Option<std::path::PathBuf>,
+    /// 首次启动专用，成功初始化后删除数据目录中的一次性密码文件。
+    #[arg(long)]
+    bootstrap_password: bool,
 }
 
 fn main() -> Result<()> {
@@ -122,6 +142,7 @@ fn main() -> Result<()> {
 
     let db_path = cli.data_dir.join("zmpanel.db");
     let db = Database::open(&db_path)?;
+    acme::migrate_legacy_dns_credentials(&db);
 
     // Build a bounded Tokio runtime tailored for low-RAM NAT VPS (even on 32/64-core container hosts):
     // - Agent mode uses a single current-thread reactor + small blocking pool, avoiding per-core
@@ -150,9 +171,21 @@ fn spawn_node_services(state: &AppState) {
     cron_jobs::spawn_cron_scheduler(state.clone());
     websites::spawn_website_supervisor(state.clone());
     acme::spawn_acme_renewer(state.clone());
+    ssh_config::resume_pending(state);
 }
 
-async fn async_main(cli: Cli, run_mode: RunMode, db: Database) -> Result<()> {
+async fn async_main(mut cli: Cli, run_mode: RunMode, db: Database) -> Result<()> {
+    if let Some(path) = &cli.node_token_file {
+        cli.node_token = Some(std::fs::read_to_string(path)?.trim().to_string());
+    }
+    let path = cli.data_dir.join(".bootstrap-password");
+    if cli.bootstrap_password && path.try_exists()? {
+        cli.admin_pass = Some(
+            std::fs::read_to_string(&path)?
+                .trim_end_matches(['\n', '\r'])
+                .to_string(),
+        );
+    }
     if run_mode == RunMode::Agent {
         let config = PanelConfig {
             mode: RunMode::Agent,
@@ -167,9 +200,18 @@ async fn async_main(cli: Cli, run_mode: RunMode, db: Database) -> Result<()> {
             lock_minutes: 15,
         };
         println!("============================================================");
-        println!("  zmpanel Agent v{} 启动（极简无前端模式，主动反向连接 Master，支持全功能安全透传）", env!("CARGO_PKG_VERSION"));
+        println!(
+            "  zmpanel Agent v{} 启动（极简无前端模式，主动反向连接 Master，支持全功能安全透传）",
+            env!("CARGO_PKG_VERSION")
+        );
         println!("  数据目录 : {}", cli.data_dir.display());
-        println!("  主控地址 : {}", config.master_url.as_deref().unwrap_or("(未配置 --master-url)"));
+        println!(
+            "  主控地址 : {}",
+            config
+                .master_url
+                .as_deref()
+                .unwrap_or("(未配置 --master-url)")
+        );
         println!("============================================================");
         let state = AppState::new(config, db);
         spawn_node_services(&state);
@@ -198,13 +240,19 @@ async fn async_main(cli: Cli, run_mode: RunMode, db: Database) -> Result<()> {
     // Bootstrap default admin account on first launch
     let mut initial_password_notice: Option<(String, String)> = None;
     if db.user_count()? == 0 {
+        let generated = cli.admin_pass.as_ref().is_none_or(|p| p.trim().is_empty());
         let raw_pass = cli
             .admin_pass
             .filter(|p| !p.trim().is_empty())
             .unwrap_or_else(|| auth::generate_alnum(14));
         let hash = auth::hash_password(&raw_pass)?;
         db.create_user(&cli.admin_user, &hash)?;
-        initial_password_notice = Some((cli.admin_user.clone(), raw_pass));
+        if generated {
+            initial_password_notice = Some((cli.admin_user.clone(), raw_pass));
+        }
+    }
+    if cli.bootstrap_password && path.try_exists()? {
+        std::fs::remove_file(path)?;
     }
 
     let config = PanelConfig {
@@ -239,8 +287,15 @@ async fn async_main(cli: Cli, run_mode: RunMode, db: Database) -> Result<()> {
         &cli.host
     };
     println!("============================================================");
-    println!("  zmpanel v{} 已启动 ({:?})", env!("CARGO_PKG_VERSION"), cli.mode);
-    println!("  访问地址 : {}://{}:{}{}", scheme, display_host, cli.port, security_entry);
+    println!(
+        "  zmpanel v{} 已启动 ({:?})",
+        env!("CARGO_PKG_VERSION"),
+        cli.mode
+    );
+    println!(
+        "  访问地址 : {}://{}:{}{}",
+        scheme, display_host, cli.port, security_entry
+    );
     println!(
         "  传输安全 : {}",
         if tls_active {
@@ -254,7 +309,10 @@ async fn async_main(cli: Cli, run_mode: RunMode, db: Database) -> Result<()> {
         }
     );
     if !tls_cfg.bind_domain.is_empty() {
-        println!("  绑定域名 : {}（非该域名访问将返回伪装 404）", tls_cfg.bind_domain);
+        println!(
+            "  绑定域名 : {}（非该域名访问将返回伪装 404）",
+            tls_cfg.bind_domain
+        );
     }
     println!("  数据目录 : {}", cli.data_dir.display());
     if let Some((user, pass)) = initial_password_notice {
@@ -282,23 +340,42 @@ fn run_admin_command(data_dir: &std::path::Path, cmd: AdminCmd) -> Result<()> {
     let db = Database::open(&db_path)?;
 
     match cmd {
+        #[cfg(target_os = "linux")]
+        AdminCmd::StopSites => {
+            let supervisor = websites::ProcessSupervisor::new();
+            for site in db.list_websites()? {
+                supervisor.stop_site(&site.id)?;
+            }
+        }
+        #[cfg(target_os = "linux")]
+        AdminCmd::RunSite { id } => {
+            let site = db
+                .get_website(&id)?
+                .ok_or_else(|| anyhow::anyhow!("网站不存在"))?;
+            drop(db);
+            websites::exec_site(&site, data_dir)?;
+        }
         AdminCmd::Info => {
-            let entry = db
-                .get_setting("security_entry")?
-                .unwrap_or_default();
+            let entry = db.get_setting("security_entry")?.unwrap_or_default();
             let gh_proxy = updater::load_proxy_config(&db).github_proxy_prefix;
             let tls_cfg = panel_tls::load_tls_config(&db);
             let admin = db.find_primary_admin()?;
             println!("VERSION={}", env!("CARGO_PKG_VERSION"));
             println!("ENTRY={}", entry);
             println!("GH_PROXY={}", gh_proxy);
-            println!("HTTPS_ENABLED={}", if tls_cfg.enabled { "true" } else { "false" });
+            println!(
+                "HTTPS_ENABLED={}",
+                if tls_cfg.enabled { "true" } else { "false" }
+            );
             println!("TLS_MODE={}", tls_cfg.mode);
             println!("BIND_DOMAIN={}", tls_cfg.bind_domain);
             match admin {
                 Some(u) => {
                     println!("USERNAME={}", u.username);
-                    println!("TOTP_ENABLED={}", if u.totp_enabled { "true" } else { "false" });
+                    println!(
+                        "TOTP_ENABLED={}",
+                        if u.totp_enabled { "true" } else { "false" }
+                    );
                 }
                 None => {
                     println!("USERNAME=(未初始化)");
@@ -308,19 +385,26 @@ fn run_admin_command(data_dir: &std::path::Path, cmd: AdminCmd) -> Result<()> {
         }
         AdminCmd::SetEntry { entry } => {
             let trimmed = entry.trim();
-            let normalized = if trimmed.eq_ignore_ascii_case("none") || trimmed == "/" || trimmed.is_empty() {
-                String::new()
-            } else if trimmed.eq_ignore_ascii_case("random") {
-                format!("/zm_{}", auth::generate_alnum(8))
-            } else {
-                let clean = trimmed.trim_matches('/');
-                if clean.contains('/') || clean.contains(' ') || clean.contains("..") {
-                    bail!("安全入口仅支持单级路径（不含空格或斜杠），例如 my_panel");
-                }
-                format!("/{}", clean)
-            };
+            let normalized =
+                if trimmed.eq_ignore_ascii_case("none") || trimmed == "/" || trimmed.is_empty() {
+                    String::new()
+                } else if trimmed.eq_ignore_ascii_case("random") {
+                    format!("/zm_{}", auth::generate_alnum(8))
+                } else {
+                    let clean = trimmed.trim_matches('/');
+                    if clean.contains('/') || clean.contains(' ') || clean.contains("..") {
+                        bail!("安全入口仅支持单级路径（不含空格或斜杠），例如 my_panel");
+                    }
+                    format!("/{}", clean)
+                };
             db.set_setting("security_entry", &normalized)?;
-            let _ = db.write_audit("cli", "127.0.0.1", "cli.set_entry", "security_entry", &normalized);
+            let _ = db.write_audit(
+                "cli",
+                "127.0.0.1",
+                "cli.set_entry",
+                "security_entry",
+                &normalized,
+            );
             if normalized.is_empty() {
                 println!("已关闭安全入口限制（直接访问根路径 / 即可进入面板）");
             } else {
@@ -329,8 +413,11 @@ fn run_admin_command(data_dir: &std::path::Path, cmd: AdminCmd) -> Result<()> {
         }
         AdminCmd::SetUsername { username } => {
             let clean = username.trim();
-            if clean.len() < 3 || clean.len() > 32
-                || !clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            if clean.len() < 3
+                || clean.len() > 32
+                || !clean
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
             {
                 bail!("用户名需为 3~32 位字母、数字、下划线或连字符");
             }
@@ -339,10 +426,17 @@ fn run_admin_command(data_dir: &std::path::Path, cmd: AdminCmd) -> Result<()> {
             };
             db.update_username(admin.id, clean)?;
             db.delete_user_sessions(admin.id)?;
-            let _ = db.write_audit("cli", "127.0.0.1", "cli.set_username", clean, "通过命令行修改管理员用户名");
+            let _ = db.write_audit(
+                "cli",
+                "127.0.0.1",
+                "cli.set_username",
+                clean,
+                "通过命令行修改管理员用户名",
+            );
             println!("管理员用户名已修改为: {}（已清理旧登录会话）", clean);
         }
         AdminCmd::ResetPassword { password } => {
+            let generated = password.is_none();
             let new_pass = match password {
                 Some(p) => {
                     let t = p.trim().to_string();
@@ -359,9 +453,17 @@ fn run_admin_command(data_dir: &std::path::Path, cmd: AdminCmd) -> Result<()> {
             let hash = auth::hash_password(&new_pass)?;
             db.update_user_password(admin.id, &hash)?;
             db.delete_user_sessions(admin.id)?;
-            let _ = db.write_audit("cli", "127.0.0.1", "cli.reset_password", &admin.username, "通过命令行重置管理员密码");
+            let _ = db.write_audit(
+                "cli",
+                "127.0.0.1",
+                "cli.reset_password",
+                &admin.username,
+                "通过命令行重置管理员密码",
+            );
             println!("管理员 [{}] 密码已重置！", admin.username);
-            println!("新密码: {}", new_pass);
+            if generated {
+                println!("新密码: {}", new_pass);
+            }
         }
         AdminCmd::Disable2fa => {
             let Some(admin) = db.find_primary_admin()? else {
@@ -369,8 +471,17 @@ fn run_admin_command(data_dir: &std::path::Path, cmd: AdminCmd) -> Result<()> {
             };
             db.update_user_totp(admin.id, None, false)?;
             db.delete_user_sessions(admin.id)?;
-            let _ = db.write_audit("cli", "127.0.0.1", "cli.disable_2fa", &admin.username, "通过命令行关闭 2FA");
-            println!("已关闭管理员 [{}] 的 2FA 二步验证（已清理旧登录会话）", admin.username);
+            let _ = db.write_audit(
+                "cli",
+                "127.0.0.1",
+                "cli.disable_2fa",
+                &admin.username,
+                "通过命令行关闭 2FA",
+            );
+            println!(
+                "已关闭管理员 [{}] 的 2FA 二步验证（已清理旧登录会话）",
+                admin.username
+            );
         }
         AdminCmd::SetProxy { prefix } => {
             let trimmed = prefix.trim();
@@ -385,8 +496,8 @@ fn run_admin_command(data_dir: &std::path::Path, cmd: AdminCmd) -> Result<()> {
             };
             let mut cur = updater::load_proxy_config(&db);
             cur.github_proxy_prefix = pfx;
-            let saved = updater::save_proxy_config(&db, cur)
-                .map_err(|e| anyhow::anyhow!("{}", e))?;
+            let saved =
+                updater::save_proxy_config(&db, cur).map_err(|e| anyhow::anyhow!("{}", e))?;
             let _ = db.write_audit(
                 "cli",
                 "127.0.0.1",
@@ -405,8 +516,7 @@ fn run_admin_command(data_dir: &std::path::Path, cmd: AdminCmd) -> Result<()> {
             }
         }
         AdminCmd::DisableSsl => {
-            let _ = panel_tls::disable_tls_in_db(&db)
-                .map_err(|e| anyhow::anyhow!("{}", e))?;
+            let _ = panel_tls::disable_tls_in_db(&db).map_err(|e| anyhow::anyhow!("{}", e))?;
             let _ = db.write_audit(
                 "cli",
                 "127.0.0.1",

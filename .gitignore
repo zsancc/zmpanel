@@ -11,6 +11,8 @@
 /zmpanel-data
 /dist-release
 /.multi-cli
+# Local work notes may contain details of unpublished investigations.
+/docs/worklog.md
 *.db
 *.db-shm
 *.db-wal

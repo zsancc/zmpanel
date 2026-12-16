@@ -85,7 +85,16 @@ $env:NO_PROXY="*"
 - 备份优先用清单明确的文件类型，仅旧包推断。面板快照六类配置在同一事务中恢复，文件系统操作不在事务内。官方更新清单和校验值独立走 GitHub HTTPS，镜像仅加速二进制，受限节点拒绝降级及同版本重装。尚未配置发行签名密钥。
 - 验证环境为 Windows 与 WSL Ubuntu 22.04。Linux 防火墙测试使用 `unshare -n` 隔离网络，WSL 复用 `CARGO_TARGET_DIR=/tmp/zmpanel-wsl-target`。尚未在生产节点、Alpine 或 ARM 上实测。
 
+## 6.1 v0.2.3（2026-12-16）
+- 发布前核查源码、前端产物与双架构二进制。已发布的历史附件独立管理，删除前需单独确认。不要把真实地址或账户写入备忘。
+- 证书相关实现见 acme.rs、dns_probe.rs、dns_providers.rs、httpc.rs 和 web/src/components/ssl。支持多 CA、EAB、手动 TXT、多服务商账号、建站关联及后台续期。手动 TXT 只能到期提醒。真实公网 CA 和服务商尚未实测。
+- SSH 加固与 180 秒确认回滚见 ssh_config.rs。端口优先使用活动 ssh.socket 监听值，其次取 sshd -T 的 ListenAddress 和 Port。Cron 脚本 15 分钟、双流各 32 KiB、并发上限 4。备份按任务 ID 轮转，旧包不推断归属，跳过链接。回收过期会话、90 天前审计，10 MiB 日志保留上一份。
+- 已接入告警、UTC 账单日、Docker 官方源及 Compose 导入和编辑、uv 官方校验、上传进度和原子替换、原生下载。耗时接口支持 Prefer: respond-async，状态按用户和节点隔离。安装与 CLI 改从受限文件加载凭据，可选 --systemd-sites 跨面板重启保留网站进程。WSL 无 systemd，仅模拟管理器实测。
+- 发布使用 main 和 v0.2.3 标签，需核验 GitHub Actions、latest、两个架构和 SHA256。开发验证记录见本地 docs/worklog.md，不随发布上传。尚需真实 Linux 发行版验证 SSH、systemd、Docker 安装、ACME 和通知通道。
+
 ## 7. 踩过的坑与注意事项
+- 本地 Windows 走 Vite 的 emptyOutDir 时，Node 的递归删除可能返回成功但留下旧文件。web/vite.config.ts 在写入后核对本次清单，仅清理默认输出目录内残留的带哈希 JS/CSS，其他陌生文件会阻止构建。发布前先构建前端，再构建 Rust，防止 rust-embed 把旧页面一起打包。
+- 沙箱内 `git push` 读不到凭据（sh.exe NtCreateDirectoryObject 0xC0000022），推送需用 mcli `run_outside_sandbox`。GitHub 一次推送超过 3 个标签不触发 workflow。
 - Windows 沙箱下 `wsl` 会返回 `Wsl/E_ACCESSDENIED`；Rust 工具链位于 `D:\Rust\rustup` 与 `D:\Rust\cargo\bin`（只读），`CARGO_HOME` 必须指向可写目录 `E:\multi-cli-data\home\cargo`；Cargo 拉取 crates.io 需设 `NO_PROXY="*"` 绕过失效的本地 `127.0.0.1` 代理；前端构建可用 `npm --prefix web run build`。
 - `web/.npmrc` 配置了 `node-linker=hoisted`，避免 Windows 沙箱下 pnpm 符号链接导致 Vite 找不到嵌套依赖（如 `picomatch`）。
 - 前端路由使用 `createWebHashHistory()`，与后端动态修改安全入口完全兼容，无需重启服务。

@@ -36,10 +36,14 @@ curl -fsSL https://raw.githubusercontent.com/zsancc/zmpanel/main/scripts/install
 ```bash
 curl -fsSL https://raw.githubusercontent.com/zsancc/zmpanel/main/scripts/install.sh | sudo bash -s -- \
   --mode agent \
-  --master-url "wss://你的主控域名/安全入口/api/agent/ws" \
+  --master-url "wss://example.com/entry/api/agent/ws" \
   --node-id "node_xxxxxxxx" \
-  --node-token "生成的节点令牌"
+  --prompt-node-token
 ```
+
+安装提示时再粘贴节点令牌。节点令牌保存在权限为 0600 的配置文件中，不传给守护进程命令行。指定初始密码可用 `--prompt-admin-pass`。
+
+使用 systemd 的主机可以在安装时追加 `--systemd-sites`。此选项让动态网站使用独立的临时服务。重启面板后会重新接管仍在运行的站点。默认继续使用面板内置进程守护。切换托管方式时首次重启仍可能中断站点。
 
 ### 4. 国内服务器加速 / 离线二进制 / 源码编译安装
 ```bash
@@ -54,6 +58,22 @@ curl -fsSL https://raw.githubusercontent.com/zsancc/zmpanel/main/scripts/install
 ```
 
 ---
+
+## 证书与建站
+
+在「SSL 证书」中独立申请，或在「网站管理 → 添加站点 → SSL 证书」选择「申请新证书」。网站先保存，签发成功后再绑定。自定义 Nginx 配置由用户管理，需要自行配置证书路径或先恢复自动配置。
+
+- 无 DNS 接口权限时选「DNS 验证 → 手动添加 TXT 记录」。按提示填写主机记录和值，检测生效后提交。根域名与泛域名可能需要同名的两条记录，两条都要保留至签发完成。手动验证仅支持到期提醒。
+- 自动验证可在「DNS API 账号」按字段填写 Cloudflare、腾讯云、DNSPod 或阿里云凭据。包含面板数据库的备份也包含这些凭据，请妥善保管。
+- ZeroSSL 可用邮箱自动获取 EAB。Google Trust Services 需要填写 EAB。使用其他 CA 时选择自定义 HTTPS 目录并按需填写 EAB。
+- HTTP 验证需要公网可达的 80 端口，不支持泛域名。签发、续期、DNS 检测和已启用的通知会访问相应外部服务。
+
+## 运行约定
+
+- 定时脚本上限 15 分钟，标准输出和错误各保留前 32 KiB。同一任务不重叠。自定义备份目录跳过符号链接和备份仓库。只有明确归属该任务 ID 的备份才参与轮转。
+- 系统设置的告警通知区域可设流量重置日（UTC，短月取月底）与收发合计阈值。修改日期切换独立统计周期。
+- 审计日志保留 90 天。每 5 分钟检查站点、Nginx 和 ACME 日志，达到 10 MiB 时保留上一份副本并截断当前文件。复制和截断之间写入的少量日志可能丢失。
+- SSH 风险改动后保留现有连接，另开会话验证再确认。自动回滚依赖面板运行，重启后会重新检查待确认记录。
 
 ## 面板命令行管理（`zmpanel`，类似宝塔 `bt`）
 

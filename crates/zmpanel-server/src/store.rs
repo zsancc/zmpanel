@@ -321,10 +321,14 @@ pub fn install_native_app_with_proxy(
             };
             if let Some(svc) = svc_name {
                 if os == "alpine" {
-                    let _ = Command::new("rc-update").args(["add", svc, "default"]).output();
+                    let _ = Command::new("rc-update")
+                        .args(["add", svc, "default"])
+                        .output();
                     let _ = Command::new("rc-service").args([svc, "start"]).output();
                 } else {
-                    let _ = Command::new("systemctl").args(["enable", "--now", svc]).output();
+                    let _ = Command::new("systemctl")
+                        .args(["enable", "--now", svc])
+                        .output();
                 }
             }
             Ok(combined)
@@ -353,11 +357,21 @@ fn install_uv_linux(proxy: &DownloadProxyConfig) -> Result<String, AppError> {
         "https://github.com/astral-sh/uv/releases/latest/download/uv-{}.tar.gz",
         arch_triple
     );
-    let tmp_tar = std::env::temp_dir().join("zmpanel-uv-install.tar.gz");
-    let _ = fs::remove_file(&tmp_tar);
-
-    let effective_url = crate::updater::curl_download_to_file(&url, &tmp_tar, proxy, 180)?;
-    let _ = effective_url;
+    let io = |e: std::io::Error| AppError::Internal(e.to_string());
+    let dest_dir = PathBuf::from("/usr/local/bin");
+    fs::create_dir_all(&dest_dir).map_err(io)?;
+    let stage = tempfile::tempdir_in(&dest_dir).map_err(io)?;
+    let tmp_tar = stage.path().join("uv.tar.gz");
+    let digest = crate::updater::official_https_bytes(&format!("{url}.sha256"), proxy)?;
+    let digest = std::str::from_utf8(&digest)
+        .ok()
+        .and_then(|s| s.split_whitespace().next())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| AppError::BadRequest("官方 uv 校验文件格式错误".into()))?;
+    crate::updater::curl_download_to_file(&url, &tmp_tar, proxy, 180)?;
+    if !crate::updater::sha256_file(&tmp_tar)?.eq_ignore_ascii_case(digest) {
+        return Err(AppError::BadRequest("uv SHA256 校验失败，未安装".into()));
+    }
 
     let file = fs::File::open(&tmp_tar)
         .map_err(|e| AppError::Internal(format!("打开下载包失败: {}", e)))?;
@@ -373,22 +387,27 @@ fn install_uv_linux(proxy: &DownloadProxyConfig) -> Result<String, AppError> {
             .map_err(|e| AppError::Internal(e.to_string()))?
             .into_owned();
         let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if fname == "uv" || fname == "uvx" {
-            let dest = PathBuf::from("/usr/local/bin").join(fname);
+        if entry.header().entry_type().is_file() && matches!(fname, "uv" | "uvx") {
+            let dest = stage.path().join(fname);
             let mut out = fs::File::create(&dest).map_err(|e| {
-                AppError::Forbidden(format!("写入 {} 失败（需 root 权限）: {}", dest.display(), e))
+                AppError::Forbidden(format!(
+                    "写入 {} 失败（需 root 权限）: {}",
+                    dest.display(),
+                    e
+                ))
             })?;
             std::io::copy(&mut entry, &mut out)
                 .map_err(|e| AppError::Internal(format!("解压 {} 失败: {}", fname, e)))?;
             fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))
                 .map_err(|e| AppError::Internal(e.to_string()))?;
-            installed_bins.push(dest.to_string_lossy().to_string());
+            installed_bins.push(fname.to_owned());
         }
     }
-    let _ = fs::remove_file(&tmp_tar);
-
-    if installed_bins.is_empty() {
-        return Err(AppError::Internal("未在压缩包中找到 uv 可执行文件".to_string()));
+    if !stage.path().join("uv").is_file() {
+        return Err(AppError::Internal("官方压缩包缺少 uv".into()));
+    }
+    for name in &installed_bins {
+        fs::rename(stage.path().join(name), dest_dir.join(name)).map_err(io)?;
     }
     let (_, ver) = probe_binary("uv", &["--version".to_string()]);
     Ok(format!(
@@ -440,7 +459,10 @@ fn strip_nginx_comment(line: &str) -> &str {
             b'\'' if !in_double => in_single = !in_single,
             b'"' if !in_single => in_double = !in_double,
             b'#' if !in_single && !in_double => {
-                if i == 0 || bytes[i - 1].is_ascii_whitespace() || matches!(bytes[i - 1], b';' | b'{' | b'}') {
+                if i == 0
+                    || bytes[i - 1].is_ascii_whitespace()
+                    || matches!(bytes[i - 1], b';' | b'{' | b'}')
+                {
                     return &line[..i];
                 }
             }
@@ -456,7 +478,10 @@ fn strip_nginx_comment(line: &str) -> &str {
 /// - Neutralizes hardcoded `http`-level `client_max_body_size` (e.g. Alpine's default `client_max_body_size 1m;`)
 ///   so `http_security.conf` never triggers `"client_max_body_size" directive is duplicate`.
 /// - Injects `include <preferred_dropin>/*.conf;` into `http {}` if neither `conf.d` nor `http.d` is included.
-pub fn analyze_and_prepare_nginx_conf(raw: &str, preferred_fallback_dropin: &str) -> NginxMainConfAnalysis {
+pub fn analyze_and_prepare_nginx_conf(
+    raw: &str,
+    preferred_fallback_dropin: &str,
+) -> NginxMainConfAnalysis {
     let mut top_http_directives = HashSet::new();
     let mut includes_conf_d = false;
     let mut includes_http_d = false;
@@ -729,7 +754,10 @@ pub fn render_nginx_security_conf(cfg: &NginxSecurityConfig) -> String {
     )
 }
 
-pub fn write_nginx_security_conf(nginx_dir: &Path, cfg: &NginxSecurityConfig) -> Result<PathBuf, AppError> {
+pub fn write_nginx_security_conf(
+    nginx_dir: &Path,
+    cfg: &NginxSecurityConfig,
+) -> Result<PathBuf, AppError> {
     fs::create_dir_all(nginx_dir.join("sites"))
         .map_err(|e| AppError::Internal(format!("创建 Nginx 配置目录失败: {}", e)))?;
     // Normalize /etc/nginx/nginx.conf first on Linux so conflicting hardcoded client_max_body_size
@@ -791,12 +819,16 @@ pub fn nginx_control(action: &str, nginx_dir: Option<&Path>) -> Result<String, A
         "reload" => vec!["-s", "reload"],
         "stop" => vec!["-s", "quit"],
         "start" => vec![],
-        _ => return Err(AppError::BadRequest(format!("不支持的 Nginx 操作: {}", action))),
+        _ => {
+            return Err(AppError::BadRequest(format!(
+                "不支持的 Nginx 操作: {}",
+                action
+            )));
+        }
     };
-    let out = Command::new("nginx")
-        .args(&args)
-        .output()
-        .map_err(|e| AppError::BadRequest(format!("无法执行 nginx（请确认已安装 Nginx）: {}", e)))?;
+    let out = Command::new("nginx").args(&args).output().map_err(|e| {
+        AppError::BadRequest(format!("无法执行 nginx（请确认已安装 Nginx）: {}", e))
+    })?;
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
@@ -811,7 +843,10 @@ pub fn nginx_control(action: &str, nginx_dir: Option<&Path>) -> Result<String, A
             combined
         })
     } else {
-        Err(AppError::BadRequest(format!("Nginx 执行失败:\n{}", combined)))
+        Err(AppError::BadRequest(format!(
+            "Nginx 执行失败:\n{}",
+            combined
+        )))
     }
 }
 
@@ -833,8 +868,14 @@ pub fn uv_status() -> (bool, String, String) {
 
 pub fn uv_install_python(version: &str) -> Result<String, AppError> {
     let clean = version.trim();
-    if clean.is_empty() || !clean.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')) {
-        return Err(AppError::BadRequest("无效的 Python 版本号（例如 3.12 或 3.13）".to_string()));
+    if clean.is_empty()
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    {
+        return Err(AppError::BadRequest(
+            "无效的 Python 版本号（例如 3.12 或 3.13）".to_string(),
+        ));
     }
     let uv_bin = find_uv_bin();
     let out = Command::new(&uv_bin)
@@ -851,7 +892,10 @@ pub fn uv_install_python(version: &str) -> Result<String, AppError> {
     if out.status.success() {
         Ok(combined)
     } else {
-        Err(AppError::BadRequest(format!("安装 Python {} 失败:\n{}", clean, combined)))
+        Err(AppError::BadRequest(format!(
+            "安装 Python {} 失败:\n{}",
+            clean, combined
+        )))
     }
 }
 
@@ -881,11 +925,18 @@ pub fn uv_create_venv(path_raw: &str, python_version: &str) -> Result<String, Ap
     if out.status.success() {
         Ok(files::normalize_display_path(&target))
     } else {
-        Err(AppError::BadRequest(format!("创建虚拟环境失败:\n{}", combined)))
+        Err(AppError::BadRequest(format!(
+            "创建虚拟环境失败:\n{}",
+            combined
+        )))
     }
 }
 
-pub fn uv_pip_install(venv_path: &str, packages: &[String], index_url: Option<&str>) -> Result<String, AppError> {
+pub fn uv_pip_install(
+    venv_path: &str,
+    packages: &[String],
+    index_url: Option<&str>,
+) -> Result<String, AppError> {
     if packages.is_empty() {
         return Err(AppError::BadRequest("请输入至少一个包名".to_string()));
     }
@@ -929,7 +980,10 @@ pub fn uv_pip_install(venv_path: &str, packages: &[String], index_url: Option<&s
     if out.status.success() {
         Ok(combined)
     } else {
-        Err(AppError::BadRequest(format!("安装依赖包失败:\n{}", combined)))
+        Err(AppError::BadRequest(format!(
+            "安装依赖包失败:\n{}",
+            combined
+        )))
     }
 }
 
@@ -1048,13 +1102,17 @@ pub fn render_mongo_compose(cfg: &MongoServiceConfig) -> String {
     )
 }
 
-pub fn write_service_file(store_dir: &Path, sub: &str, filename: &str, content: &str) -> Result<PathBuf, AppError> {
+pub fn write_service_file(
+    store_dir: &Path,
+    sub: &str,
+    filename: &str,
+    content: &str,
+) -> Result<PathBuf, AppError> {
     let dir = store_dir.join(sub);
     fs::create_dir_all(&dir)
         .map_err(|e| AppError::Internal(format!("创建服务配置目录失败: {}", e)))?;
     let p = dir.join(filename);
-    fs::write(&p, content)
-        .map_err(|e| AppError::Forbidden(format!("写入服务配置失败: {}", e)))?;
+    fs::write(&p, content).map_err(|e| AppError::Forbidden(format!("写入服务配置失败: {}", e)))?;
     Ok(p)
 }
 
@@ -1079,7 +1137,10 @@ http {
 }
 ";
         let plan = analyze_and_prepare_nginx_conf(debian13_conf, "/etc/nginx/conf.d");
-        assert!(!plan.modified, "Debian 13 default nginx.conf should not be modified");
+        assert!(
+            !plan.modified,
+            "Debian 13 default nginx.conf should not be modified"
+        );
         assert!(plan.includes_conf_d);
         assert!(!plan.includes_http_d);
         assert!(plan.top_http_directives.contains("server_tokens"));
@@ -1141,11 +1202,17 @@ http {
         let plan = analyze_and_prepare_nginx_conf(custom_conf, "/etc/nginx/conf.d");
         assert!(plan.modified);
         assert!(plan.includes_conf_d);
-        assert!(plan.normalized_content.contains("include /etc/nginx/conf.d/*.conf;"));
+        assert!(
+            plan.normalized_content
+                .contains("include /etc/nginx/conf.d/*.conf;")
+        );
         // Nested server-block directives must NOT suppress global http_security.conf directives!
         assert!(!plan.top_http_directives.contains("server_tokens"));
         assert!(!plan.top_http_directives.contains("client_max_body_size"));
         // And nested server-block client_max_body_size 100m must remain untouched!
-        assert!(plan.normalized_content.contains("        client_max_body_size 100m;"));
+        assert!(
+            plan.normalized_content
+                .contains("        client_max_body_size 100m;")
+        );
     }
 }

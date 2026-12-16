@@ -1,13 +1,14 @@
 use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 use zmpanel_core::{
     AuditLogItem, BackupItem, ClusterJobRecord, ClusterJobResult, ClusterNodeRecord,
-    CommandSnippet, CronJobItem, CronRunRecord, DockerProject, FirewallRule, MasterBackupRecord,
-    MetricPoint, PythonVenvItem, SecurityBanItem, SecurityEventItem, SecurityWhitelistItem,
-    SslCertificate, TrashItem, WebsiteKind, WebsiteRecord,
+    CommandSnippet, CronJobItem, CronRunRecord, DnsAccount, DockerProject, FirewallRule,
+    MasterBackupRecord, MetricPoint, PythonVenvItem, SecurityBanItem, SecurityEventItem,
+    SecurityWhitelistItem, SslCertificate, TrashItem, WebsiteKind, WebsiteRecord,
 };
 
 pub struct Database {
@@ -22,6 +23,7 @@ pub struct PanelDbImportStats {
     pub whitelist: usize,
     pub venvs: usize,
     pub settings: usize,
+    pub dns_accounts: usize,
 }
 
 impl PanelDbImportStats {
@@ -32,6 +34,7 @@ impl PanelDbImportStats {
             + self.whitelist
             + self.venvs
             + self.settings
+            + self.dns_accounts
     }
 }
 
@@ -231,6 +234,7 @@ impl Database {
             "store_redis_config",
             "store_postgres_config",
             "store_mongo_config",
+            "acme_settings",
         ];
         let mut stmt = src.prepare("SELECT key, value, updated_at FROM settings")?;
         let rows = stmt.query_map([], |r| {
@@ -252,6 +256,18 @@ impl Database {
                             params![row.0, row.1, row.2],
                         )?;
             stats.settings += 1;
+        }
+
+        // 7. DNS API 账号（v0.2.3 新增的表；更早版本的快照没有这张表，按版本差异跳过）
+        if table_exists(&src, "dns_accounts")? {
+            let mut stmt = src.prepare(
+                "SELECT id, name, provider, fields_json, created_at, updated_at FROM dns_accounts",
+            )?;
+            let rows = stmt.query_map([], map_dns_account_row)?;
+            for row in rows {
+                upsert_dns_account_tx(&dst, &row?)?;
+                stats.dns_accounts += 1;
+            }
         }
 
         dst.commit()?;
@@ -513,8 +529,34 @@ impl Database {
                 summary TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS dns_accounts (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                fields_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
             ",
         )?;
+
+        // 旧版本数据库缺少的列：按 PRAGMA table_info 判断后再加，迁移失败直接报错，不再静默吞掉
+        for (table, column, decl) in [
+            ("backups", "cron_job_id", "TEXT"),
+            ("websites", "desired_running", "INTEGER NOT NULL DEFAULT 1"),
+            ("websites", "client_max_body_mb", "INTEGER"),
+            ("cluster_nodes", "panel_url", "TEXT NOT NULL DEFAULT ''"),
+            (
+                "cluster_nodes",
+                "access_scope",
+                "TEXT NOT NULL DEFAULT 'full'",
+            ),
+            ("ssl_certs", "dns_account_id", "TEXT"),
+            ("ssl_certs", "acme_directory", "TEXT NOT NULL DEFAULT ''"),
+        ] {
+            add_column_if_missing(&conn, table, column, decl)?;
+        }
 
         // Seed helpful default terminal snippets if table is empty
         let count: i64 =
@@ -594,6 +636,12 @@ impl Database {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
             params![key, value, now],
         )?;
+        Ok(())
+    }
+
+    pub fn delete_setting(&self, key: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        conn.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
         Ok(())
     }
 
@@ -1021,7 +1069,6 @@ impl Database {
     // ---------- Websites CRUD ----------
 
     pub fn list_websites(&self) -> rusqlite::Result<Vec<WebsiteRecord>> {
-        let _ = self.ensure_websites_extra_cols();
         let conn = self.conn.lock().expect("db lock poisoned");
         let mut stmt = conn.prepare(
             "SELECT id, name, kind, domains_json, listen_port, root_dir, start_cmd, env_vars,
@@ -1037,7 +1084,6 @@ impl Database {
     }
 
     pub fn get_website(&self, id: &str) -> rusqlite::Result<Option<WebsiteRecord>> {
-        let _ = self.ensure_websites_extra_cols();
         let conn = self.conn.lock().expect("db lock poisoned");
         conn.query_row(
             "SELECT id, name, kind, domains_json, listen_port, root_dir, start_cmd, env_vars,
@@ -1051,33 +1097,11 @@ impl Database {
         .optional()
     }
 
-    fn ensure_websites_extra_cols(&self) -> rusqlite::Result<()> {
-        let conn = self.conn.lock().expect("db lock poisoned");
-        let _ = conn.execute(
-            "ALTER TABLE websites ADD COLUMN desired_running INTEGER NOT NULL DEFAULT 1",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE websites ADD COLUMN client_max_body_mb INTEGER",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE cluster_nodes ADD COLUMN panel_url TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-        let _ = conn.execute(
-            "ALTER TABLE cluster_nodes ADD COLUMN access_scope TEXT NOT NULL DEFAULT 'full'",
-            [],
-        );
-        Ok(())
-    }
-
     pub fn set_website_desired_running(
         &self,
         id: &str,
         desired_running: bool,
     ) -> rusqlite::Result<()> {
-        let _ = self.ensure_websites_extra_cols();
         let conn = self.conn.lock().expect("db lock poisoned");
         conn.execute(
             "UPDATE websites SET desired_running = ?1 WHERE id = ?2",
@@ -1087,7 +1111,6 @@ impl Database {
     }
 
     pub fn upsert_website(&self, site: &WebsiteRecord) -> rusqlite::Result<()> {
-        let _ = self.ensure_websites_extra_cols();
         let conn = self.conn.lock().expect("db lock poisoned");
         let domains_json =
             serde_json::to_string(&site.domains).unwrap_or_else(|_| "[]".to_string());
@@ -1234,12 +1257,10 @@ impl Database {
 
     pub fn list_ssl_certs(&self) -> rusqlite::Result<Vec<SslCertificate>> {
         let conn = self.conn.lock().expect("db lock poisoned");
-        let mut stmt = conn.prepare(
-            "SELECT id, name, domains_json, issuer, provider, challenge_type, dns_provider,
-                    auto_renew, renew_hook, not_before, not_after, cert_path, key_path,
-                    last_renew_status, created_at, updated_at
-             FROM ssl_certs ORDER BY not_after ASC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {} FROM ssl_certs ORDER BY not_after ASC",
+            SSL_COLUMNS
+        ))?;
         let rows = stmt
             .query_map([], map_ssl_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1249,41 +1270,23 @@ impl Database {
     pub fn get_ssl_cert(&self, id: &str) -> rusqlite::Result<Option<SslCertificate>> {
         let conn = self.conn.lock().expect("db lock poisoned");
         conn.query_row(
-            "SELECT id, name, domains_json, issuer, provider, challenge_type, dns_provider,
-                    auto_renew, renew_hook, not_before, not_after, cert_path, key_path,
-                    last_renew_status, created_at, updated_at
-             FROM ssl_certs WHERE id = ?1",
+            &format!("SELECT {} FROM ssl_certs WHERE id = ?1", SSL_COLUMNS),
             params![id],
             map_ssl_row,
         )
         .optional()
     }
 
-    pub fn get_ssl_cert_credentials(&self, id: &str) -> rusqlite::Result<Option<String>> {
-        let conn = self.conn.lock().expect("db lock poisoned");
-        conn.query_row(
-            "SELECT dns_credentials_json FROM ssl_certs WHERE id = ?1",
-            params![id],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .optional()
-        .map(|opt| opt.flatten())
-    }
-
-    pub fn upsert_ssl_cert(
-        &self,
-        cert: &SslCertificate,
-        dns_credentials_json: Option<&str>,
-    ) -> rusqlite::Result<()> {
+    pub fn upsert_ssl_cert(&self, cert: &SslCertificate) -> rusqlite::Result<()> {
         let conn = self.conn.lock().expect("db lock poisoned");
         let domains_json =
             serde_json::to_string(&cert.domains).unwrap_or_else(|_| "[]".to_string());
         conn.execute(
             "INSERT INTO ssl_certs (
                 id, name, domains_json, issuer, provider, challenge_type, dns_provider,
-                dns_credentials_json, auto_renew, renew_hook, not_before, not_after,
-                cert_path, key_path, last_renew_status, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                auto_renew, renew_hook, not_before, not_after, cert_path, key_path,
+                last_renew_status, created_at, updated_at, dns_account_id, acme_directory
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 domains_json = excluded.domains_json,
@@ -1291,7 +1294,6 @@ impl Database {
                 provider = excluded.provider,
                 challenge_type = excluded.challenge_type,
                 dns_provider = excluded.dns_provider,
-                dns_credentials_json = COALESCE(excluded.dns_credentials_json, ssl_certs.dns_credentials_json),
                 auto_renew = excluded.auto_renew,
                 renew_hook = excluded.renew_hook,
                 not_before = excluded.not_before,
@@ -1299,7 +1301,9 @@ impl Database {
                 cert_path = excluded.cert_path,
                 key_path = excluded.key_path,
                 last_renew_status = excluded.last_renew_status,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at,
+                dns_account_id = excluded.dns_account_id,
+                acme_directory = excluded.acme_directory",
             params![
                 cert.id,
                 cert.name,
@@ -1308,7 +1312,6 @@ impl Database {
                 cert.provider,
                 cert.challenge_type,
                 cert.dns_provider,
-                dns_credentials_json,
                 if cert.auto_renew { 1 } else { 0 },
                 cert.renew_hook,
                 cert.not_before,
@@ -1318,8 +1321,79 @@ impl Database {
                 cert.last_renew_status,
                 cert.created_at,
                 cert.updated_at,
+                cert.dns_account_id,
+                cert.acme_directory,
             ],
         )?;
+        Ok(())
+    }
+
+    /// 仍保存着旧版「逗号拼接」DNS 凭据、尚未迁移到 DNS 账号的证书：(证书 ID, 名称, dns_provider, 原始凭据)
+    pub fn list_legacy_dns_credentials(
+        &self,
+    ) -> rusqlite::Result<Vec<(String, String, String, String)>> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, COALESCE(dns_provider, ''), dns_credentials_json FROM ssl_certs
+             WHERE dns_account_id IS NULL AND dns_credentials_json IS NOT NULL
+               AND TRIM(dns_credentials_json) != ''",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// 在同一事务里保存迁移出的 DNS 账号、关联到证书并清空旧凭据列。
+    pub fn attach_migrated_dns_account(
+        &self,
+        cert_id: &str,
+        account: &DnsAccount,
+    ) -> rusqlite::Result<()> {
+        let mut conn = self.conn.lock().expect("db lock poisoned");
+        let tx = conn.transaction()?;
+        upsert_dns_account_tx(&tx, account)?;
+        tx.execute(
+            "UPDATE ssl_certs SET dns_account_id = ?1, dns_provider = ?2, dns_credentials_json = NULL
+             WHERE id = ?3",
+            params![account.id, account.provider, cert_id],
+        )?;
+        tx.commit()
+    }
+
+    // ---------- DNS API Accounts ----------
+
+    pub fn list_dns_accounts(&self) -> rusqlite::Result<Vec<DnsAccount>> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, name, provider, fields_json, created_at, updated_at
+             FROM dns_accounts ORDER BY created_at ASC",
+        )?;
+        let rows = stmt
+            .query_map([], map_dns_account_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_dns_account(&self, id: &str) -> rusqlite::Result<Option<DnsAccount>> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        conn.query_row(
+            "SELECT id, name, provider, fields_json, created_at, updated_at
+             FROM dns_accounts WHERE id = ?1",
+            params![id],
+            map_dns_account_row,
+        )
+        .optional()
+    }
+
+    pub fn upsert_dns_account(&self, account: &DnsAccount) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        upsert_dns_account_tx(&conn, account)
+    }
+
+    pub fn delete_dns_account(&self, id: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        conn.execute("DELETE FROM dns_accounts WHERE id = ?1", params![id])?;
         Ok(())
     }
 
@@ -1428,12 +1502,30 @@ impl Database {
         .optional()
     }
 
-    pub fn insert_backup(&self, item: &BackupItem) -> rusqlite::Result<()> {
+    pub fn expired_backup_paths(
+        &self,
+        job: &str,
+        keep: u32,
+    ) -> rusqlite::Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        let mut stmt=conn.prepare("SELECT id,file_path FROM backups WHERE cron_job_id=?1 ORDER BY created_at DESC,rowid DESC LIMIT -1 OFFSET ?2")?;
+        stmt.query_map(params![job, keep], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+    }
+
+    pub fn prune_history(&self, now: i64) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().expect("db lock poisoned");
+        conn.execute("DELETE FROM sessions WHERE expires_at <= ?1", [now])?;
+        conn.execute("DELETE FROM audit_logs WHERE ts < ?1", [now - 90 * 86400])?;
+        Ok(())
+    }
+
+    pub fn insert_backup(&self, item: &BackupItem, job: Option<&str>) -> rusqlite::Result<()> {
         let conn = self.conn.lock().expect("db lock poisoned");
         let scopes_json = serde_json::to_string(&item.scopes).unwrap_or_else(|_| "[]".to_string());
         conn.execute(
-            "INSERT INTO backups (id, name, file_path, size_bytes, sha256, target_repo, scopes_json, summary, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO backups (id, name, file_path, size_bytes, sha256, target_repo, scopes_json, summary, created_at,cron_job_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,?10)",
             params![
                 item.id,
                 item.name,
@@ -1443,7 +1535,7 @@ impl Database {
                 item.target_repo,
                 scopes_json,
                 item.summary,
-                item.created_at,
+                item.created_at, job,
             ],
         )?;
         Ok(())
@@ -2197,6 +2289,10 @@ fn map_website_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WebsiteRecord> {
     })
 }
 
+const SSL_COLUMNS: &str = "id, name, domains_json, issuer, provider, challenge_type, dns_provider,
+    auto_renew, renew_hook, not_before, not_after, cert_path, key_path,
+    last_renew_status, created_at, updated_at, dns_account_id, acme_directory";
+
 fn map_ssl_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SslCertificate> {
     let domains_raw: String = r.get(2)?;
     let domains: Vec<String> = serde_json::from_str(&domains_raw).unwrap_or_default();
@@ -2217,7 +2313,81 @@ fn map_ssl_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<SslCertificate> {
         last_renew_status: r.get(13)?,
         created_at: r.get(14)?,
         updated_at: r.get(15)?,
+        dns_account_id: r.get(16)?,
+        acme_directory: r.get(17)?,
+        issuing: false,
+        manual_records: Vec::new(),
     })
+}
+
+fn map_dns_account_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DnsAccount> {
+    let fields_raw: String = r.get(3)?;
+    let fields: BTreeMap<String, String> = serde_json::from_str(&fields_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    Ok(DnsAccount {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        provider: r.get(2)?,
+        fields,
+        configured: Vec::new(),
+        created_at: r.get(4)?,
+        updated_at: r.get(5)?,
+    })
+}
+
+fn upsert_dns_account_tx(conn: &Connection, a: &DnsAccount) -> rusqlite::Result<()> {
+    let fields_json = serde_json::to_string(&a.fields)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    conn.execute(
+        "INSERT INTO dns_accounts (id, name, provider, fields_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            provider = excluded.provider,
+            fields_json = excluded.fields_json,
+            updated_at = excluded.updated_at",
+        params![
+            a.id,
+            a.name,
+            a.provider,
+            fields_json,
+            a.created_at,
+            a.updated_at
+        ],
+    )?;
+    Ok(())
+}
+
+/// 表名与列定义都是代码内常量，不接受外部输入。
+fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    decl: &str,
+) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table))?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|c| c == column);
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, decl),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![table],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
 }
 
 #[cfg(test)]

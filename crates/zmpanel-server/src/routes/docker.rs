@@ -48,9 +48,7 @@ pub struct ComposeActionRequest {
     pub action: String,
 }
 
-pub async fn status(
-    _auth: AuthUser,
-) -> ServerResult<Json<ApiResponse<DockerStatusResponse>>> {
+pub async fn status(_auth: AuthUser) -> ServerResult<Json<ApiResponse<DockerStatusResponse>>> {
     let st = tokio::task::spawn_blocking(docker::check_docker_status)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
@@ -118,9 +116,7 @@ pub async fn container_logs(
     Ok(Json(ApiResponse::success(logs)))
 }
 
-pub async fn list_images(
-    _auth: AuthUser,
-) -> ServerResult<Json<ApiResponse<Vec<DockerImageInfo>>>> {
+pub async fn list_images(_auth: AuthUser) -> ServerResult<Json<ApiResponse<Vec<DockerImageInfo>>>> {
     let list = tokio::task::spawn_blocking(docker::list_images)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))??;
@@ -167,7 +163,11 @@ pub async fn list_projects(
     State(state): State<AppState>,
     _auth: AuthUser,
 ) -> ServerResult<Json<ApiResponse<Vec<DockerProject>>>> {
-    let items = state.db.list_docker_projects()?;
+    let mut items = state.db.list_docker_projects()?;
+    for p in &mut items {
+        p.compose_file =
+            docker::compose_filename(std::path::Path::new(&p.work_dir), &p.compose_file).into();
+    }
     Ok(Json(ApiResponse::success(items)))
 }
 
@@ -211,10 +211,11 @@ pub async fn upsert_project(
             .unwrap_or_else(|| Uuid::new_v4().to_string()),
         name,
         work_dir: files::normalize_display_path(&work_dir),
-        compose_file: payload
-            .compose_file
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "docker-compose.yml".to_string()),
+        compose_file: docker::compose_filename(
+            &work_dir,
+            payload.compose_file.as_deref().unwrap_or_default(),
+        )
+        .to_string(),
         deploy_cmd: payload
             .deploy_cmd
             .filter(|s| !s.trim().is_empty())

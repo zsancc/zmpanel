@@ -6,6 +6,7 @@ pub mod docker;
 pub mod files;
 pub mod firewall;
 pub mod logs;
+pub mod operations;
 pub(crate) mod readonly;
 pub mod security;
 pub mod ssl;
@@ -28,7 +29,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::assets;
 use crate::auth as auth_util;
-use crate::cluster::MAX_TUNNEL_HTTP_BYTES;
+use crate::cluster::{MAX_TUNNEL_HTTP_BYTES, TUNNEL_HTTP_TIMEOUT_SECS};
 use crate::panel_tls::{self, RequestIsHttps};
 use crate::state::AppState;
 
@@ -41,7 +42,9 @@ pub fn build_app(state: AppState) -> Router {
 }
 
 pub fn build_inner_router(state: AppState) -> Router {
+    let background = axum::middleware::from_fn_with_state(state.clone(), operations::submit);
     let api = Router::new()
+        .route("/operations/{id}", get(operations::poll))
         // Public auth endpoints (still behind security entry)
         .route("/auth/login", post(auth::login))
         .route("/auth/status", get(auth::auth_status))
@@ -65,7 +68,10 @@ pub fn build_inner_router(state: AppState) -> Router {
         .route("/nodes", get(system::list_nodes))
         // Files
         .route("/files/list", get(files::list_dir))
-        .route("/files/content", get(files::read_file).put(files::write_file))
+        .route(
+            "/files/content",
+            get(files::read_file).put(files::write_file),
+        )
         .route("/files/create", post(files::create_entry))
         .route("/files/rename", post(files::rename_entry))
         .route("/files/copy", post(files::copy_entry))
@@ -78,7 +84,10 @@ pub fn build_inner_router(state: AppState) -> Router {
             post(files::upload_files).layer(DefaultBodyLimit::max(512 * 1024 * 1024)),
         )
         .route("/files/download", get(files::download_file))
-        .route("/files/trash", get(files::list_trash).delete(files::empty_trash))
+        .route(
+            "/files/trash",
+            get(files::list_trash).delete(files::empty_trash),
+        )
         .route("/files/trash/restore", post(files::restore_trash))
         .route("/files/trash/{id}", delete(files::delete_trash_item))
         // Terminal & Snippets
@@ -102,7 +111,10 @@ pub fn build_inner_router(state: AppState) -> Router {
         )
         // Stage 2: Docker Workspace & Containers
         .route("/docker/status", get(docker::status))
-        .route("/docker/install", post(docker::install_engine))
+        .route(
+            "/docker/install",
+            post(docker::install_engine).layer(background.clone()),
+        )
         .route("/docker/containers", get(docker::list_containers))
         .route(
             "/docker/containers/{id}/action",
@@ -119,7 +131,7 @@ pub fn build_inner_router(state: AppState) -> Router {
         .route("/docker/projects/{id}", delete(docker::delete_project))
         .route(
             "/docker/projects/{id}/action",
-            post(docker::project_compose_action),
+            post(docker::project_compose_action).layer(background.clone()),
         )
         // Stage 2: SSL Certificate Center
         .route("/ssl/certs", get(ssl::list_certs))
@@ -127,23 +139,60 @@ pub fn build_inner_router(state: AppState) -> Router {
         .route("/ssl/certs/import", post(ssl::import_cert))
         .route("/ssl/certs/self-signed", post(ssl::generate_self_signed))
         .route("/ssl/certs/acme", post(ssl::create_acme_cert))
+        .route("/ssl/certs/{id}/acme", put(ssl::update_acme_cert))
         .route("/ssl/certs/{id}/renew", post(ssl::renew_cert))
+        .route(
+            "/ssl/certs/{id}/manual/prepare",
+            post(ssl::manual_prepare).layer(background.clone()),
+        )
+        .route(
+            "/ssl/certs/{id}/manual/check",
+            post(ssl::manual_check).layer(background.clone()),
+        )
+        .route(
+            "/ssl/certs/{id}/manual/complete",
+            post(ssl::manual_complete),
+        )
+        .route("/ssl/certs/{id}/manual", delete(ssl::manual_cancel))
         .route("/ssl/certs/{id}/logs", get(ssl::get_cert_logs))
         .route("/ssl/certs/{id}/export", get(ssl::export_cert))
         .route("/ssl/certs/{id}", delete(ssl::delete_cert))
+        .route("/ssl/dns-providers", get(ssl::list_dns_providers))
+        .route(
+            "/ssl/dns-accounts",
+            get(ssl::list_dns_accounts).post(ssl::upsert_dns_account),
+        )
+        .route("/ssl/dns-accounts/test", post(ssl::test_dns_account))
+        .route("/ssl/dns-accounts/{id}", delete(ssl::delete_dns_account))
+        .route(
+            "/ssl/acme-settings",
+            get(ssl::get_acme_settings).put(ssl::save_acme_settings),
+        )
         // Stage 2: Software Store (Nginx Security + Python uv)
         .route("/store/apps", get(store::list_apps))
-        .route("/store/apps/{id}/install", post(store::install_app))
+        .route(
+            "/store/apps/{id}/install",
+            post(store::install_app).layer(background.clone()),
+        )
         .route(
             "/store/nginx/security",
             get(store::get_nginx_security).put(store::save_nginx_security),
         )
         .route("/store/nginx/control", post(store::nginx_control))
         .route("/store/uv/overview", get(store::uv_overview))
-        .route("/store/uv/python/install", post(store::uv_install_python))
-        .route("/store/uv/venvs", post(store::uv_create_venv))
+        .route(
+            "/store/uv/python/install",
+            post(store::uv_install_python).layer(background.clone()),
+        )
+        .route(
+            "/store/uv/venvs",
+            post(store::uv_create_venv).layer(background.clone()),
+        )
         .route("/store/uv/venvs/{id}", delete(store::uv_delete_venv))
-        .route("/store/uv/pip/install", post(store::uv_pip_install))
+        .route(
+            "/store/uv/pip/install",
+            post(store::uv_pip_install).layer(background.clone()),
+        )
         .route(
             "/store/services/redis",
             get(store::get_redis_service).put(store::save_redis_service),
@@ -163,10 +212,13 @@ pub fn build_inner_router(state: AppState) -> Router {
         // Stage 2: Backup & Migration Framework
         .route(
             "/backups",
-            get(backup::list_backups).post(backup::create_backup),
+            get(backup::list_backups).merge(post(backup::create_backup).layer(background.clone())),
         )
         .route("/backups/{id}", delete(backup::delete_backup))
-        .route("/backups/{id}/restore", post(backup::restore_backup))
+        .route(
+            "/backups/{id}/restore",
+            post(backup::restore_backup).layer(background.clone()),
+        )
         .route("/backups/{id}/download", get(backup::download_backup))
         // Stage 3: Firewall (Anti-Lockout + Pure Native nftables + Conflict Takeover)
         .route("/firewall/overview", get(firewall::overview))
@@ -181,12 +233,26 @@ pub fn build_inner_router(state: AppState) -> Router {
         .route("/security/bans", post(security::manual_ban))
         .route("/security/bans/{ip}", delete(security::unban_ip))
         .route("/security/whitelist", post(security::add_whitelist))
-        .route("/security/whitelist/{ip}", delete(security::remove_whitelist))
+        .route(
+            "/security/whitelist/{ip}",
+            delete(security::remove_whitelist),
+        )
         .route("/security/scan", post(security::scan_now))
         .route("/security/analyze", post(security::analyze_sample))
         .route("/security/ssh", put(security::update_ssh_hardening))
+        .route(
+            "/security/ssh/confirm",
+            post(security::confirm_ssh_hardening),
+        )
+        .route(
+            "/security/ssh/rollback",
+            post(security::rollback_ssh_hardening),
+        )
         .route("/security/vuln/scan", post(security::scan_vulnerabilities))
-        .route("/security/vuln/fix", post(security::fix_vulnerabilities))
+        .route(
+            "/security/vuln/fix",
+            post(security::fix_vulnerabilities).layer(background.clone()),
+        )
         .route(
             "/security/vuln/config",
             get(security::get_vuln_watch_config).put(security::save_vuln_watch_config),
@@ -196,12 +262,12 @@ pub fn build_inner_router(state: AppState) -> Router {
         .route("/logs/tail", get(logs::tail_log))
         .route("/logs/truncate", post(logs::truncate_log))
         // Stage 3: Cron Jobs
-        .route(
-            "/cron/jobs",
-            get(cron::list_jobs).post(cron::upsert_job),
-        )
+        .route("/cron/jobs", get(cron::list_jobs).post(cron::upsert_job))
         .route("/cron/jobs/{id}", delete(cron::delete_job))
-        .route("/cron/jobs/{id}/run", post(cron::run_now))
+        .route(
+            "/cron/jobs/{id}/run",
+            post(cron::run_now).layer(background.clone()),
+        )
         .route("/cron/runs", get(cron::list_runs))
         // Stage 4: Master/Agent Cluster, NAT Reverse WS, Batch Ops, Central Backups & Self-Update
         .route("/agent/ws", get(cluster::agent_ws))
@@ -240,7 +306,10 @@ pub fn build_inner_router(state: AppState) -> Router {
             "/cluster/backups/{id}/download",
             get(cluster::download_master_backup),
         )
-        .route("/cluster/backups/{id}", delete(cluster::delete_master_backup))
+        .route(
+            "/cluster/backups/{id}",
+            delete(cluster::delete_master_backup),
+        )
         .route("/update/check", post(cluster::check_update))
         .route("/update/apply", post(cluster::apply_self_update))
         .route(
@@ -281,7 +350,10 @@ async fn entry_dispatcher(
     // Optional strict Host/domain binding: return stealth 404 when accessed by raw IP or other Host.
     // Exempt `/api/agent/ws` so existing NAT Agent reverse tunnels never break if admin binds a Web domain.
     if !tls_cfg.bind_domain.is_empty() && orig_path != "/api/agent/ws" {
-        let host_hdr = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
+        let host_hdr = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok());
         if !panel_tls::host_matches_bind_domain(host_hdr, &tls_cfg.bind_domain) {
             return (
                 StatusCode::NOT_FOUND,
@@ -349,7 +421,11 @@ async fn entry_dispatcher(
 }
 
 fn extract_target_node_id(req: &Request) -> Option<String> {
-    if let Some(val) = req.headers().get("x-target-node").and_then(|v| v.to_str().ok()) {
+    if let Some(val) = req
+        .headers()
+        .get("x-target-node")
+        .and_then(|v| v.to_str().ok())
+    {
         let t = val.trim();
         if !t.is_empty() && t != "local" {
             return Some(t.to_string());
@@ -440,7 +516,7 @@ async fn handle_tunneled_api_request(
         let lower = k.as_str().to_ascii_lowercase();
         if matches!(
             lower.as_str(),
-            "content-type" | "accept" | "range" | "user-agent"
+            "content-type" | "accept" | "range" | "user-agent" | "prefer"
         ) && let Ok(val) = v.to_str()
         {
             fwd_headers.push((lower, val.to_string()));
@@ -470,7 +546,7 @@ async fn handle_tunneled_api_request(
             body_bytes,
             auth_user.user.username,
             auth_user.client_ip,
-            60,
+            TUNNEL_HTTP_TIMEOUT_SECS,
         )
         .await
     {
@@ -485,9 +561,9 @@ async fn handle_tunneled_api_request(
                     builder = builder.header(hn, hv);
                 }
             }
-            builder
-                .body(Body::from(proxied.body))
-                .unwrap_or_else(|_| json_error_response(StatusCode::BAD_GATEWAY, "构造隧道响应失败"))
+            builder.body(Body::from(proxied.body)).unwrap_or_else(|_| {
+                json_error_response(StatusCode::BAD_GATEWAY, "构造隧道响应失败")
+            })
         }
         Err(err) => {
             let status = match err {

@@ -43,6 +43,39 @@ pub fn create_backup_archive(
     db: &Database,
     req: &CreateBackupRequest,
 ) -> Result<BackupItem, AppError> {
+    create_archive(data_dir, db, req, None)
+}
+
+// Skip links and special files. Including the destination would recursively archive a growing file.
+fn append_tree<W: std::io::Write>(
+    tar: &mut TarBuilder<W>,
+    prefix: &Path,
+    root: &Path,
+    excluded: &Path,
+) -> std::io::Result<()> {
+    if !fs::symlink_metadata(root)?.is_dir() || root.canonicalize()? == excluded {
+        return Err(std::io::Error::other("备份源不能为链接或备份仓库"));
+    }
+    tar.append_dir(prefix, root)?;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let name = prefix.join(entry.file_name());
+        if kind.is_dir() && entry.path().canonicalize()? != excluded {
+            append_tree(tar, &name, &entry.path(), excluded)?;
+        } else if kind.is_file() {
+            tar.append_path_with_name(entry.path(), name)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn create_archive(
+    data_dir: &Path,
+    db: &Database,
+    req: &CreateBackupRequest,
+    job: Option<&str>,
+) -> Result<BackupItem, AppError> {
     let backups_dir = data_dir.join("backups");
     fs::create_dir_all(&backups_dir)
         .map_err(|e| AppError::Internal(format!("创建备份目录失败: {}", e)))?;
@@ -124,7 +157,7 @@ pub fn create_backup_archive(
                 return Err(AppError::BadRequest("自定义备份路径不能为空".into()));
             }
             let path = files::resolve_safe_path(raw)?;
-            let meta = fs::metadata(&path).map_err(backup_error)?;
+            let meta = fs::symlink_metadata(&path).map_err(backup_error)?;
             if !meta.is_file() && !meta.is_dir() {
                 return Err(AppError::BadRequest(format!("仅支持普通文件和目录: {raw}")));
             }
@@ -161,6 +194,8 @@ pub fn create_backup_archive(
     {
         let gz = GzEncoder::new(archive.as_file_mut(), Compression::default());
         let mut tar = TarBuilder::new(gz);
+        tar.follow_symlinks(false);
+        let excluded = backups_dir.canonicalize().map_err(backup_error)?;
 
         // 1. Write manifest.json
         append_bytes(&mut tar, "manifest.json", &meta_bytes)?;
@@ -170,7 +205,7 @@ pub fn create_backup_archive(
             let root = PathBuf::from(&w.root_dir);
             if root.is_dir() {
                 let target_prefix = format!("websites/{}/files", w.id);
-                tar.append_dir_all(&target_prefix, &root)
+                append_tree(&mut tar, Path::new(&target_prefix), &root, &excluded)
                     .map_err(backup_error)?;
             }
             let conf = data_dir
@@ -188,7 +223,7 @@ pub fn create_backup_archive(
             let work = PathBuf::from(&d.work_dir);
             if work.is_dir() {
                 let target_prefix = format!("docker/{}", d.id);
-                tar.append_dir_all(&target_prefix, &work)
+                append_tree(&mut tar, Path::new(&target_prefix), &work, &excluded)
                     .map_err(backup_error)?;
             }
         }
@@ -210,7 +245,7 @@ pub fn create_backup_archive(
         // 5. Custom directories
         for (idx, (p, is_file)) in custom_paths.iter().enumerate() {
             if !is_file {
-                tar.append_dir_all(format!("custom/{idx}"), p)
+                append_tree(&mut tar, Path::new(&format!("custom/{idx}")), p, &excluded)
                     .map_err(backup_error)?;
             } else {
                 let name = p
@@ -258,7 +293,7 @@ pub fn create_backup_archive(
         created_at: now.timestamp(),
     };
 
-    db.insert_backup(&item)
+    db.insert_backup(&item, job)
         .map_err(|e| AppError::Internal(format!("保存备份记录失败: {}", e)))?;
     Ok(item)
 }
@@ -330,7 +365,7 @@ pub fn restore_backup_archive(
                 }
             }
         }
-        db.upsert_ssl_cert(&c, None).map_err(backup_error)?;
+        db.upsert_ssl_cert(&c).map_err(backup_error)?;
         imported_ssl += 1;
     }
 
@@ -540,6 +575,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rotation_keeps_other_jobs_and_manual_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(&dir.path().join("db")).unwrap();
+        let input = dir.path().join("app");
+        fs::create_dir(&input).unwrap();
+        fs::write(input.join("data"), "data").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&input, input.join("cycle")).unwrap();
+        let req = CreateBackupRequest {
+            name: Some("shared".into()),
+            custom_dirs: vec![input.display().to_string()],
+            website_ids: vec![],
+            docker_project_ids: vec![],
+            ssl_cert_ids: vec![],
+            include_panel_db: false,
+            target_repo: None,
+        };
+        let first = create_archive(dir.path(), &db, &req, Some("site")).unwrap();
+        for job in [Some("site2"), None, Some("site")] {
+            create_archive(dir.path(), &db, &req, job).unwrap();
+        }
+        let expired = db.expired_backup_paths("site", 1).unwrap();
+        assert_eq!(expired, vec![(first.id, first.file_path.clone())]);
+        let gz = flate2::read::GzDecoder::new(fs::File::open(first.file_path).unwrap());
+        let mut archive = tar::Archive::new(gz);
+        assert!(
+            archive
+                .entries()
+                .unwrap()
+                .all(|e| !e.unwrap().path().unwrap().ends_with("cycle"))
+        );
+    }
+
+    #[test]
     fn wal_snapshot_and_in_place_restore_relocate_files_accurately() {
         let src_dir = tempfile::tempdir().expect("src dir");
         let src_db = Database::open(&src_dir.path().join("zmpanel.db")).expect("open src db");
@@ -599,7 +668,7 @@ mod tests {
             "",
         )
         .unwrap();
-        src_db.upsert_ssl_cert(&cert, None).unwrap();
+        src_db.upsert_ssl_cert(&cert).unwrap();
 
         let bk = create_backup_archive(
             src_dir.path(),

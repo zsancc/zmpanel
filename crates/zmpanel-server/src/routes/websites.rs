@@ -57,17 +57,21 @@ pub async fn list_websites(
 ) -> ServerResult<Json<ApiResponse<Vec<WebsiteWithRuntime>>>> {
     let sites = state.db.list_websites()?;
     let nginx_dir = state.config_snapshot().nginx_sites_dir();
+    let issuing_sites = state.acme_jobs.binding_site_ids();
     let result = sites
         .into_iter()
         .map(|site| {
             let st = state.supervisor.get_status(&site.id, &site.kind);
-            let conf_path = files::normalize_display_path(&nginx_dir.join(format!("{}.conf", site.id)));
+            let conf_path =
+                files::normalize_display_path(&nginx_dir.join(format!("{}.conf", site.id)));
+            let ssl_issuing = issuing_sites.contains(&site.id);
             WebsiteWithRuntime {
                 site,
                 runtime_status: st.status,
                 pid: st.pid,
                 restart_count: st.restart_count,
                 nginx_conf_path: conf_path,
+                ssl_issuing,
             }
         })
         .collect();
@@ -193,12 +197,14 @@ pub async fn upsert_website(
     );
 
     let st = state.supervisor.get_status(&site.id, &site.kind);
+    let ssl_issuing = state.acme_jobs.binding_site_ids().contains(&site.id);
     Ok(Json(ApiResponse::success(WebsiteWithRuntime {
         site,
         runtime_status: st.status,
         pid: st.pid,
         restart_count: st.restart_count,
         nginx_conf_path: files::normalize_display_path(&conf_path),
+        ssl_issuing,
     })))
 }
 
@@ -207,7 +213,8 @@ pub async fn delete_website(
     auth: AuthUser,
     Path(id): Path<String>,
 ) -> ServerResult<Json<ApiResponse<bool>>> {
-    let _ = state.supervisor.stop_site(&id);
+    state.db.set_website_desired_running(&id, false)?;
+    state.supervisor.stop_site(&id)?;
     let nginx_sites_dir = state.config_snapshot().nginx_sites_dir();
     let id_for_nginx = id.clone();
     let _ = tokio::task::spawn_blocking(move || {

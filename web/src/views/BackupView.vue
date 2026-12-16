@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { Download, HardDriveUpload, Plus, RefreshCw, RotateCcw, Server, Trash2 } from 'lucide-vue-next'
-import { apiRequest, apiUrl, formatBytes, formatTimestamp, nodeFetchHeaders } from '@/api/client'
+import { apiRequest, downloadFile, formatBytes, formatTimestamp } from '@/api/client'
 
 interface BackupItem {
   id: string
@@ -119,25 +119,7 @@ async function restoreBackup(b: BackupItem) {
 }
 
 function downloadBackup(b: BackupItem) {
-  const path = `/backups/${b.id}/download`
-  fetch(apiUrl(path), {
-    headers: nodeFetchHeaders(path),
-    credentials: 'include',
-  })
-    .then((r) => {
-      if (!r.ok) throw new Error('下载失败')
-      return r.blob()
-    })
-    .then((blob) => {
-      const a = document.createElement('a')
-      a.href = URL.createObjectURL(blob)
-      a.download = `${b.name}.tar.gz`
-      a.click()
-      URL.revokeObjectURL(a.href)
-    })
-    .catch((err) => {
-      errorMsg.value = err?.message || '下载失败'
-    })
+  downloadFile(`/backups/${b.id}/download`, `${b.name}.tar.gz`)
 }
 
 async function deleteBackup(b: BackupItem) {

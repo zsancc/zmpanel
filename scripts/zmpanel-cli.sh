@@ -32,6 +32,7 @@ SERVICE_NAME="zmpanel"
 MASTER_URL=""
 NODE_ID=""
 NODE_TOKEN=""
+SYSTEMD_SITES=0
 
 if [ -t 1 ]; then
   C_GREEN='\033[0;32m'
@@ -70,7 +71,15 @@ load_env() {
 
 save_env() {
   mkdir -p "$CONF_DIR"
+  if [ -n "$NODE_TOKEN" ]; then
+    (umask 077; printf '%s' "$NODE_TOKEN" > "$CONF_DIR/node.token.tmp")
+    chmod 0600 "$CONF_DIR/node.token.tmp"
+    mv -f "$CONF_DIR/node.token.tmp" "$CONF_DIR/node.token"
+  fi
+  (umask 077; touch "$ENV_FILE")
+  chmod 0600 "$ENV_FILE"
   cat > "$ENV_FILE" <<EOF
+SYSTEMD_SITES="${SYSTEMD_SITES}"
 MODE="${MODE}"
 PORT="${PORT}"
 HOST="${HOST}"
@@ -80,7 +89,6 @@ REPO="${REPO}"
 GH_PROXY="${GH_PROXY}"
 MASTER_URL="${MASTER_URL}"
 NODE_ID="${NODE_ID}"
-NODE_TOKEN="${NODE_TOKEN}"
 EOF
   chmod 0600 "$ENV_FILE"
 }
@@ -130,7 +138,7 @@ detect_local_ipv4() {
 build_exec_args() {
   local args="--mode ${MODE} --data-dir ${DATA_DIR}"
   if [ "$MODE" = "agent" ]; then
-    args="${args} --master-url ${MASTER_URL} --node-token ${NODE_TOKEN}"
+    args="${args} --master-url ${MASTER_URL} --node-token-file ${CONF_DIR}/node.token"
   else
     args="${args} --host ${HOST} --port ${PORT}"
   fi
@@ -139,6 +147,7 @@ build_exec_args() {
 
 rewrite_service_unit() {
   local exec_args
+  if [ -n "$NODE_TOKEN" ]; then save_env; fi
   exec_args="$(build_exec_args)"
 
   if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
@@ -150,6 +159,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+Environment=ZMPANEL_SYSTEMD_SITES=${SYSTEMD_SITES}
 Environment=ZMPANEL_NODE_ID=${NODE_ID}
 ExecStart=${DAEMON_BIN} ${exec_args}
 Restart=always
@@ -190,6 +200,7 @@ svc_start() {
     local exec_args
     exec_args="$(build_exec_args)"
     # shellcheck disable=SC2086
+    if [ -n "$NODE_TOKEN" ]; then save_env; fi
     ZMPANEL_NODE_ID="$NODE_ID" nohup "$DAEMON_BIN" $exec_args >"${DATA_DIR}/${SERVICE_NAME}.log" 2>&1 &
     echo $! > "/run/${SERVICE_NAME}.pid" 2>/dev/null || true
   fi
@@ -393,10 +404,11 @@ cmd_reset_password() {
   local new_pass="${1:-}"
   if [ -z "$new_pass" ]; then
     printf "请输入新密码（至少6位，直接回车则自动生成 14 位强随机密码）: "
-    read -r new_pass </dev/tty || true
+    read -rs new_pass </dev/tty || true
+    echo
   fi
   if [ -n "$new_pass" ]; then
-    "$DAEMON_BIN" --data-dir "$DATA_DIR" reset-password --password "$new_pass"
+    ZMPANEL_RESET_PASSWORD="$new_pass" "$DAEMON_BIN" --data-dir "$DATA_DIR" reset-password
   else
     "$DAEMON_BIN" --data-dir "$DATA_DIR" reset-password
   fi
@@ -790,6 +802,9 @@ cmd_uninstall() {
   info "正在停止并移除 zmpanel 服务..."
   stop_and_remove_unit "zmpanel"
   stop_and_remove_unit "zmpanel-agent"
+  if [ "$SYSTEMD_SITES" = 1 ] && [ -d /run/systemd/system ]; then
+    ZMPANEL_SYSTEMD_SITES=1 "$DAEMON_BIN" --data-dir "$DATA_DIR" stop-sites
+  fi
   if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl daemon-reload 2>/dev/null || true
   fi

@@ -85,7 +85,7 @@ const form = ref({
   id: '' as string | undefined,
   name: '',
   work_dir: '',
-  compose_file: 'docker-compose.yml',
+  compose_file: '',
   deploy_cmd: 'docker compose up -d',
   description: '',
   compose_content: '',
@@ -129,12 +129,17 @@ function openCreateProject() {
     id: undefined,
     name: '',
     work_dir: '',
-    compose_file: 'docker-compose.yml',
+    compose_file: '',
     deploy_cmd: 'docker compose up -d',
     description: '',
-    compose_content: `services:\n  app:\n    image: nginx:alpine\n    restart: unless-stopped\n    ports:\n      - "8080:80"\n`,
+    compose_content: '',
     env_content: '',
   }
+  modalOpen.value = true
+}
+
+function editProject(p: DockerProject) {
+  form.value = { ...p, compose_content: '', env_content: '' }
   modalOpen.value = true
 }
 
@@ -394,6 +399,7 @@ onMounted(loadAll)
             <div class="font-semibold text-sm truncate">{{ p.name }}</div>
             <div class="text-[11px] font-mono opacity-70 truncate">{{ p.work_dir }}</div>
           </div>
+          <button class="zm-btn !py-1 !px-2 text-[11px] ml-auto" @click="editProject(p)">编辑项目</button>
           <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[11px]" @click="deleteProject(p)">
             <Trash2 class="h-3 w-3" />
           </button>
@@ -518,7 +524,7 @@ onMounted(loadAll)
     <div v-if="modalOpen" class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 overflow-y-auto">
       <div class="zm-card w-full max-w-2xl p-5 space-y-3 my-auto">
         <div class="flex items-center justify-between">
-          <div class="font-semibold text-sm">新建 Docker 项目工作区</div>
+          <div class="font-semibold text-sm">{{ form.id ? '编辑' : '新建' }} Docker 项目工作区</div>
           <button class="opacity-60 hover:opacity-100 cursor-pointer" @click="modalOpen = false"><X class="h-4 w-4" /></button>
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
@@ -535,13 +541,17 @@ onMounted(loadAll)
             <input v-model="form.deploy_cmd" class="zm-input font-mono" placeholder="docker compose up -d" />
           </div>
           <div class="sm:col-span-2">
-            <label class="block mb-1 opacity-75">docker-compose.yml 初始内容</label>
+            <label class="block mb-1 opacity-75">项目说明</label>
+            <input v-model="form.description" class="zm-input" />
+          </div>
+          <div v-if="!form.id" class="sm:col-span-2">
+            <label class="block mb-1 opacity-75">docker-compose.yml 初始内容（可选，留空自动识别已有 Compose 文件）</label>
             <textarea v-model="form.compose_content" rows="7" class="zm-input font-mono text-xs" />
           </div>
         </div>
         <div class="flex justify-end gap-2 pt-2">
           <button class="zm-btn" @click="modalOpen = false">取消</button>
-          <button class="zm-btn zm-btn-primary" @click="saveProject">创建工作区</button>
+          <button class="zm-btn zm-btn-primary" @click="saveProject">{{ form.id ? '保存修改' : '创建工作区' }}</button>
         </div>
       </div>
     </div>

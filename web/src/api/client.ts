@@ -1,3 +1,7 @@
+import { reactive } from 'vue'
+
+export const pendingOperations = reactive(new Map<string, { label: string; elapsed: number }>())
+
 declare global {
   interface Window {
     __ZMPANEL_BASE__?: string
@@ -105,11 +109,31 @@ export async function apiRequest<T>(
     headers.set('Content-Type', 'application/json')
   }
 
-  const resp = await fetch(apiUrl(path), {
+  if (options.method === 'POST') headers.set('Prefer','respond-async')
+  let resp = await fetch(apiUrl(path), {
     ...options,
     headers,
     credentials: 'include',
   })
+
+  if (resp.status === 202) {
+    const pending = await resp.json()
+    const id = pending?.data?.operation
+    if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/.test(id)) throw new Error('后台任务编号无效')
+    const labels: Record<string,string> = { docker:'Docker',store:'软件管理',security:'安全修复',cron:'计划任务',backups:'备份与恢复',ssl:'证书验证' }
+    const label = labels[path.split('/')[1]] || '后台操作'
+    let elapsed = 0
+    try {
+      do {
+        pendingOperations.set(id,{label,elapsed})
+        await new Promise(resolve => window.setTimeout(resolve, elapsed < 5 ? 600 : 2000))
+        resp = await fetch(apiUrl('/operations/'+id),{headers,credentials:'include',cache:'no-store',signal:options.signal})
+        if (resp.status === 202) elapsed = (await resp.json()).data.elapsed
+      } while (resp.status === 202)
+    } finally {
+      pendingOperations.delete(id)
+    }
+  }
 
   const json = (await resp.json().catch(() => null)) as ApiEnvelope<T> | null
   if (!resp.ok || !json || !json.ok) {
@@ -147,4 +171,14 @@ export function formatTimestamp(ts: number): string {
   if (!ts) return '-'
   const d = new Date(ts * 1000)
   return d.toLocaleString('zh-CN', { hour12: false })
+}
+
+export function downloadFile(path:string, filename:string) {
+  const link = document.createElement('a')
+  const url = new URL(apiUrl(path), window.location.origin)
+  const node = getActiveNodeId()
+  if (node !== 'local' && shouldForwardPathToRemoteNode(path)) url.searchParams.set('_node',node)
+  link.href = url.href
+  link.download = filename
+  link.click()
 }

@@ -56,6 +56,33 @@ const form = ref({
   keep_count: 5,
 })
 
+const groups = [
+  {key:'website_ids', label:'网站', path:'/websites'},
+  {key:'docker_project_ids', label:'Docker', path:'/docker/projects'},
+  {key:'ssl_cert_ids', label:'SSL 证书', path:'/ssl/certs'},
+] as const
+type Resource = {id:string; name:string}
+const options = ref<Record<string,Resource[]>>({})
+const allResources = ref(true)
+const dirs = ref('')
+const emptyScope = () => ({website_ids: [] as string[], docker_project_ids: [] as string[], ssl_cert_ids: [] as string[], include_panel_db:true, custom_dirs:[] as string[]})
+const scope = ref(emptyScope())
+function prepareScope(raw:string) {
+  try {
+    scope.value = raw ? {...emptyScope(), ...JSON.parse(raw)} : emptyScope()
+    dirs.value = scope.value.custom_dirs.join('\n')
+  } catch {
+    errorMsg.value = '原备份配置无效，未修改任务'
+    return
+  }
+  allResources.value = !raw
+  modalOpen.value = true
+  for(const group of groups){
+    apiRequest<Resource[]>(group.path).then(items => {options.value[group.key]=items})
+      .catch(err=>{errorMsg.value=err.message})
+  }
+}
+
 async function loadAll() {
   try {
     const [j, r] = await Promise.all([
@@ -79,7 +106,7 @@ function openCreate() {
     enabled: true,
     keep_count: 5,
   }
-  modalOpen.value = true
+  prepareScope('')
 }
 
 function openEdit(job: CronJobItem) {
@@ -92,12 +119,17 @@ function openEdit(job: CronJobItem) {
     enabled: job.enabled,
     keep_count: job.keep_count,
   }
-  modalOpen.value = true
+  prepareScope(job.kind === 'backup' ? job.target : '')
 }
 
 async function saveJob() {
   errorMsg.value = ''
   try {
+    if (form.value.kind === 'backup') {
+      scope.value.custom_dirs = dirs.value.split('\n').map(x=>x.trim()).filter(Boolean)
+      if (!allResources.value && !scope.value.include_panel_db && !scope.value.custom_dirs.length && groups.every(g=>!scope.value[g.key].length)) throw new Error('请至少选择一项备份内容')
+      form.value.target = allResources.value ? '' : JSON.stringify(scope.value)
+    }
     await apiRequest('/cron/jobs', {
       method: 'POST',
       body: JSON.stringify(form.value),
@@ -254,7 +286,7 @@ onMounted(loadAll)
 
     <!-- Create / Edit Modal -->
     <div v-if="modalOpen" class="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4">
-      <div class="zm-card w-full max-w-lg p-5 space-y-3 text-xs">
+      <div class="zm-card w-full max-w-lg max-h-[90vh] overflow-auto p-5 space-y-3 text-xs">
         <div class="flex items-center justify-between font-semibold text-sm">
           <span>{{ form.id ? '编辑计划任务' : '新增计划任务' }}</span>
           <button @click="modalOpen = false"><X class="h-4 w-4" /></button>
@@ -266,7 +298,7 @@ onMounted(loadAll)
         <div class="grid grid-cols-2 gap-2">
           <div>
             <label class="block mb-1 opacity-75">任务类型</label>
-            <select v-model="form.kind" class="zm-input">
+            <select v-model="form.kind" @change="form.target = ''" class="zm-input">
               <option value="backup">定时自动备份（含份数轮转）</option>
               <option value="shell">Shell 脚本 / 命令</option>
               <option value="http">HTTP URL 探测 / Webhook</option>
@@ -294,16 +326,29 @@ onMounted(loadAll)
             </button>
           </div>
         </div>
-        <div v-if="form.kind !== 'cleanup'">
+        <div v-if="errorMsg" role="alert" style="color:var(--zm-danger)">{{ errorMsg }}</div>
+        <div v-if="form.kind === 'backup'" class="space-y-3">
+          <label class="flex gap-2"><input v-model="allResources" type="checkbox" />全部网站、Docker、SSL 和面板库（包含以后新增的项目）</label>
+          <template v-if="!allResources">
+            <label class="flex gap-2"><input type="checkbox" v-model="scope.include_panel_db" />面板数据库</label>
+            <div v-for="g in groups" :key="g.key">
+              <div class="mb-1 opacity-75">{{ g.label }}</div>
+              <div class="flex flex-wrap gap-3">
+                <label v-for="x in options[g.key]" :key="x.id" class="flex gap-1"><input type="checkbox" v-model="scope[g.key]" :value="x.id" />{{ x.name }}</label>
+                <span v-if="!options[g.key]?.length" class="opacity-60">暂无项目</span>
+              </div>
+            </div>
+            <textarea class="zm-input font-mono" v-model="dirs" placeholder="自定义文件或目录，每行一条路径" />
+          </template>
+        </div>
+        <div v-else-if="form.kind !== 'cleanup'">
           <label class="block mb-1 opacity-75">
             {{
               form.kind === 'shell'
-                ? '脚本内容'
+                ? '脚本内容（15 分钟超时，标准输出和错误各保留前 32 KiB）'
                 : form.kind === 'http'
                   ? '请求 URL (http:// 或 https://)'
-                  : form.kind === 'site_restart'
-                    ? '网站 ID'
-                    : '备份范围 JSON（留空默认备份全部网站 + Docker + SSL + 面板库）'
+                  : '网站 ID'
             }}
           </label>
           <textarea v-model="form.target" rows="3" class="zm-input font-mono" />

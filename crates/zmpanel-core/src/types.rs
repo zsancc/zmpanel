@@ -246,6 +246,9 @@ pub struct WebsiteWithRuntime {
     pub pid: Option<u32>,
     pub restart_count: u32,
     pub nginx_conf_path: String,
+    /// 为本站申请的证书正在后台签发
+    #[serde(default)]
+    pub ssl_issuing: bool,
 }
 
 // ---------- Stage 2: Docker Workspace ----------
@@ -302,8 +305,10 @@ pub struct SslCertificate {
     pub name: String,
     pub domains: Vec<String>,
     pub issuer: String,
-    pub provider: String, // manual / self_signed / letsencrypt / zerossl
+    /// manual / self_signed / letsencrypt / letsencrypt_staging / zerossl / google / custom
+    pub provider: String,
     pub challenge_type: String, // none / http01 / dns01
+    /// DNS-01 验证方式：`manual`（手动添加 TXT）或所用 DNS 账号的服务商标识
     pub dns_provider: Option<String>,
     pub auto_renew: bool,
     pub renew_hook: String,
@@ -314,6 +319,91 @@ pub struct SslCertificate {
     pub last_renew_status: String,
     pub created_at: i64,
     pub updated_at: i64,
+    /// DNS-01 API 验证引用的 DNS 账号
+    #[serde(default)]
+    pub dns_account_id: Option<String>,
+    /// `provider == "custom"` 时使用的 ACME 目录地址
+    #[serde(default)]
+    pub acme_directory: String,
+    /// 运行时字段：后台签发任务进行中（不落库）
+    #[serde(default)]
+    pub issuing: bool,
+    /// 运行时字段：手动 DNS 验证待添加的 TXT 记录（不落库）
+    #[serde(default)]
+    pub manual_records: Vec<ManualDnsRecord>,
+}
+
+/// 手动 DNS-01 验证需要用户自行添加的一条 TXT 记录。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ManualDnsRecord {
+    /// 证书中的域名（通配符域名保留 `*.` 前缀）
+    pub domain: String,
+    /// 完整记录名，如 `_acme-challenge.example.com`
+    pub fqdn: String,
+    /// TXT 记录值
+    pub value: String,
+    /// 记录所在的 DNS 托管区域（主域名），未能识别时为空
+    #[serde(default)]
+    pub zone: String,
+}
+
+/// 手动 TXT 记录的解析检测结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManualDnsCheck {
+    pub fqdn: String,
+    pub value: String,
+    pub visible: bool,
+    pub detail: String,
+}
+
+/// DNS 服务商表单字段描述（前端据此动态渲染，不再要求用户手拼逗号格式）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DnsProviderField {
+    pub key: String,
+    pub label: String,
+    pub secret: bool,
+    pub required: bool,
+    pub placeholder: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DnsProviderInfo {
+    pub id: String,
+    pub name: String,
+    pub fields: Vec<DnsProviderField>,
+    pub help: String,
+}
+
+/// 可复用的 DNS API 账号。列表接口中敏感字段值会被清空，`configured` 列出已填写的字段。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DnsAccount {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub fields: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub configured: Vec<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// ACME 外部账户绑定（EAB）凭据。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EabCredential {
+    pub kid: String,
+    pub hmac_key: String,
+}
+
+/// ACME 账户全局设置：联系邮箱与各 CA 的 EAB 凭据（键为 CA 标识或自定义目录地址）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AcmeSettings {
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub eab: std::collections::BTreeMap<String, EabCredential>,
+    /// ACME 与 DNS API 请求走「系统设置 → 出站代理」（国内机器申请 Google 证书时需要）
+    #[serde(default)]
+    pub use_proxy: bool,
 }
 
 // ---------- Stage 2: Software Store, Nginx & Python uv ----------
@@ -511,10 +601,25 @@ pub struct SecurityWhitelistItem {
 pub struct SshHardeningStatus {
     pub config_path: String,
     pub readable: bool,
+    /// 主监听端口（`ports` 第一个）
     pub port: u16,
+    /// 全部监听端口（sshd 的 Port 可重复）
+    #[serde(default)]
+    pub ports: Vec<u16>,
     pub password_auth: bool,
     pub permit_root_login: String, // yes / prohibit-password / no
     pub pubkey_auth: bool,
+    /// 数据来源：`sshd -T` 实际生效值，或解析配置文件
+    #[serde(default)]
+    pub source: String,
+    /// 是否由 ssh.socket 套接字激活（Ubuntu 22.10+）
+    #[serde(default)]
+    pub socket_activated: bool,
+    /// 等待确认的改动截止时间（Unix 秒），0 表示没有
+    #[serde(default)]
+    pub pending_deadline: i64,
+    #[serde(default)]
+    pub pending_summary: String,
 }
 
 // ---------- Stage 3: Log Center ----------
@@ -850,6 +955,26 @@ pub struct NotifyConfig {
     pub telegram_chat_id: String,
     pub notify_on_ban: bool,
     pub notify_on_node_offline: bool,
+    /// 证书自动续期失败 / 手动验证证书即将到期
+    #[serde(default = "default_true")]
+    pub notify_on_ssl: bool,
+    /// 月流量达到阈值
+    #[serde(default = "default_true")]
+    pub notify_on_traffic: bool,
+    #[serde(default)]
+    pub notify_on_cron: bool,
+    #[serde(default)]
+    pub notify_on_website: bool,
+    #[serde(default)]
+    pub notify_on_disk: bool,
+    #[serde(default = "default_reset_day")]
+    pub traffic_reset_day: u32,
+    #[serde(default)]
+    pub traffic_limit_gib: u64,
+}
+
+fn default_reset_day() -> u32 {
+    1
 }
 
 impl Default for NotifyConfig {
@@ -861,6 +986,13 @@ impl Default for NotifyConfig {
             telegram_chat_id: String::new(),
             notify_on_ban: true,
             notify_on_node_offline: true,
+            notify_on_ssl: true,
+            notify_on_traffic: true,
+            notify_on_cron: false,
+            notify_on_website: false,
+            notify_on_disk: false,
+            traffic_reset_day: 1,
+            traffic_limit_gib: 0,
         }
     }
 }

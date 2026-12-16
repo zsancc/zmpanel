@@ -29,7 +29,7 @@ import {
   Terminal,
   X,
 } from 'lucide-vue-next'
-import { apiRequest } from '@/api/client'
+import { apiRequest, pendingOperations } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { type NodeSummary, useNodeStore } from '@/stores/node'
 import { ACCENT_PRESETS, THEME_PRESETS, useThemeStore } from '@/stores/theme'
@@ -681,6 +681,11 @@ onBeforeUnmount(() => {
               切回本机
             </button>
           </div>
+        </div>
+        <div v-if="pendingOperations.size" class="zm-card mb-3 px-4 py-2 text-xs flex flex-wrap gap-4" role="status">
+          <span v-for="[id, op] in pendingOperations" :key="id" class="flex gap-2 items-center">
+            <RefreshCw class="h-3 w-3 animate-spin" />{{ op.label }} 正在后台执行 · {{ op.elapsed }} 秒
+          </span>
         </div>
         <router-view :key="routeViewKey" />
       </main>

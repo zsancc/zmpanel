@@ -1,6 +1,13 @@
-//! Pure-Rust RFC 8555 ACME v2 client (ES256 JWS via `ring`, CSR via `rcgen`)
-//! Supports HTTP-01 (managed webroot + standalone port 80 fallback) and DNS-01 (Cloudflare / DNSPod / Aliyun),
-//! plus automatic background renewal 30 days prior to expiration.
+//! 纯 Rust RFC 8555 ACME v2 客户端（ES256 JWS 由 `ring` 签名，CSR 由 `rcgen` 生成）。
+//!
+//! - CA：Let's Encrypt（正式 / 测试）、ZeroSSL（EAB 按邮箱自动获取）、Google Trust Services（EAB）、
+//!   任意自定义 ACME 目录（可选 EAB）。账户先用 `onlyReturnExisting` 查找，找不到才注册，
+//!   一次性 EAB（Google）不会被重复消耗。
+//! - HTTP-01：80 端口空闲时启动临时应答服务；被 Nginx 占用时写入验证目录，未建站的域名临时
+//!   生成一个只放行验证路径的 server 块。触发验证前先在本机自检，避免白白消耗 CA 的失败次数。
+//! - DNS-01：DNS API 账号自动添加/清理 TXT，全部记录写好并在权威 DNS 上生效后再统一触发验证；
+//!   也支持手动添加 TXT（准备 → 检测 → 完成 三步）。
+//! - 签发在后台任务里执行（`AcmeJobs` 防止同一证书并发签发），成功后可自动绑定到网站。
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64URL};
 use chrono::Utc;
@@ -8,39 +15,76 @@ use hmac::{Hmac, Mac};
 use rcgen::{CertificateParams, DnType, KeyPair, SanType};
 use ring::rand::SystemRandom;
 use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as RingKeyPair};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
-use zmpanel_core::{AppError, SslCertificate};
+use zmpanel_core::{
+    AcmeSettings, AppError, DnsAccount, EabCredential, ManualDnsCheck, ManualDnsRecord,
+    SslCertificate,
+};
 
+use crate::dns_probe::{self, TxtProbe};
+use crate::dns_providers::{self, DnsClient, TxtRecordHandle};
+use crate::httpc::{self, HttpResponse, RequestOptions};
+use crate::notify::{self, NotifyEvent};
 use crate::ssl;
 use crate::state::AppState;
 
-const LETSENCRYPT_PROD_DIR: &str = "https://acme-v02.api.letsencrypt.org/directory";
-const LETSENCRYPT_STAGING_DIR: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
+pub const LETSENCRYPT_PROD_DIR: &str = "https://acme-v02.api.letsencrypt.org/directory";
+pub const LETSENCRYPT_STAGING_DIR: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
+pub const ZEROSSL_DIR: &str = "https://acme.zerossl.com/v2/DV90";
+pub const GOOGLE_DIR: &str = "https://dv.acme-v02.api.pki.goog/directory";
 
-#[derive(Debug, Deserialize)]
-struct AcmeDirectory {
-    #[serde(rename = "newNonce")]
-    new_nonce: String,
-    #[serde(rename = "newAccount")]
-    new_account: String,
-    #[serde(rename = "newOrder")]
-    new_order: String,
+const SETTING_ACME: &str = "acme_settings";
+const MANUAL_PENDING_PREFIX: &str = "acme_manual_pending_";
+const AUTHZ_TIMEOUT: Duration = Duration::from_secs(300);
+const ORDER_TIMEOUT: Duration = Duration::from_secs(300);
+const DNS_PROPAGATION_TIMEOUT: Duration = Duration::from_secs(240);
+
+// ---------- ACME 账户设置（邮箱 / EAB / 代理） ----------
+
+pub fn load_acme_settings(db: &crate::db::Database) -> AcmeSettings {
+    db.get_setting(SETTING_ACME)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
 }
+
+pub fn save_acme_settings(db: &crate::db::Database, s: &AcmeSettings) -> Result<(), AppError> {
+    let raw = serde_json::to_string(s).map_err(|e| AppError::Internal(e.to_string()))?;
+    db.set_setting(SETTING_ACME, &raw)
+        .map_err(|e| AppError::Internal(format!("保存 ACME 设置失败: {}", e)))
+}
+
+fn outbound_proxy(state: &AppState) -> Option<String> {
+    if !load_acme_settings(&state.db).use_proxy {
+        return None;
+    }
+    Some(crate::updater::load_proxy_config(&state.db).http_proxy).filter(|p| !p.trim().is_empty())
+}
+
+/// EAB 在设置里的键：内置 CA 用其标识，自定义 CA 用目录地址。
+pub fn eab_key_for(provider: &str, acme_directory: &str) -> String {
+    if provider == "custom" {
+        acme_directory.trim().to_string()
+    } else {
+        provider.to_string()
+    }
+}
+
+// ---------- 账户密钥 ----------
 
 struct AcmeAccountKey {
     pair: EcdsaKeyPair,
@@ -51,6 +95,8 @@ struct AcmeAccountKey {
 
 impl AcmeAccountKey {
     fn load_or_create(ssl_dir: &Path) -> Result<Self, AppError> {
+        static INIT: Mutex<()> = Mutex::new(());
+        let _lock = INIT.lock().expect("account key lock poisoned");
         fs::create_dir_all(ssl_dir)
             .map_err(|e| AppError::Internal(format!("创建 SSL 目录失败: {}", e)))?;
         let key_file = ssl_dir.join("acme_account_p256.pk8");
@@ -62,16 +108,15 @@ impl AcmeAccountKey {
             let doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
                 .map_err(|_| AppError::Internal("生成 ACME P-256 账户密钥失败".to_string()))?;
             let bytes = doc.as_ref().to_vec();
-            fs::write(&key_file, &bytes)
-                .map_err(|e| AppError::Forbidden(format!("保存 ACME 账户密钥失败: {}", e)))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600));
-            }
+            let mut tmp = tempfile::NamedTempFile::new_in(ssl_dir)
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            tmp.write_all(&bytes)
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            tmp.persist_noclobber(&key_file)
+                .map_err(|e| AppError::Forbidden(format!("保存 ACME 账户密钥失败: {e}")))?;
+            ssl::restrict_key_permissions_pub(&key_file);
             bytes
         };
-
         Self::from_pkcs8(&pkcs8_bytes)
     }
 
@@ -85,7 +130,7 @@ impl AcmeAccountKey {
         }
         let x_b64 = B64URL.encode(&pub_bytes[1..33]);
         let y_b64 = B64URL.encode(&pub_bytes[33..65]);
-        // RFC 7638 canonical lexicographic JSON keys: crv, kty, x, y
+        // RFC 7638：按字典序排列的 crv, kty, x, y
         let canonical_jwk = format!(
             r#"{{"crv":"P-256","kty":"EC","x":"{}","y":"{}"}}"#,
             x_b64, y_b64
@@ -100,12 +145,7 @@ impl AcmeAccountKey {
     }
 
     fn jwk_value(&self) -> Value {
-        json!({
-            "kty": "EC",
-            "crv": "P-256",
-            "x": self.x_b64,
-            "y": self.y_b64,
-        })
+        json!({ "kty": "EC", "crv": "P-256", "x": self.x_b64, "y": self.y_b64 })
     }
 
     fn key_authorization(&self, token: &str) -> String {
@@ -113,8 +153,7 @@ impl AcmeAccountKey {
     }
 
     fn dns01_txt_value(&self, token: &str) -> String {
-        let ka = self.key_authorization(token);
-        B64URL.encode(Sha256::digest(ka.as_bytes()))
+        B64URL.encode(Sha256::digest(self.key_authorization(token).as_bytes()))
     }
 
     fn sign_jws(
@@ -125,18 +164,10 @@ impl AcmeAccountKey {
         payload: Option<&Value>,
     ) -> Result<String, AppError> {
         let protected = match kid {
-            Some(account_url) => json!({
-                "alg": "ES256",
-                "kid": account_url,
-                "nonce": nonce,
-                "url": url,
-            }),
-            None => json!({
-                "alg": "ES256",
-                "jwk": self.jwk_value(),
-                "nonce": nonce,
-                "url": url,
-            }),
+            Some(account_url) => {
+                json!({ "alg": "ES256", "kid": account_url, "nonce": nonce, "url": url })
+            }
+            None => json!({ "alg": "ES256", "jwk": self.jwk_value(), "nonce": nonce, "url": url }),
         };
         let protected_b64 = B64URL.encode(protected.to_string().as_bytes());
         let payload_b64 = match payload {
@@ -144,119 +175,163 @@ impl AcmeAccountKey {
             None => String::new(), // POST-as-GET
         };
         let signing_input = format!("{}.{}", protected_b64, payload_b64);
-        let rng = SystemRandom::new();
         let sig = self
             .pair
-            .sign(&rng, signing_input.as_bytes())
+            .sign(&SystemRandom::new(), signing_input.as_bytes())
             .map_err(|_| AppError::Internal("ACME ES256 JWS 签名失败".to_string()))?;
-        let sig_b64 = B64URL.encode(sig.as_ref());
-
         Ok(json!({
             "protected": protected_b64,
             "payload": payload_b64,
-            "signature": sig_b64,
+            "signature": B64URL.encode(sig.as_ref()),
         })
         .to_string())
     }
 }
 
-struct HttpResponse {
-    status: u16,
-    headers: HashMap<String, String>,
-    body: String,
+/// RFC 8555 §7.3.4 外部账户绑定：用 CA 下发的 HMAC 密钥对账户公钥做 HS256 签名。
+fn eab_jws(eab: &EabCredential, jwk: &Value, url: &str) -> Result<Value, AppError> {
+    let protected = json!({ "alg": "HS256", "kid": eab.kid.trim(), "url": url });
+    let protected_b64 = B64URL.encode(protected.to_string().as_bytes());
+    let payload_b64 = B64URL.encode(jwk.to_string().as_bytes());
+    let normalized: String = eab
+        .hmac_key
+        .trim()
+        .trim_end_matches('=')
+        .chars()
+        .map(|c| match c {
+            '+' => '-',
+            '/' => '_',
+            other => other,
+        })
+        .collect();
+    let key = B64URL
+        .decode(normalized.as_bytes())
+        .map_err(|_| AppError::BadRequest("EAB HMAC Key 不是有效的 Base64 编码".to_string()))?;
+    let mut mac = Hmac::<Sha256>::new_from_slice(&key)
+        .map_err(|_| AppError::Internal("HMAC 初始化失败".to_string()))?;
+    mac.update(format!("{}.{}", protected_b64, payload_b64).as_bytes());
+    Ok(json!({
+        "protected": protected_b64,
+        "payload": payload_b64,
+        "signature": B64URL.encode(mac.finalize().into_bytes()),
+    }))
 }
 
-fn curl_request(
-    method: &str,
-    url: &str,
-    headers: &[(&str, &str)],
-    body: Option<&str>,
-) -> Result<HttpResponse, AppError> {
-    let mut args: Vec<String> = vec![
-        "-sS".to_string(),
-        "-i".to_string(),
-        "--connect-timeout".to_string(),
-        "15".to_string(),
-        "--max-time".to_string(),
-        "45".to_string(),
-        "-X".to_string(),
-        method.to_string(),
-    ];
-    for (k, v) in headers {
-        args.push("-H".to_string());
-        args.push(format!("{}: {}", k, v));
-    }
-    if body.is_some() {
-        args.push("--data-binary".to_string());
-        args.push("@-".to_string());
-    }
-    args.push(url.to_string());
+// ---------- CA 选择 ----------
 
-    let mut child = Command::new("curl")
-        .args(&args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| AppError::Internal(format!("调用 curl 失败（ACME 签发需要系统安装 curl）: {}", e)))?;
-
-    if let Some(b) = body
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        let _ = stdin.write_all(b.as_bytes());
-    }
-
-    let out = child
-        .wait_with_output()
-        .map_err(|e| AppError::Internal(format!("等待网络请求失败: {}", e)))?;
-    if !out.status.success() {
-        return Err(AppError::BadRequest(format!(
-            "请求 {} 失败: {}",
-            url,
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-
-    parse_raw_http_response(&String::from_utf8_lossy(&out.stdout))
+struct CaEndpoint {
+    directory: String,
+    eab: Option<EabCredential>,
+    email: String,
+    label: &'static str,
 }
 
-fn parse_raw_http_response(raw: &str) -> Result<HttpResponse, AppError> {
-    // Handle HTTP/1.1 100 Continue or redirects if any; locate last HTTP status block
-    let mut rest = raw;
-    loop {
-        let (sep_idx, sep_len) = if let Some(idx) = rest.find("\r\n\r\n") {
-            (idx, 4)
-        } else if let Some(idx) = rest.find("\n\n") {
-            (idx, 2)
-        } else {
-            return Err(AppError::Internal("无法解析 HTTP 响应头".to_string()));
-        };
-        let head = &rest[..sep_idx];
-        let after = &rest[sep_idx + sep_len..];
-        let first_line = head.lines().next().unwrap_or("");
-        let status = first_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
-
-        if status == 100 && after.starts_with("HTTP/") {
-            rest = after;
-            continue;
-        }
-
-        let mut map = HashMap::new();
-        for line in head.lines().skip(1) {
-            if let Some((k, v)) = line.split_once(':') {
-                map.insert(k.trim().to_lowercase(), v.trim().to_string());
-            }
-        }
-        return Ok(HttpResponse {
-            status,
-            headers: map,
-            body: after.to_string(),
-        });
+fn fetch_zerossl_eab(email: &str, proxy: Option<&str>) -> Result<EabCredential, AppError> {
+    let resp = httpc::request(
+        "POST",
+        "https://api.zerossl.com/acme/eab-credentials-email",
+        &[("Content-Type", "application/x-www-form-urlencoded")],
+        Some(&format!("email={}", httpc::url_encode(email))),
+        &RequestOptions {
+            proxy,
+            connect_timeout_secs: Some(15),
+            max_time_secs: Some(30),
+        },
+    )?;
+    let v: Value = serde_json::from_str(&resp.body).unwrap_or_default();
+    match (
+        v["success"].as_bool(),
+        v["eab_kid"].as_str(),
+        v["eab_hmac_key"].as_str(),
+    ) {
+        (Some(true), Some(kid), Some(key)) => Ok(EabCredential {
+            kid: kid.to_string(),
+            hmac_key: key.to_string(),
+        }),
+        _ => Err(AppError::BadRequest(format!(
+            "自动获取 ZeroSSL EAB 失败 (HTTP {}): {}。可在 ZeroSSL 控制台 Developer 页面生成 EAB 后手动填写",
+            resp.status,
+            resp.body.chars().take(300).collect::<String>()
+        ))),
     }
+}
+
+fn resolve_ca(
+    state: &AppState,
+    cert: &SslCertificate,
+    proxy: Option<&str>,
+    logger: &AcmeLogger,
+) -> Result<CaEndpoint, AppError> {
+    let mut settings = load_acme_settings(&state.db);
+    let email = settings.email.trim().to_string();
+    let directory = match cert.provider.as_str() {
+        "letsencrypt" => LETSENCRYPT_PROD_DIR.to_string(),
+        "letsencrypt_staging" => LETSENCRYPT_STAGING_DIR.to_string(),
+        "zerossl" => ZEROSSL_DIR.to_string(),
+        "google" => GOOGLE_DIR.to_string(),
+        "custom" if cert.acme_directory.starts_with("https://") => cert.acme_directory.clone(),
+        "custom" => {
+            return Err(AppError::BadRequest(
+                "自定义 CA 未填写有效的 ACME 目录地址".to_string(),
+            ));
+        }
+        other => {
+            return Err(AppError::BadRequest(format!(
+                "不支持的证书颁发机构: {}",
+                other
+            )));
+        }
+    };
+    let key = eab_key_for(&cert.provider, &cert.acme_directory);
+    let mut eab = settings
+        .eab
+        .get(&key)
+        .filter(|e| !e.kid.trim().is_empty() && !e.hmac_key.trim().is_empty())
+        .cloned();
+    if cert.provider == "zerossl" && eab.is_none() {
+        if email.is_empty() {
+            return Err(AppError::BadRequest(
+                "ZeroSSL 需要外部账户绑定（EAB）：请在「ACME 账户设置」填写邮箱（面板会自动获取 EAB），或直接填写 ZeroSSL 控制台生成的 EAB".to_string(),
+            ));
+        }
+        logger.log("正在用账户邮箱向 ZeroSSL 自动获取 EAB 凭据...");
+        let cred = fetch_zerossl_eab(&email, proxy)?;
+        settings.eab.insert(key.clone(), cred.clone());
+        save_acme_settings(&state.db, &settings)?;
+        logger.log("已获取并保存 ZeroSSL EAB 凭据");
+        eab = Some(cred);
+    }
+    if cert.provider == "google" && eab.is_none() {
+        return Err(AppError::BadRequest(
+            "Google Trust Services 需要 EAB：在 Google Cloud 执行 `gcloud publicca external-account-keys create` 得到 keyId 与 b64MacKey，填入「ACME 账户设置 → Google」".to_string(),
+        ));
+    }
+    Ok(CaEndpoint {
+        directory,
+        eab,
+        email,
+        label: ssl::acme_provider_label(&cert.provider),
+    })
+}
+
+// ---------- ACME 会话 ----------
+
+#[derive(Debug, Deserialize)]
+struct AcmeDirectory {
+    #[serde(rename = "newNonce")]
+    new_nonce: String,
+    #[serde(rename = "newAccount")]
+    new_account: String,
+    #[serde(rename = "newOrder")]
+    new_order: String,
+    #[serde(default)]
+    meta: Option<AcmeDirectoryMeta>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AcmeDirectoryMeta {
+    #[serde(rename = "externalAccountRequired", default)]
+    external_account_required: bool,
 }
 
 struct AcmeSession {
@@ -264,116 +339,220 @@ struct AcmeSession {
     dir: AcmeDirectory,
     nonce: String,
     account_url: String,
+    proxy: Option<String>,
+}
+
+/// 把 ACME problem document 转成可读的错误信息。
+fn problem_message(resp: &HttpResponse) -> String {
+    match serde_json::from_str::<Value>(&resp.body) {
+        Ok(v) if v["type"].is_string() || v["detail"].is_string() => {
+            let t = v["type"]
+                .as_str()
+                .unwrap_or("")
+                .trim_start_matches("urn:ietf:params:acme:error:");
+            let mut s = format!("[{}] {}", t, v["detail"].as_str().unwrap_or(""));
+            for sp in v["subproblems"].as_array().into_iter().flatten() {
+                s.push_str(&format!(
+                    "；{}: {}",
+                    sp["identifier"]["value"].as_str().unwrap_or(""),
+                    sp["detail"].as_str().unwrap_or("")
+                ));
+            }
+            s
+        }
+        _ => format!(
+            "HTTP {}: {}",
+            resp.status,
+            resp.body.trim().chars().take(300).collect::<String>()
+        ),
+    }
+}
+
+fn is_problem(resp: &HttpResponse, kind: &str) -> bool {
+    serde_json::from_str::<Value>(&resp.body)
+        .ok()
+        .and_then(|v| v["type"].as_str().map(|t| t.ends_with(kind)))
+        .unwrap_or(false)
+}
+
+fn retry_after(resp: &HttpResponse, default_secs: u64) -> Duration {
+    let secs = resp
+        .headers
+        .get("retry-after")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default_secs);
+    Duration::from_secs(secs.clamp(1, 30))
 }
 
 impl AcmeSession {
-    fn init(ssl_dir: &Path, directory_url: &str) -> Result<Self, AppError> {
+    fn open(ssl_dir: &Path, ca: &CaEndpoint, proxy: Option<&str>) -> Result<Self, AppError> {
         let acct_key = AcmeAccountKey::load_or_create(ssl_dir)?;
-        let dir_resp = curl_request("GET", directory_url, &[], None)?;
+        let proxy = proxy.map(String::from);
+        let opts = RequestOptions {
+            proxy: proxy.as_deref(),
+            ..Default::default()
+        };
+        let dir_resp = httpc::request("GET", &ca.directory, &[], None, &opts)?;
         if dir_resp.status >= 400 {
             return Err(AppError::BadRequest(format!(
-                "无法读取 ACME 目录 ({}): HTTP {}",
-                directory_url, dir_resp.status
+                "无法读取 ACME 目录 {}: HTTP {}",
+                ca.directory, dir_resp.status
             )));
         }
-        let dir: AcmeDirectory = serde_json::from_str(&dir_resp.body)
-            .map_err(|e| AppError::Internal(format!("解析 ACME Directory 失败: {}", e)))?;
-
-        let nonce_resp = curl_request("HEAD", &dir.new_nonce, &[], None)?;
-        let nonce = nonce_resp
-            .headers
-            .get("replay-nonce")
-            .cloned()
-            .ok_or_else(|| AppError::Internal("ACME 服务器未返回 Replay-Nonce".to_string()))?;
-
+        let dir: AcmeDirectory = serde_json::from_str(&dir_resp.body).map_err(|e| {
+            AppError::BadRequest(format!("{} 不是有效的 ACME 目录: {}", ca.directory, e))
+        })?;
         let mut sess = Self {
             acct_key,
             dir,
-            nonce,
+            nonce: String::new(),
             account_url: String::new(),
+            proxy,
         };
+        sess.refresh_nonce()?;
 
-        // Register or lookup existing account
-        let new_acct_url = sess.dir.new_account.clone();
-        let resp = sess.signed_post(
-            &new_acct_url,
+        // 先查找已有账户；找不到再注册，避免重复消耗一次性 EAB
+        let new_account = sess.dir.new_account.clone();
+        let lookup = sess.post_raw(
+            &new_account,
+            Some(&json!({ "onlyReturnExisting": true })),
             true,
-            Some(&json!({ "termsOfServiceAgreed": true })),
         )?;
-        let loc = resp
+        if lookup.status < 400
+            && let Some(loc) = lookup.headers.get("location")
+        {
+            sess.account_url = loc.clone();
+            return Ok(sess);
+        }
+
+        let mut payload = json!({ "termsOfServiceAgreed": true });
+        if !ca.email.is_empty() {
+            payload["contact"] = json!([format!("mailto:{}", ca.email)]);
+        }
+        let eab_required = sess
+            .dir
+            .meta
+            .as_ref()
+            .is_some_and(|m| m.external_account_required);
+        match &ca.eab {
+            Some(eab) => {
+                payload["externalAccountBinding"] =
+                    eab_jws(eab, &sess.acct_key.jwk_value(), &new_account)?;
+            }
+            None if eab_required => {
+                return Err(AppError::BadRequest(format!(
+                    "{} 要求外部账户绑定（EAB），请先在「ACME 账户设置」填写 EAB Key ID 与 HMAC Key",
+                    ca.label
+                )));
+            }
+            None => {}
+        }
+        let resp = sess.post_raw(&new_account, Some(&payload), true)?;
+        if resp.status >= 400 {
+            return Err(AppError::BadRequest(format!(
+                "注册 {} 账户失败: {}",
+                ca.label,
+                problem_message(&resp)
+            )));
+        }
+        sess.account_url = resp
             .headers
             .get("location")
             .cloned()
-            .ok_or_else(|| AppError::BadRequest(format!("注册 ACME 账户失败: {}", resp.body)))?;
-        sess.account_url = loc;
+            .ok_or_else(|| AppError::BadRequest("ACME 服务器未返回账户地址".to_string()))?;
         Ok(sess)
     }
 
-    fn refresh_nonce(&mut self) -> Result<(), AppError> {
-        let resp = curl_request("HEAD", &self.dir.new_nonce, &[], None)?;
-        if let Some(n) = resp.headers.get("replay-nonce") {
-            self.nonce = n.clone();
+    fn opts(&self) -> RequestOptions<'_> {
+        RequestOptions {
+            proxy: self.proxy.as_deref(),
+            ..Default::default()
         }
+    }
+
+    fn refresh_nonce(&mut self) -> Result<(), AppError> {
+        // newNonce 同时支持 HEAD 与 GET；用 GET（204 无正文），避免 curl 对 HEAD 等待正文
+        let resp = httpc::request("GET", &self.dir.new_nonce, &[], None, &self.opts())?;
+        self.nonce =
+            resp.headers.get("replay-nonce").cloned().ok_or_else(|| {
+                AppError::BadRequest("ACME 服务器未返回 Replay-Nonce".to_string())
+            })?;
         Ok(())
     }
 
-    fn signed_post(
+    /// 发送签名请求并返回原始响应（自动处理 badNonce 重试），HTTP 错误由调用方判断。
+    fn post_raw(
         &mut self,
         url: &str,
-        use_jwk: bool,
         payload: Option<&Value>,
+        use_jwk: bool,
     ) -> Result<HttpResponse, AppError> {
-        for attempt in 0..2 {
-            let kid = if use_jwk {
-                None
-            } else {
-                Some(self.account_url.as_str())
-            };
+        let mut attempt = 0;
+        loop {
+            let kid = (!use_jwk).then_some(self.account_url.as_str());
             let jws = self.acct_key.sign_jws(url, &self.nonce, kid, payload)?;
-            let resp = curl_request(
+            let resp = httpc::request(
                 "POST",
                 url,
                 &[("Content-Type", "application/jose+json")],
                 Some(&jws),
+                &self.opts(),
             )?;
-            if let Some(next_nonce) = resp.headers.get("replay-nonce") {
-                self.nonce = next_nonce.clone();
+            match resp.headers.get("replay-nonce") {
+                Some(n) => self.nonce = n.clone(),
+                None => self.refresh_nonce()?,
             }
-            if resp.status == 400
-                && resp.body.contains("badNonce")
-                && attempt == 0
-            {
-                let _ = self.refresh_nonce();
+            attempt += 1;
+            if resp.status == 400 && is_problem(&resp, "badNonce") && attempt < 3 {
                 continue;
-            }
-            if resp.status >= 400 {
-                return Err(AppError::BadRequest(format!(
-                    "ACME 接口返回错误 (HTTP {}): {}",
-                    resp.status,
-                    resp.body.trim()
-                )));
             }
             return Ok(resp);
         }
-        Err(AppError::Internal("ACME 请求重试次数耗尽".to_string()))
+    }
+
+    fn post(
+        &mut self,
+        url: &str,
+        payload: Option<&Value>,
+    ) -> Result<(HttpResponse, Value), AppError> {
+        let resp = self.post_raw(url, payload, false)?;
+        if resp.status >= 400 {
+            return Err(AppError::BadRequest(format!(
+                "ACME 请求失败: {}",
+                problem_message(&resp)
+            )));
+        }
+        let v = serde_json::from_str(&resp.body).unwrap_or(Value::Null);
+        Ok((resp, v))
     }
 }
 
+// ---------- 日志 ----------
+
+#[derive(Clone)]
 struct AcmeLogger {
-    global_log: std::path::PathBuf,
-    cert_log: std::path::PathBuf,
+    global_log: PathBuf,
+    cert_log: PathBuf,
     label: String,
 }
 
 impl AcmeLogger {
-    fn new(data_dir: &Path, cert_id: &str, label: &str) -> Self {
+    fn new(data_dir: &Path, cert: &SslCertificate) -> Self {
         let logs_dir = data_dir.join("logs");
         let acme_dir = logs_dir.join("acme");
         let _ = fs::create_dir_all(&acme_dir);
+        let label = if cert.name.trim().is_empty() {
+            cert.domains
+                .first()
+                .cloned()
+                .unwrap_or_else(|| cert.id.clone())
+        } else {
+            cert.name.clone()
+        };
         Self {
             global_log: logs_dir.join("acme.log"),
-            cert_log: acme_dir.join(format!("{}.log", cert_id)),
-            label: label.to_string(),
+            cert_log: acme_dir.join(format!("{}.log", cert.id)),
+            label,
         }
     }
 
@@ -388,11 +567,7 @@ impl AcmeLogger {
     }
 }
 
-pub fn read_acme_logs(
-    data_dir: &Path,
-    cert_id: Option<&str>,
-    max_lines: usize,
-) -> String {
+pub fn read_acme_logs(data_dir: &Path, cert_id: Option<&str>, max_lines: usize) -> String {
     let logs_dir = data_dir.join("logs");
     let path = match cert_id.filter(|s| !s.trim().is_empty()) {
         Some(id) => logs_dir.join("acme").join(format!("{}.log", id)),
@@ -409,26 +584,671 @@ pub fn read_acme_logs(
     }
 }
 
-/// Issue or renew an ACME certificate in-place, updating PEM files on disk and metadata.
-pub fn issue_or_renew_acme_cert(
-    data_dir: &Path,
-    cert: &mut SslCertificate,
-    dns_credentials_json: Option<&str>,
-) -> Result<String, AppError> {
-    let label = if cert.name.trim().is_empty() {
-        cert.domains.first().cloned().unwrap_or_else(|| cert.id.clone())
+// ---------- 订单与授权 ----------
+
+struct OrderInfo {
+    order_url: String,
+    finalize_url: String,
+    authz_urls: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingAuthz {
+    authz_url: String,
+    chall_url: String,
+    /// 证书中的域名（通配符保留 `*.`）
+    domain: String,
+    token: String,
+}
+
+impl PendingAuthz {
+    fn dns_fqdn(&self) -> String {
+        format!("_acme-challenge.{}", self.domain.trim_start_matches("*."))
+    }
+}
+
+fn create_order(sess: &mut AcmeSession, domains: &[String]) -> Result<OrderInfo, AppError> {
+    let identifiers: Vec<Value> = domains
+        .iter()
+        .map(|d| json!({ "type": "dns", "value": d }))
+        .collect();
+    let url = sess.dir.new_order.clone();
+    let (resp, order) = sess.post(&url, Some(&json!({ "identifiers": identifiers })))?;
+    let order_url = resp
+        .headers
+        .get("location")
+        .cloned()
+        .ok_or_else(|| AppError::BadRequest("ACME 订单缺少 Location 地址".to_string()))?;
+    order_from_json(order_url, &order)
+}
+
+fn order_from_json(order_url: String, order: &Value) -> Result<OrderInfo, AppError> {
+    let finalize_url = order["finalize"]
+        .as_str()
+        .ok_or_else(|| AppError::BadRequest(format!("ACME 订单缺少 finalize 地址: {}", order)))?
+        .to_string();
+    let authz_urls = order["authorizations"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(OrderInfo {
+        order_url,
+        finalize_url,
+        authz_urls,
+    })
+}
+
+/// 读取订单的全部授权，返回仍需验证的条目（已 valid 的授权可复用，直接跳过）。
+fn collect_pending_authz(
+    sess: &mut AcmeSession,
+    order: &OrderInfo,
+    want: &str,
+    requested: &[String],
+    logger: &AcmeLogger,
+) -> Result<Vec<PendingAuthz>, AppError> {
+    let mut out = Vec::new();
+    for url in &order.authz_urls {
+        let (_, authz) = sess.post(url, None)?;
+        let base = authz["identifier"]["value"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        let domain = if authz["wildcard"].as_bool() == Some(true) {
+            format!("*.{}", base)
+        } else {
+            base
+        };
+        if !requested.iter().any(|d| d.eq_ignore_ascii_case(&domain)) {
+            return Err(AppError::BadRequest("CA 返回了未申请的授权域名".into()));
+        }
+        match authz["status"].as_str() {
+            Some("valid") => {
+                logger.log(&format!("域名 {} 近期已验证过，复用授权", domain));
+                continue;
+            }
+            Some("pending") => {}
+            other => {
+                return Err(AppError::BadRequest(format!(
+                    "域名 {} 的授权状态异常: {}，请重新申请",
+                    domain,
+                    other.unwrap_or("unknown")
+                )));
+            }
+        }
+        let chall = authz["challenges"]
+            .as_array()
+            .and_then(|a| a.iter().find(|c| c["type"].as_str() == Some(want)))
+            .ok_or_else(|| {
+                AppError::BadRequest(format!("CA 没有为 {} 提供 {} 验证方式", domain, want))
+            })?;
+        out.push(PendingAuthz {
+            authz_url: url.clone(),
+            chall_url: chall["url"].as_str().unwrap_or_default().to_string(),
+            token: chall["token"].as_str().unwrap_or_default().to_string(),
+            domain,
+        });
+    }
+    if out.iter().any(|a| {
+        !a.chall_url.starts_with("https://")
+            || a.token.is_empty()
+            || !a
+                .token
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    }) {
+        return Err(AppError::BadRequest(
+            "CA 返回的验证信息缺少 url 或 token".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
+/// 给常见失败原因附上处理建议。
+fn challenge_hint(detail: &str) -> &'static str {
+    let d = detail.to_ascii_lowercase();
+    if d.contains("timeout during connect") || d.contains("connection refused") {
+        "（CA 连不上本机 80 端口：检查防火墙/安全组；NAT 机器请改用 DNS 验证）"
+    } else if d.contains("no txt record") || d.contains("incorrect txt record") {
+        "（CA 没查到正确的 TXT 记录：确认记录名与值无误，等 DNS 生效后再试）"
+    } else if d.contains("nxdomain") || d.contains("no valid ip addresses") {
+        "（域名没有解析到本机，请先添加 A/AAAA 记录）"
+    } else if d.contains("caa") {
+        "（域名的 CAA 记录不允许该 CA 签发）"
     } else {
-        cert.name.clone()
-    };
-    let logger = AcmeLogger::new(data_dir, &cert.id, &label);
+        ""
+    }
+}
+
+/// 一次性触发所有挑战，然后并行轮询授权结果。
+fn validate_authorizations(
+    sess: &mut AcmeSession,
+    authzs: &[PendingAuthz],
+    logger: &AcmeLogger,
+) -> Result<(), AppError> {
+    for a in authzs {
+        sess.post(&a.chall_url, Some(&json!({})))?;
+    }
     logger.log(&format!(
-        "========== 开始签发/续期: 域名=[{}] 验证=[{}] CA=[{}] ==========",
+        "已通知 CA 验证 {} 个域名，等待结果...",
+        authzs.len()
+    ));
+    let deadline = Instant::now() + AUTHZ_TIMEOUT;
+    let mut pending: Vec<&PendingAuthz> = authzs.iter().collect();
+    let mut delay = Duration::from_secs(3);
+    while !pending.is_empty() {
+        if Instant::now() > deadline {
+            let names: Vec<&str> = pending.iter().map(|a| a.domain.as_str()).collect();
+            return Err(AppError::BadRequest(format!(
+                "等待 CA 验证超时：{}",
+                names.join(", ")
+            )));
+        }
+        thread::sleep(delay);
+        let mut still = Vec::new();
+        for a in pending {
+            let (resp, authz) = sess.post(&a.authz_url, None)?;
+            delay = retry_after(&resp, 3);
+            match authz["status"].as_str() {
+                Some("valid") => logger.log(&format!("域名 {} 验证通过", a.domain)),
+                Some("pending") | Some("processing") => still.push(a),
+                other => {
+                    let detail = authz["challenges"]
+                        .as_array()
+                        .and_then(|cs| cs.iter().find_map(|c| c["error"]["detail"].as_str()))
+                        .unwrap_or("CA 未给出原因")
+                        .to_string();
+                    return Err(AppError::BadRequest(format!(
+                        "域名 {} 验证失败（{}）: {}{}",
+                        a.domain,
+                        other.unwrap_or("unknown"),
+                        detail,
+                        challenge_hint(&detail)
+                    )));
+                }
+            }
+        }
+        pending = still;
+    }
+    Ok(())
+}
+
+/// 生成私钥与 CSR、提交订单、下载证书链并原子写入，更新证书元数据。
+fn finalize_and_store(
+    sess: &mut AcmeSession,
+    order: &OrderInfo,
+    cert: &mut SslCertificate,
+    ca_label: &str,
+    logger: &AcmeLogger,
+) -> Result<String, AppError> {
+    logger.log("全部域名验证通过，生成私钥与 CSR 并提交签发...");
+    let mut params = CertificateParams::default();
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    if cert.domains[0].len() <= 64 {
+        params
+            .distinguished_name
+            .push(DnType::CommonName, cert.domains[0].clone());
+    }
+    for d in &cert.domains {
+        let ia5: rcgen::Ia5String = d
+            .clone()
+            .try_into()
+            .map_err(|_| AppError::BadRequest(format!("非法域名格式: {}", d)))?;
+        params.subject_alt_names.push(SanType::DnsName(ia5));
+    }
+    let domain_key =
+        KeyPair::generate().map_err(|e| AppError::Internal(format!("生成域名私钥失败: {}", e)))?;
+    let csr = params
+        .serialize_request(&domain_key)
+        .map_err(|e| AppError::Internal(format!("生成 CSR 失败: {}", e)))?;
+    let (mut resp, mut state_json) = sess.post(
+        &order.finalize_url,
+        Some(&json!({ "csr": B64URL.encode(csr.der()) })),
+    )?;
+
+    let deadline = Instant::now() + ORDER_TIMEOUT;
+    let cert_url = loop {
+        match state_json["status"].as_str() {
+            Some("valid") => {
+                if let Some(u) = state_json["certificate"].as_str() {
+                    break u.to_string();
+                }
+            }
+            Some("invalid") => {
+                return Err(AppError::BadRequest(format!(
+                    "CA 拒绝签发: {}",
+                    state_json["error"]["detail"]
+                        .as_str()
+                        .unwrap_or("订单状态为 invalid")
+                )));
+            }
+            _ => {}
+        }
+        if Instant::now() > deadline {
+            return Err(AppError::BadRequest("等待 CA 签发证书超时".to_string()));
+        }
+        thread::sleep(retry_after(&resp, 3));
+        (resp, state_json) = sess.post(&order.order_url, None)?;
+    };
+
+    let (dl, _) = sess.post(&cert_url, None)?;
+    let fullchain_pem = dl.body.trim().to_string();
+    let meta = ssl::parse_pem_certificate(&fullchain_pem)?;
+    if !cert
+        .domains
+        .iter()
+        .all(|domain| meta.domains.iter().any(|d| domain.eq_ignore_ascii_case(d)))
+    {
+        return Err(AppError::BadRequest(
+            "返回的证书未覆盖全部申请域名，保留原证书".into(),
+        ));
+    }
+    ssl::write_cert_files_atomic(
+        Path::new(&cert.cert_path),
+        Path::new(&cert.key_path),
+        &fullchain_pem,
+        &domain_key.serialize_pem(),
+    )?;
+
+    cert.issuer = meta.issuer;
+    cert.not_before = meta.not_before;
+    cert.not_after = meta.not_after;
+    cert.updated_at = Utc::now().timestamp();
+    let mut status = format!(
+        "{} 签发成功，有效期至 {}",
+        ca_label,
+        chrono::DateTime::from_timestamp(meta.not_after, 0)
+            .map(|dt| dt.format("%Y-%m-%d").to_string())
+            .unwrap_or_default()
+    );
+    if !cert.renew_hook.trim().is_empty() {
+        status.push_str(&format!(" · {}", run_renew_hook(&cert.renew_hook)));
+    }
+    cert.last_renew_status = status.clone();
+    Ok(status)
+}
+
+fn run_renew_hook(hook: &str) -> String {
+    #[cfg(not(windows))]
+    let out = Command::new("/bin/sh").args(["-c", hook.trim()]).output();
+    #[cfg(windows)]
+    let out = Command::new("cmd").args(["/C", hook.trim()]).output();
+    match out {
+        Ok(o) if o.status.success() => "已执行续期 Hook".to_string(),
+        Ok(o) => format!("续期 Hook 退出码 {}", o.status.code().unwrap_or(-1)),
+        Err(e) => format!("续期 Hook 无法执行: {}", e),
+    }
+}
+
+// ---------- HTTP-01 ----------
+
+/// HTTP-01 验证资源：验证文件、临时应答服务或临时 Nginx 验证块。Drop 时全部清理。
+struct Http01Responder {
+    files: Vec<PathBuf>,
+    temp_conf: Option<PathBuf>,
+    nginx_dir: PathBuf,
+    stop: Arc<AtomicBool>,
+    threads: Vec<thread::JoinHandle<()>>,
+    logger: AcmeLogger,
+}
+
+impl Http01Responder {
+    fn start(
+        state: &AppState,
+        cert: &SslCertificate,
+        challenges: &[(String, String, String)], // (domain, token, key_auth)
+        logger: &AcmeLogger,
+    ) -> Result<Self, AppError> {
+        let cfg = state.config_snapshot();
+        let webroot = cfg
+            .data_dir
+            .join("acme-webroot")
+            .join(".well-known")
+            .join("acme-challenge");
+        fs::create_dir_all(&webroot)
+            .map_err(|e| AppError::Internal(format!("创建 HTTP-01 验证目录失败: {}", e)))?;
+        let mut me = Self {
+            files: Vec::new(),
+            temp_conf: None,
+            nginx_dir: cfg.nginx_dir(),
+            stop: Arc::new(AtomicBool::new(false)),
+            threads: Vec::new(),
+            logger: logger.clone(),
+        };
+        let mut tokens = HashMap::new();
+        for (_, token, key_auth) in challenges {
+            let f = webroot.join(token);
+            fs::write(&f, key_auth)
+                .map_err(|e| AppError::Internal(format!("写入验证文件失败: {}", e)))?;
+            me.files.push(f);
+            tokens.insert(token.clone(), key_auth.clone());
+        }
+
+        let listeners = bind_port_80();
+        if !listeners.is_empty() {
+            logger.log("80 端口空闲，启动面板内置的临时验证服务");
+            let tokens = Arc::new(tokens);
+            for l in listeners {
+                let (t, s) = (tokens.clone(), me.stop.clone());
+                me.threads
+                    .push(thread::spawn(move || run_temp_http01_responder(l, t, s)));
+            }
+            return Ok(me);
+        }
+
+        if Command::new("nginx").arg("-v").output().is_err() {
+            logger.log("80 端口已被占用且未检测到 Nginx，验证文件已写入面板验证目录");
+            return Ok(me);
+        }
+        let covered = domains_served_by_sites(state);
+        let uncovered: Vec<&str> = challenges
+            .iter()
+            .map(|(d, _, _)| d.as_str())
+            .filter(|d| !covered.iter().any(|c| c == d))
+            .collect();
+        if uncovered.is_empty() {
+            logger.log("80 端口由 Nginx 提供，域名所在网站已包含验证路径");
+            return Ok(me);
+        }
+        let conf = cfg
+            .nginx_sites_dir()
+            .join(format!("zz-acme-{}.conf", cert.id));
+        let root = websites_quote(&cfg.data_dir.join("acme-webroot"));
+        let body = format!(
+            "# zmpanel 临时 ACME HTTP-01 验证，签发结束后自动删除\nserver {{\n    listen 80;\n    listen [::]:80;\n    server_name {};\n    location ^~ /.well-known/acme-challenge/ {{\n        root {};\n        default_type \"text/plain\";\n        allow all;\n    }}\n    location / {{\n        return 404;\n    }}\n}}\n",
+            uncovered.join(" "),
+            root
+        );
+        fs::write(&conf, body)
+            .map_err(|e| AppError::Forbidden(format!("写入临时 Nginx 验证配置失败: {}", e)))?;
+        me.temp_conf = Some(conf);
+        logger.log(&format!(
+            "为未建站的域名 {} 生成临时 Nginx 验证配置并重载",
+            uncovered.join(", ")
+        ));
+        crate::websites::sync_and_reload_system_nginx(&me.nginx_dir)?;
+        Ok(me)
+    }
+}
+
+impl Drop for Http01Responder {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+        for f in &self.files {
+            let _ = fs::remove_file(f);
+        }
+        if let Some(conf) = self.temp_conf.take() {
+            let _ = fs::remove_file(&conf);
+            if let Err(e) = crate::websites::sync_and_reload_system_nginx(&self.nginx_dir) {
+                self.logger
+                    .log(&format!("移除临时 Nginx 验证配置后重载失败: {}", e));
+            }
+        }
+    }
+}
+
+fn websites_quote(p: &Path) -> String {
+    crate::websites::quote_nginx_path(&crate::files::normalize_display_path(p))
+}
+
+/// 面板网站中已经包含 HTTP-01 验证路径的域名。
+fn domains_served_by_sites(state: &AppState) -> Vec<String> {
+    state
+        .db
+        .list_websites()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| {
+            s.custom_nginx
+                .as_deref()
+                .is_none_or(|c| c.trim().is_empty() || c.contains("acme-challenge"))
+        })
+        .flat_map(|s| s.domains)
+        .map(|d| d.to_ascii_lowercase())
+        .collect()
+}
+
+/// Bind IPv4 and IPv6 separately so a free IPv6 socket cannot hide an
+/// existing IPv4 Nginx listener, or prevent a reload of its configuration.
+fn bind_port_80() -> Vec<TcpListener> {
+    use socket2::{Domain, Socket, Type};
+    let Ok(v4) = TcpListener::bind("0.0.0.0:80") else {
+        return Vec::new();
+    };
+    if v4.set_nonblocking(true).is_err() {
+        return Vec::new();
+    }
+    let mut out = vec![v4];
+    if let Ok(s) = Socket::new(Domain::IPV6, Type::STREAM, None)
+        && s.set_only_v6(true).is_ok()
+        && s.bind(&std::net::SocketAddr::from(([0u16; 8], 80)).into())
+            .is_ok()
+        && s.listen(32).is_ok()
+        && s.set_nonblocking(true).is_ok()
+    {
+        out.push(s.into());
+    }
+    out
+}
+
+fn run_temp_http01_responder(
+    listener: TcpListener,
+    tokens: Arc<HashMap<String, String>>,
+    stop: Arc<AtomicBool>,
+) {
+    while !stop.load(Ordering::Relaxed) {
+        let Ok((mut stream, _)) = listener.accept() else {
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        };
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        let mut buf = [0u8; 2048];
+        let Ok(n) = stream.read(&mut buf) else {
+            continue;
+        };
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let path = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .unwrap_or("");
+        let resp = match path
+            .strip_prefix("/.well-known/acme-challenge/")
+            .and_then(|tok| tokens.get(tok))
+        {
+            Some(body) => format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            ),
+            None => {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found"
+                    .to_string()
+            }
+        };
+        let _ = stream.write_all(resp.as_bytes());
+    }
+}
+
+/// 触发验证前在本机按域名请求一次验证文件，确认 80 端口确实能返回正确内容。
+fn http01_self_check(
+    challenges: &[(String, String, String)],
+    logger: &AcmeLogger,
+) -> Result<(), AppError> {
+    let local = RequestOptions {
+        proxy: None,
+        connect_timeout_secs: Some(5),
+        max_time_secs: Some(10),
+    };
+    for (domain, token, key_auth) in challenges {
+        let path = format!("/.well-known/acme-challenge/{}", token);
+        let fetch = || {
+            httpc::request(
+                "GET",
+                &format!("http://127.0.0.1{}", path),
+                &[("Host", domain)],
+                None,
+                &local,
+            )
+        };
+        let served = |r: &Result<HttpResponse, AppError>| matches!(r, Ok(r) if r.status == 200 && r.body.trim() == key_auth);
+        // Nginx reload 是异步的，旧 worker 退出前可能仍按旧配置响应，短暂重试几次
+        let mut resp = fetch();
+        for _ in 0..4 {
+            if served(&resp) {
+                break;
+            }
+            thread::sleep(Duration::from_secs(1));
+            resp = fetch();
+        }
+        match resp {
+            Ok(r) if r.status == 200 && r.body.trim() == key_auth => {}
+            Ok(r) => {
+                return Err(AppError::BadRequest(format!(
+                    "本机自检失败：http://{}{} 返回 HTTP {}，内容不是验证值。80 端口可能被其他程序或配置接管；NAT 机器请改用 DNS 验证",
+                    domain, path, r.status
+                )));
+            }
+            Err(e) => {
+                return Err(AppError::BadRequest(format!(
+                    "本机自检失败：无法访问本机 80 端口（{}）。请确认 Nginx 正在运行，或改用 DNS 验证",
+                    e
+                )));
+            }
+        }
+        // 公网自检只做提示：NAT 回环、DNS 未生效等都可能导致本机访问不到自己的公网地址
+        let public = httpc::request(
+            "GET",
+            &format!("http://{}{}", domain, path),
+            &[],
+            None,
+            &local,
+        );
+        match public {
+            Ok(r) if r.status == 200 && r.body.trim() == key_auth => {
+                logger.log(&format!("{} 公网访问验证文件正常", domain));
+            }
+            Ok(r) => logger.log(&format!(
+                "提示：从本机按域名访问 {} 得到 HTTP {}，请确认域名已解析到本机",
+                domain, r.status
+            )),
+            Err(_) => logger.log(&format!(
+                "提示：从本机按域名访问 {} 失败（可能是 NAT 不支持回环或解析未生效），继续交给 CA 验证",
+                domain
+            )),
+        }
+    }
+    logger.log("本机自检通过：80 端口能正确返回验证文件");
+    Ok(())
+}
+
+// ---------- DNS-01（API） ----------
+
+/// 已添加的 TXT 记录，Drop 时自动删除。
+struct DnsRecordsGuard<'a> {
+    client: DnsClient<'a>,
+    handles: Vec<TxtRecordHandle>,
+    logger: AcmeLogger,
+}
+
+impl Drop for DnsRecordsGuard<'_> {
+    fn drop(&mut self) {
+        for h in self.handles.drain(..) {
+            match self.client.delete_txt(&h) {
+                Ok(()) => self.logger.log(&format!("已清理 TXT 记录 {}", h.fqdn)),
+                Err(e) => self.logger.log(&format!(
+                    "清理 TXT 记录 {} 失败（可到 DNS 控制台手动删除）: {}",
+                    h.fqdn, e
+                )),
+            }
+        }
+    }
+}
+
+/// 等待所有 TXT 记录在权威 DNS 上生效；超时或无法判断时交给 CA 决定。
+fn wait_for_txt(records: &[(String, String)], logger: &AcmeLogger) {
+    let deadline = Instant::now() + DNS_PROPAGATION_TIMEOUT;
+    let mut round = 0;
+    loop {
+        round += 1;
+        let results: Vec<(&String, TxtProbe)> = records
+            .iter()
+            .map(|(fqdn, value)| (fqdn, dns_probe::probe_txt(fqdn, value)))
+            .collect();
+        if results.iter().all(|(_, r)| r.is_visible()) {
+            logger.log("所有 TXT 记录已在权威 DNS 生效");
+            return;
+        }
+        if results
+            .iter()
+            .all(|(_, r)| !matches!(r, TxtProbe::NotVisible(_)))
+        {
+            logger.log(&format!(
+                "无法检测 DNS 生效情况（{}），等待 30 秒后继续",
+                results
+                    .iter()
+                    .map(|(_, r)| r.detail())
+                    .find(|d| !d.is_empty())
+                    .unwrap_or("")
+            ));
+            thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        for (fqdn, r) in &results {
+            if !r.is_visible() {
+                logger.log(&format!(
+                    "第 {} 次检测：{} 尚未生效（{}）",
+                    round,
+                    fqdn,
+                    r.detail()
+                ));
+            }
+        }
+        if Instant::now() > deadline {
+            logger.log("等待 DNS 生效超时，仍继续提交 CA 验证");
+            return;
+        }
+        thread::sleep(Duration::from_secs(10));
+    }
+}
+
+// ---------- 自动签发（HTTP-01 / DNS API） ----------
+
+fn load_dns_account(state: &AppState, cert: &SslCertificate) -> Result<DnsAccount, AppError> {
+    let id = cert.dns_account_id.as_deref().ok_or_else(|| {
+        AppError::BadRequest("该证书未关联 DNS API 账号，请在证书设置里选择 DNS 账号".to_string())
+    })?;
+    state
+        .db
+        .get_dns_account(id)
+        .map_err(|e| AppError::Internal(e.to_string()))?
+        .ok_or_else(|| {
+            AppError::BadRequest("关联的 DNS API 账号已被删除，请重新选择 DNS 账号".to_string())
+        })
+}
+
+pub fn is_manual_dns(cert: &SslCertificate) -> bool {
+    cert.challenge_type == "dns01" && cert.dns_provider.as_deref() == Some(dns_providers::MANUAL)
+}
+
+/// 自动签发或续期（HTTP-01、DNS API）。成功时更新 `cert` 的证书文件与有效期。
+pub fn issue_certificate(state: &AppState, cert: &mut SslCertificate) -> Result<String, AppError> {
+    let logger = AcmeLogger::new(&state.config_snapshot().data_dir, cert);
+    logger.log(&format!(
+        "========== 开始签发: 域名=[{}] 验证=[{}] CA=[{}] ==========",
         cert.domains.join(", "),
         cert.challenge_type,
         cert.provider
     ));
-
-    let res = issue_or_renew_inner(data_dir, cert, dns_credentials_json, &logger);
+    let res = issue_inner(state, cert, &logger);
     match &res {
         Ok(msg) => logger.log(&format!("[成功] {}", msg)),
         Err(err) => logger.log(&format!("[失败] {}", err)),
@@ -436,889 +1256,502 @@ pub fn issue_or_renew_acme_cert(
     res
 }
 
-fn issue_or_renew_inner(
-    data_dir: &Path,
+fn issue_inner(
+    state: &AppState,
     cert: &mut SslCertificate,
-    dns_credentials_json: Option<&str>,
     logger: &AcmeLogger,
 ) -> Result<String, AppError> {
     if cert.domains.is_empty() {
         return Err(AppError::BadRequest("证书未配置任何域名".to_string()));
     }
-    let has_wildcard = cert.domains.iter().any(|d| d.starts_with("*."));
-    if has_wildcard && cert.challenge_type != "dns01" {
+    if is_manual_dns(cert) {
         return Err(AppError::BadRequest(
-            "通配符域名（*.example.com）按 CA 规定必须使用 DNS-01 验证方式".to_string(),
+            "手动 DNS 验证需要在证书中心获取 TXT 记录、添加后再完成签发".to_string(),
         ));
     }
+    let want = match cert.challenge_type.as_str() {
+        "http01" => "http-01",
+        "dns01" => "dns-01",
+        other => return Err(AppError::BadRequest(format!("不支持的验证方式: {}", other))),
+    };
+    let dns_account = if want == "dns-01" {
+        Some(load_dns_account(state, cert)?)
+    } else {
+        None
+    };
+    let proxy = outbound_proxy(state);
+    let ca = resolve_ca(state, cert, proxy.as_deref(), logger)?;
+    let ssl_dir = state.config_snapshot().ssl_dir();
+    logger.log(&format!("连接 {} ({})...", ca.label, ca.directory));
+    let mut sess = AcmeSession::open(&ssl_dir, &ca, proxy.as_deref())?;
+    logger.log("ACME 账户就绪，创建证书订单...");
+    let order = create_order(&mut sess, &cert.domains)?;
+    let authzs = collect_pending_authz(&mut sess, &order, want, &cert.domains, logger)?;
 
-    // If user chose ZeroSSL without EAB, attempt local acme.sh fallback first if present; otherwise explain or use LE
-    let dir_url = match cert.provider.as_str() {
-        "letsencrypt_staging" => LETSENCRYPT_STAGING_DIR,
-        "zerossl" => {
-            logger.log("[1/6] 检查本机 acme.sh (ZeroSSL) 环境...");
-            if let Some(msg) = try_local_acme_sh_fallback(data_dir, cert)? {
-                return Ok(msg);
+    if !authzs.is_empty() {
+        match &dns_account {
+            None => {
+                let challenges: Vec<(String, String, String)> = authzs
+                    .iter()
+                    .map(|a| {
+                        (
+                            a.domain.clone(),
+                            a.token.clone(),
+                            sess.acct_key.key_authorization(&a.token),
+                        )
+                    })
+                    .collect();
+                let _responder = Http01Responder::start(state, cert, &challenges, logger)?;
+                http01_self_check(&challenges, logger)?;
+                validate_authorizations(&mut sess, &authzs, logger)?;
             }
+            Some(account) => {
+                let mut guard = DnsRecordsGuard {
+                    client: DnsClient::new(account, proxy.as_deref())?,
+                    handles: Vec::new(),
+                    logger: logger.clone(),
+                };
+                let mut records = Vec::new();
+                for a in &authzs {
+                    let (fqdn, value) = (a.dns_fqdn(), sess.acct_key.dns01_txt_value(&a.token));
+                    logger.log(&format!(
+                        "通过 DNS 账号「{}」添加 TXT 记录 {}",
+                        account.name, fqdn
+                    ));
+                    guard.handles.push(guard.client.create_txt(&fqdn, &value)?);
+                    records.push((fqdn, value));
+                }
+                wait_for_txt(&records, logger);
+                validate_authorizations(&mut sess, &authzs, logger)?;
+            }
+        }
+    }
+    finalize_and_store(&mut sess, &order, cert, ca.label, logger)
+}
+
+// ---------- 手动 DNS（准备 → 检测 → 完成） ----------
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ManualPending {
+    directory: String,
+    order_url: String,
+    finalize_url: String,
+    authz: Vec<PendingAuthz>,
+    values: Vec<String>,
+    /// 每条记录所在的托管区域（用于提示「主机记录」怎么填），未识别为空
+    #[serde(default)]
+    zones: Vec<String>,
+    created_at: i64,
+}
+
+fn manual_key(cert_id: &str) -> String {
+    format!("{}{}", MANUAL_PENDING_PREFIX, cert_id)
+}
+
+fn load_manual_pending(state: &AppState, cert_id: &str) -> Option<ManualPending> {
+    state
+        .db
+        .get_setting(&manual_key(cert_id))
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+}
+
+fn manual_records_of(p: &ManualPending) -> Vec<ManualDnsRecord> {
+    p.authz
+        .iter()
+        .zip(&p.values)
+        .enumerate()
+        .map(|(i, (a, v))| ManualDnsRecord {
+            domain: a.domain.clone(),
+            fqdn: a.dns_fqdn(),
+            value: v.clone(),
+            zone: p.zones.get(i).cloned().unwrap_or_default(),
+        })
+        .collect()
+}
+
+pub fn has_manual_pending(state: &AppState, cert_id: &str) -> bool {
+    load_manual_pending(state, cert_id).is_some()
+}
+
+/// 证书列表里展示用：尚未完成的手动 TXT 记录。
+pub fn manual_pending_records(state: &AppState, cert_id: &str) -> Vec<ManualDnsRecord> {
+    load_manual_pending(state, cert_id)
+        .map(|p| manual_records_of(&p))
+        .unwrap_or_default()
+}
+
+pub fn manual_cancel(state: &AppState, cert_id: &str) -> Result<(), AppError> {
+    state
+        .db
+        .delete_setting(&manual_key(cert_id))
+        .map_err(|e| AppError::Internal(e.to_string()))
+}
+
+/// 第一步：创建订单并返回需要手动添加的 TXT 记录。
+pub fn manual_prepare(
+    state: &AppState,
+    cert: &SslCertificate,
+) -> Result<Vec<ManualDnsRecord>, AppError> {
+    if !is_manual_dns(cert) {
+        return Err(AppError::BadRequest(
+            "该证书不是手动 DNS 验证方式".to_string(),
+        ));
+    }
+    let logger = AcmeLogger::new(&state.config_snapshot().data_dir, cert);
+    logger.log(&format!(
+        "========== 手动 DNS 验证：为 [{}] 创建订单 ==========",
+        cert.domains.join(", ")
+    ));
+    let res = (|| -> Result<Vec<ManualDnsRecord>, AppError> {
+        let proxy = outbound_proxy(state);
+        let ca = resolve_ca(state, cert, proxy.as_deref(), &logger)?;
+        let mut sess =
+            AcmeSession::open(&state.config_snapshot().ssl_dir(), &ca, proxy.as_deref())?;
+        let order = create_order(&mut sess, &cert.domains)?;
+        let authz = collect_pending_authz(&mut sess, &order, "dns-01", &cert.domains, &logger)?;
+        let values = authz
+            .iter()
+            .map(|a| sess.acct_key.dns01_txt_value(&a.token))
+            .collect();
+        let zones = authz
+            .iter()
+            .map(|a| dns_probe::find_zone(&a.dns_fqdn()).unwrap_or_default())
+            .collect();
+        let pending = ManualPending {
+            directory: ca.directory,
+            order_url: order.order_url,
+            finalize_url: order.finalize_url,
+            authz,
+            values,
+            zones,
+            created_at: Utc::now().timestamp(),
+        };
+        let raw = serde_json::to_string(&pending).map_err(|e| AppError::Internal(e.to_string()))?;
+        state
+            .db
+            .set_setting(&manual_key(&cert.id), &raw)
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        Ok(manual_records_of(&pending))
+    })();
+    match &res {
+        Ok(records) if records.is_empty() => {
+            logger.log("所有域名近期已验证过，无需添加 TXT，可直接完成签发")
+        }
+        Ok(records) => {
+            for r in records {
+                logger.log(&format!("请添加 TXT 记录：{} = {}", r.fqdn, r.value));
+            }
+        }
+        Err(e) => logger.log(&format!("[失败] {}", e)),
+    }
+    res
+}
+
+/// 第二步：检测每条 TXT 记录是否已在权威 DNS 生效。
+pub fn manual_check(state: &AppState, cert_id: &str) -> Result<Vec<ManualDnsCheck>, AppError> {
+    let pending = load_manual_pending(state, cert_id)
+        .ok_or_else(|| AppError::BadRequest("请先获取需要添加的 TXT 记录".to_string()))?;
+    Ok(manual_records_of(&pending)
+        .into_iter()
+        .map(|r| {
+            let probe = dns_probe::probe_txt(&r.fqdn, &r.value);
+            ManualDnsCheck {
+                visible: probe.is_visible(),
+                detail: probe.detail().to_string(),
+                fqdn: r.fqdn,
+                value: r.value,
+            }
+        })
+        .collect())
+}
+
+/// 第三步：通知 CA 验证并完成签发（在后台任务中执行）。`force` 跳过本地生效检测。
+fn manual_complete(
+    state: &AppState,
+    cert: &mut SslCertificate,
+    force: bool,
+) -> Result<String, AppError> {
+    let logger = AcmeLogger::new(&state.config_snapshot().data_dir, cert);
+    logger.log("========== 手动 DNS 验证：提交 CA 验证并签发 ==========");
+    let res = (|| -> Result<String, AppError> {
+        let pending = load_manual_pending(state, &cert.id)
+            .ok_or_else(|| AppError::BadRequest("请先获取需要添加的 TXT 记录".to_string()))?;
+        if !force {
+            let not_ready: Vec<String> = manual_records_of(&pending)
+                .into_iter()
+                .filter_map(|r| {
+                    let p = dns_probe::probe_txt(&r.fqdn, &r.value);
+                    (!p.is_visible()).then(|| format!("{}（{}）", r.fqdn, p.detail()))
+                })
+                .collect();
+            if !not_ready.is_empty() {
+                return Err(AppError::BadRequest(format!(
+                    "以下 TXT 记录尚未生效：{}。可稍后重试，确认无误也可选择「跳过检测直接提交」",
+                    not_ready.join("；")
+                )));
+            }
+        }
+        let proxy = outbound_proxy(state);
+        let ca = resolve_ca(state, cert, proxy.as_deref(), &logger)?;
+        if ca.directory != pending.directory {
             return Err(AppError::BadRequest(
-                "ZeroSSL 强制要求 EAB 外部账号密钥绑定；建议选择 Let's Encrypt（内置纯 Rust 免注册直签），或在服务器安装 acme.sh".to_string(),
+                "证书颁发机构已更改，请重新获取 TXT 记录".to_string(),
             ));
         }
-        _ => LETSENCRYPT_PROD_DIR,
+        let mut sess =
+            AcmeSession::open(&state.config_snapshot().ssl_dir(), &ca, proxy.as_deref())?;
+        let (_, order_json) = sess.post(&pending.order_url, None)?;
+        if order_json["status"].as_str() == Some("invalid") {
+            let _ = manual_cancel(state, &cert.id);
+            return Err(AppError::BadRequest(
+                "该订单已失效（验证失败或已过期），请重新获取 TXT 记录".to_string(),
+            ));
+        }
+        let order = OrderInfo {
+            order_url: pending.order_url.clone(),
+            finalize_url: pending.finalize_url.clone(),
+            authz_urls: Vec::new(),
+        };
+        if !pending.authz.is_empty() {
+            validate_authorizations(&mut sess, &pending.authz, &logger)?;
+        }
+        let msg = finalize_and_store(&mut sess, &order, cert, ca.label, &logger)?;
+        let _ = manual_cancel(state, &cert.id);
+        Ok(msg)
+    })();
+    match &res {
+        Ok(msg) => logger.log(&format!("[成功] {}", msg)),
+        Err(err) => logger.log(&format!("[失败] {}", err)),
+    }
+    res
+}
+
+// ---------- 后台签发任务 ----------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiteBinding {
+    pub previous_cert: Option<String>,
+    pub site_id: String,
+    pub force_https: bool,
+}
+
+/// 正在进行的签发任务（证书 ID → 成功后要绑定的网站）。
+#[derive(Default)]
+pub struct AcmeJobs {
+    inner: Mutex<HashMap<String, Option<SiteBinding>>>,
+}
+
+pub struct AcmeJobGuard {
+    jobs: Arc<AcmeJobs>,
+    cert_id: String,
+}
+
+impl Drop for AcmeJobGuard {
+    fn drop(&mut self) {
+        self.jobs.lock().remove(&self.cert_id);
+    }
+}
+
+impl AcmeJobs {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Option<SiteBinding>>> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn is_running(&self, cert_id: &str) -> bool {
+        self.lock().contains_key(cert_id)
+    }
+
+    /// 正在为其签发证书的网站 ID。
+    pub fn binding_site_ids(&self) -> Vec<String> {
+        self.lock()
+            .values()
+            .filter_map(|b| b.as_ref().map(|b| b.site_id.clone()))
+            .collect()
+    }
+
+    pub fn try_begin(
+        self: &Arc<Self>,
+        cert_id: &str,
+        binding: Option<SiteBinding>,
+    ) -> Option<AcmeJobGuard> {
+        let mut map = self.lock();
+        if map.contains_key(cert_id)
+            || binding.as_ref().is_some_and(|b| {
+                map.values()
+                    .flatten()
+                    .any(|other| other.site_id == b.site_id)
+            })
+        {
+            return None;
+        }
+        map.insert(cert_id.to_string(), binding);
+        Some(AcmeJobGuard {
+            jobs: self.clone(),
+            cert_id: cert_id.to_string(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum IssueMode {
+    Auto,
+    ManualComplete { force: bool },
+}
+
+/// 启动后台签发任务，立即返回。同一证书同时只能有一个任务。
+pub fn start_issue_job(
+    state: &AppState,
+    cert_id: &str,
+    mode: IssueMode,
+    binding: Option<SiteBinding>,
+    actor: (String, String),
+) -> Result<(), AppError> {
+    let binding = match state
+        .db
+        .get_setting(&format!("acme_site_{cert_id}"))
+        .map_err(|e| AppError::Internal(e.to_string()))?
+    {
+        Some(raw) => Some(
+            serde_json::from_str::<SiteBinding>(&raw)
+                .map_err(|e| AppError::Internal(e.to_string()))?,
+        ),
+        None => binding,
     };
+    let guard = state
+        .acme_jobs
+        .try_begin(cert_id, binding.clone())
+        .ok_or_else(|| AppError::BadRequest("该证书正在签发中，请稍候".to_string()))?;
+    let st = state.clone();
+    let id = cert_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        run_issue_job(&st, &id, mode, binding, &actor);
+    });
+    Ok(())
+}
 
-    let ssl_dir = data_dir.join("ssl");
-    logger.log(&format!("[1/6] 连接 ACME Directory ({}) 并初始化账户...", dir_url));
-    let mut sess = AcmeSession::init(&ssl_dir, dir_url)?;
-    logger.log(&format!("[2/6] ACME 账户就绪 ({})，正在创建证书订单...", sess.account_url));
+fn run_issue_job(
+    state: &AppState,
+    cert_id: &str,
+    mode: IssueMode,
+    binding: Option<SiteBinding>,
+    actor: &(String, String),
+) {
+    let Ok(Some(mut cert)) = state.db.get_ssl_cert(cert_id) else {
+        warn!("ACME job: certificate {} not found", cert_id);
+        return;
+    };
+    let result = match mode {
+        IssueMode::Auto => issue_certificate(state, &mut cert),
+        IssueMode::ManualComplete { force } => manual_complete(state, &mut cert, force),
+    };
+    match result {
+        Ok(msg) => {
+            let mut detail = msg.clone();
+            if let Err(e) = state.db.upsert_ssl_cert(&cert) {
+                warn!("保存证书 {} 失败: {}", cert.name, e);
+                AcmeLogger::new(&state.config_snapshot().data_dir, &cert)
+                    .log(&format!("保存签发结果失败: {e}"));
+                return;
+            }
+            if binding.is_some()
+                && let Err(e) = state.db.delete_setting(&format!("acme_site_{cert_id}"))
+            {
+                warn!("清理证书绑定记录失败: {e}");
+            }
+            match &binding {
+                Some(b) => match bind_cert_to_site(state, b, &cert) {
+                    Ok(site_name) => {
+                        detail.push_str(&format!(" · 已绑定网站「{}」", site_name));
+                    }
+                    Err(e) => detail.push_str(&format!(" · 绑定网站失败: {}", e)),
+                },
+                None => {
+                    if let Err(e) = crate::websites::reconcile_all_nginx_configs(state) {
+                        detail.push_str(&format!(" · 重载 Nginx 失败: {}", e));
+                    }
+                }
+            }
+            if let Err(e) = state
+                .tls
+                .reload_from_db(&state.db, &state.config_snapshot().data_dir)
+            {
+                warn!("刷新面板 TLS 证书失败: {}", e);
+            }
+            if detail != msg {
+                cert.last_renew_status = detail.clone();
+                let _ = state.db.upsert_ssl_cert(&cert);
+            }
+            let _ = state
+                .db
+                .write_audit(&actor.0, &actor.1, "ssl.acme_issue", &cert.name, &detail);
+        }
+        Err(err) => {
+            cert.last_renew_status = format!("签发失败: {}", err);
+            cert.updated_at = Utc::now().timestamp();
+            let _ = state.db.upsert_ssl_cert(&cert);
+            let _ = state.db.write_audit(
+                &actor.0,
+                &actor.1,
+                "ssl.acme_issue",
+                &cert.name,
+                &cert.last_renew_status,
+            );
+        }
+    }
+}
 
-    // 1. Create ACME Order
-    let identifiers: Vec<Value> = cert
+/// 签发成功后把证书绑定到网站并重写其 Nginx 配置（`nginx -t` 失败会回滚）。
+fn bind_cert_to_site(
+    state: &AppState,
+    binding: &SiteBinding,
+    cert: &SslCertificate,
+) -> Result<String, AppError> {
+    let mut site = state
+        .db
+        .get_website(&binding.site_id)
+        .map_err(|e| AppError::Internal(e.to_string()))?
+        .ok_or_else(|| AppError::NotFound("要绑定的网站已不存在".to_string()))?;
+    if site.ssl_cert_id != binding.previous_cert {
+        return Err(AppError::Conflict("站点证书已被修改，取消自动换绑".into()));
+    }
+    if site.custom_nginx.is_some() {
+        return Err(AppError::Conflict(
+            "站点使用自定义 Nginx 配置，请手动绑定或重置配置".into(),
+        ));
+    }
+    if !site
         .domains
         .iter()
-        .map(|d| json!({ "type": "dns", "value": d }))
-        .collect();
-    let new_order_url = sess.dir.new_order.clone();
-    let order_resp = sess.signed_post(
-        &new_order_url,
-        false,
-        Some(&json!({ "identifiers": identifiers })),
-    )?;
-    let order_url = order_resp.headers.get("location").cloned().unwrap_or_default();
-    let order_json: Value = serde_json::from_str(&order_resp.body)
-        .map_err(|e| AppError::Internal(format!("解析 ACME Order 失败: {}", e)))?;
-
-    let authz_urls: Vec<String> = order_json["authorizations"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let finalize_url = order_json["finalize"]
-        .as_str()
-        .ok_or_else(|| AppError::Internal("ACME Order 缺少 finalize 地址".to_string()))?
-        .to_string();
-
-    let acme_challenge_dir = data_dir
-        .join("acme-webroot")
-        .join(".well-known")
-        .join("acme-challenge");
-    fs::create_dir_all(&acme_challenge_dir)
-        .map_err(|e| AppError::Internal(format!("创建 HTTP-01 验证目录失败: {}", e)))?;
-
-    let mut cleanup_files: Vec<std::path::PathBuf> = Vec::new();
-    let mut cleanup_dns: Vec<DnsCleanupHandle> = Vec::new();
-    let standalone_tokens: Arc<std::sync::Mutex<HashMap<String, String>>> =
-        Arc::new(std::sync::Mutex::new(HashMap::new()));
-    let stop_http = Arc::new(AtomicBool::new(false));
-    let mut standalone_handle = None;
-
-    if cert.challenge_type == "http01" {
-        // If port 80 is free (Nginx not running), spin up a temporary built-in HTTP-01 responder on :80
-        if let Ok(listener) = TcpListener::bind("0.0.0.0:80") {
-            let _ = listener.set_nonblocking(true);
-            let map_clone = standalone_tokens.clone();
-            let stop_clone = stop_http.clone();
-            standalone_handle = Some(thread::spawn(move || {
-                run_temp_http01_responder(listener, map_clone, stop_clone);
-            }));
-        }
+        .filter(|d| d.as_str() != "_" && d.parse::<std::net::IpAddr>().is_err())
+        .all(|d| cert.domains.iter().any(|name| name.eq_ignore_ascii_case(d)))
+    {
+        return Err(AppError::Conflict("站点域名已变化，未自动更换证书".into()));
     }
-
-    let flow_result = (|| -> Result<String, AppError> {
-        // 2. Fulfill all authorizations
-        for authz_url in &authz_urls {
-            let authz_resp = sess.signed_post(authz_url, false, None)?;
-            let authz: Value = serde_json::from_str(&authz_resp.body)
-                .map_err(|e| AppError::Internal(e.to_string()))?;
-            if authz["status"].as_str() == Some("valid") {
-                logger.log("[3/6] 域名授权已处于 valid 状态，跳过重复验证");
-                continue;
-            }
-            let domain = authz["identifier"]["value"]
-                .as_str()
-                .unwrap_or("")
-                .to_string();
-            let want_type = if cert.challenge_type == "dns01" {
-                "dns-01"
-            } else {
-                "http-01"
-            };
-            logger.log(&format!("[3/6] 准备验证域名 {} (方式: {})...", domain, want_type));
-            let chall = authz["challenges"]
-                .as_array()
-                .and_then(|arr| arr.iter().find(|c| c["type"].as_str() == Some(want_type)))
-                .ok_or_else(|| {
-                    AppError::BadRequest(format!(
-                        "CA 未对域名 {} 提供 {} 验证选项",
-                        domain, want_type
-                    ))
-                })?;
-
-            let token = chall["token"]
-                .as_str()
-                .ok_or_else(|| AppError::Internal("Challenge 缺少 token".to_string()))?;
-            let chall_url = chall["url"]
-                .as_str()
-                .ok_or_else(|| AppError::Internal("Challenge 缺少 url".to_string()))?;
-
-            if cert.challenge_type == "dns01" {
-                let txt_val = sess.acct_key.dns01_txt_value(token);
-                let provider_name = cert.dns_provider.as_deref().unwrap_or("cloudflare");
-                let creds = extract_dns_token(dns_credentials_json)?;
-                let fqdn = normalize_acme_fqdn(&domain);
-                logger.log(&format!(
-                    "[4/6] 调用 DNS 服务商 [{}] 添加 TXT 记录 {} ...",
-                    provider_name, fqdn
-                ));
-                let handle = create_dns_txt_record(provider_name, &creds, &domain, &txt_val)?;
-                cleanup_dns.push(handle);
-                logger.log("[4/6] DNS TXT 记录写入成功，等待 8 秒让权威 DNS 节点同步...");
-                thread::sleep(Duration::from_secs(8));
-            } else {
-                let key_auth = sess.acct_key.key_authorization(token);
-                let token_file = acme_challenge_dir.join(token);
-                fs::write(&token_file, &key_auth)
-                    .map_err(|e| AppError::Internal(format!("写入验证文件失败: {}", e)))?;
-                logger.log(&format!(
-                    "[4/6] 已写入 HTTP-01 验证文件 /.well-known/acme-challenge/{}",
-                    token
-                ));
-                cleanup_files.push(token_file);
-                if let Ok(mut guard) = standalone_tokens.lock() {
-                    guard.insert(token.to_string(), key_auth);
-                }
-            }
-
-            // Trigger CA validation
-            logger.log(&format!("[5/6] 已通知 CA 开始核验域名 {}，轮询验证结果...", domain));
-            sess.signed_post(chall_url, false, Some(&json!({})))?;
-
-            // Poll authorization status
-            let mut verified = false;
-            for round in 1..=20 {
-                thread::sleep(Duration::from_secs(2));
-                let poll = sess.signed_post(authz_url, false, None)?;
-                let pjson: Value = serde_json::from_str(&poll.body).unwrap_or_default();
-                match pjson["status"].as_str() {
-                    Some("valid") => {
-                        logger.log(&format!("[5/6] 域名 {} 验证通过 (第 {} 次查询)", domain, round));
-                        verified = true;
-                        break;
-                    }
-                    Some("invalid") => {
-                        return Err(AppError::BadRequest(format!(
-                            "域名 {} 验证未通过: {}",
-                            domain, pjson
-                        )));
-                    }
-                    st => {
-                        logger.log(&format!(
-                            "[5/6] 等待 CA 验证 {} 中 (第 {}/20 次, 状态: {})...",
-                            domain,
-                            round,
-                            st.unwrap_or("pending")
-                        ));
-                    }
-                }
-            }
-            if !verified {
-                return Err(AppError::BadRequest(format!(
-                    "等待域名 {} 验证结果超时",
-                    domain
-                )));
-            }
-        }
-
-        // 3. Generate domain private key & CSR via `rcgen` and finalize order
-        logger.log("[6/6] 生成域名私钥与 CSR，向 CA 请求签发正式证书链...");
-        let mut params = CertificateParams::default();
-        params
-            .distinguished_name
-            .push(DnType::CommonName, cert.domains[0].clone());
-        for d in &cert.domains {
-            let ia5: rcgen::Ia5String = d
-                .clone()
-                .try_into()
-                .map_err(|_| AppError::BadRequest(format!("非法域名格式: {}", d)))?;
-            params.subject_alt_names.push(SanType::DnsName(ia5));
-        }
-        let domain_key = KeyPair::generate()
-            .map_err(|e| AppError::Internal(format!("生成域名私钥失败: {}", e)))?;
-        let csr = params
-            .serialize_request(&domain_key)
-            .map_err(|e| AppError::Internal(format!("生成 CSR 失败: {}", e)))?;
-        let csr_b64 = B64URL.encode(csr.der());
-
-        let fin_resp = sess.signed_post(&finalize_url, false, Some(&json!({ "csr": csr_b64 })))?;
-        let mut order_state: Value = serde_json::from_str(&fin_resp.body).unwrap_or_default();
-
-        if order_state["certificate"].as_str().is_none() && !order_url.is_empty() {
-            for _ in 0..15 {
-                thread::sleep(Duration::from_secs(2));
-                let poll = sess.signed_post(&order_url, false, None)?;
-                order_state = serde_json::from_str(&poll.body).unwrap_or_default();
-                if order_state["certificate"].as_str().is_some() {
-                    break;
-                }
-                if order_state["status"].as_str() == Some("invalid") {
-                    return Err(AppError::BadRequest(format!(
-                        "订单签发失败: {}",
-                        order_state
-                    )));
-                }
-            }
-        }
-
-        let cert_url = order_state["certificate"]
-            .as_str()
-            .ok_or_else(|| AppError::BadRequest("ACME 订单未返回证书下载链接".to_string()))?;
-
-        // 4. Download fullchain PEM
-        let cert_dl = sess.signed_post(cert_url, false, None)?;
-        let fullchain_pem = cert_dl.body.trim().to_string();
-        let privkey_pem = domain_key.serialize_pem();
-        let meta = ssl::parse_pem_certificate(&fullchain_pem)?;
-
-        let cert_folder = ssl_dir.join(&cert.id);
-        fs::create_dir_all(&cert_folder)
-            .map_err(|e| AppError::Internal(format!("创建证书存储目录失败: {}", e)))?;
-        let cert_path = cert_folder.join("fullchain.pem");
-        let key_path = cert_folder.join("privkey.pem");
-        fs::write(&cert_path, &fullchain_pem)
-            .map_err(|e| AppError::Forbidden(format!("写入证书文件失败: {}", e)))?;
-        fs::write(&key_path, &privkey_pem)
-            .map_err(|e| AppError::Forbidden(format!("写入私钥文件失败: {}", e)))?;
-        ssl::restrict_key_permissions_pub(&key_path);
-
-        let now = Utc::now().timestamp();
-        cert.issuer = meta.issuer;
-        cert.not_before = meta.not_before;
-        cert.not_after = meta.not_after;
-        cert.cert_path = crate::files::normalize_display_path(&cert_path);
-        cert.key_path = crate::files::normalize_display_path(&key_path);
-        cert.updated_at = now;
-
-        let mut status_msg = format!(
-            "ACME 签发成功（有效期至 {}）",
-            chrono::DateTime::from_timestamp(meta.not_after, 0)
-                .map(|dt| dt.format("%Y-%m-%d").to_string())
-                .unwrap_or_default()
-        );
-        if !cert.renew_hook.trim().is_empty() {
-            let hook_res = run_renew_hook(&cert.renew_hook);
-            status_msg.push_str(&format!(" · {}", hook_res));
-        }
-        cert.last_renew_status = status_msg.clone();
-        Ok(status_msg)
-    })();
-
-    // Always clean up temporary HTTP-01 files, standalone listener, and DNS TXT records
-    stop_http.store(true, Ordering::Relaxed);
-    if let Some(h) = standalone_handle {
-        let _ = h.join();
-    }
-    for f in cleanup_files {
-        let _ = fs::remove_file(f);
-    }
-    for d in cleanup_dns {
-        remove_dns_txt_record(d);
-    }
-
-    flow_result
-}
-
-fn run_temp_http01_responder(
-    listener: TcpListener,
-    tokens: Arc<std::sync::Mutex<HashMap<String, String>>>,
-    stop: Arc<AtomicBool>,
-) {
-    while !stop.load(Ordering::Relaxed) {
-        if let Ok((mut stream, _)) = listener.accept() {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-            let mut buf = [0u8; 2048];
-            if let Ok(n) = stream.read(&mut buf) {
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("");
-                if let Some(tok) = path.strip_prefix("/.well-known/acme-challenge/")
-                    && let Ok(guard) = tokens.lock()
-                    && let Some(body) = guard.get(tok)
-                {
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
-                    continue;
-                }
-                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
-            }
-        } else {
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
-}
-
-fn run_renew_hook(hook: &str) -> String {
-    let trimmed = hook.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    #[cfg(not(windows))]
-    let out = Command::new("/bin/sh").args(["-c", trimmed]).output();
-    #[cfg(windows)]
-    let out = Command::new("cmd").args(["/C", trimmed]).output();
-
-    match out {
-        Ok(o) if o.status.success() => "已执行续期 Hook".to_string(),
-        Ok(o) => format!(
-            "续期 Hook 退出码 {}",
-            o.status.code().unwrap_or(-1)
-        ),
-        Err(_) => "续期 Hook 执行跳过".to_string(),
-    }
-}
-
-fn try_local_acme_sh_fallback(
-    data_dir: &Path,
-    cert: &mut SslCertificate,
-) -> Result<Option<String>, AppError> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-    let acme_sh = Path::new(&home).join(".acme.sh").join("acme.sh");
-    if !acme_sh.is_file() {
-        return Ok(None);
-    }
-    let webroot = data_dir.join("acme-webroot");
-    let _ = fs::create_dir_all(&webroot);
-    let mut args = vec!["--issue".to_string(), "--server".to_string(), "zerossl".to_string()];
-    for d in &cert.domains {
-        args.push("-d".to_string());
-        args.push(d.clone());
-    }
-    args.push("-w".to_string());
-    args.push(webroot.to_string_lossy().to_string());
-
-    let out = Command::new(&acme_sh)
-        .args(&args)
-        .output()
+    site.ssl_cert_id = Some(cert.id.clone());
+    site.force_https = binding.force_https;
+    site.updated_at = Utc::now().timestamp();
+    let cfg = state.config_snapshot();
+    let _ = crate::store::ensure_nginx_security_files(&cfg.nginx_dir(), &state.db);
+    crate::websites::write_site_nginx_conf(&cfg.nginx_sites_dir(), &site, Some(cert))?;
+    state
+        .db
+        .upsert_website(&site)
         .map_err(|e| AppError::Internal(e.to_string()))?;
-    if !out.status.success() {
-        return Err(AppError::BadRequest(format!(
-            "调用 acme.sh 失败: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-
-    let cert_folder = data_dir.join("ssl").join(&cert.id);
-    let _ = fs::create_dir_all(&cert_folder);
-    let cert_path = cert_folder.join("fullchain.pem");
-    let key_path = cert_folder.join("privkey.pem");
-    let _ = Command::new(&acme_sh)
-        .args([
-            "--install-cert",
-            "-d",
-            &cert.domains[0],
-            "--key-file",
-            &key_path.to_string_lossy(),
-            "--fullchain-file",
-            &cert_path.to_string_lossy(),
-        ])
-        .output();
-
-    if let Ok(pem_str) = fs::read_to_string(&cert_path)
-        && let Ok(meta) = ssl::parse_pem_certificate(&pem_str)
-    {
-        cert.issuer = meta.issuer;
-        cert.not_before = meta.not_before;
-        cert.not_after = meta.not_after;
-        cert.cert_path = crate::files::normalize_display_path(&cert_path);
-        cert.key_path = crate::files::normalize_display_path(&key_path);
-        cert.updated_at = Utc::now().timestamp();
-        cert.last_renew_status = "通过 acme.sh (ZeroSSL) 签发成功".to_string();
-        return Ok(Some(cert.last_renew_status.clone()));
-    }
-    Ok(None)
+    Ok(site.name)
 }
 
-// ---------- DNS-01 Providers (Cloudflare / DNSPod / Aliyun) ----------
+// ---------- 自动续期 ----------
 
-enum DnsCleanupHandle {
-    Cloudflare {
-        token: String,
-        zone_id: String,
-        record_id: String,
-    },
-    Dnspod {
-        login_token: String,
-        root_domain: String,
-        record_id: String,
-    },
-    TencentCloud {
-        secret_id: String,
-        secret_key: String,
-        root_domain: String,
-        record_id: u64,
-    },
-    Aliyun {
-        ak_id: String,
-        ak_secret: String,
-        record_id: String,
-    },
-}
-
-fn extract_dns_token(dns_credentials_json: Option<&str>) -> Result<String, AppError> {
-    let raw = dns_credentials_json
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::BadRequest("DNS-01 验证需要填写 DNS API Token / 密钥".to_string()))?;
-    if let Ok(v) = serde_json::from_str::<Value>(raw)
-        && let Some(t) = v["token"].as_str()
-        && !t.trim().is_empty()
-    {
-        return Ok(t.trim().to_string());
-    }
-    Ok(raw.to_string())
-}
-
-fn normalize_acme_fqdn(domain: &str) -> String {
-    let base = domain.trim().trim_start_matches("*.").trim_end_matches('.');
-    format!("_acme-challenge.{}", base)
-}
-
-fn split_root_domain(fqdn: &str) -> (String, String) {
-    let parts: Vec<&str> = fqdn.split('.').collect();
-    if parts.len() >= 2 {
-        let root = format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1]);
-        let sub = parts[..parts.len() - 2].join(".");
-        (sub, root)
-    } else {
-        ("@".to_string(), fqdn.to_string())
-    }
-}
-
-fn create_dns_txt_record(
-    provider: &str,
-    creds: &str,
-    domain: &str,
-    txt_val: &str,
-) -> Result<DnsCleanupHandle, AppError> {
-    let fqdn = normalize_acme_fqdn(domain);
-    match provider {
-        "cloudflare" => {
-            let auth_hdr = format!("Bearer {}", creds.trim());
-            let zones_resp = curl_request(
-                "GET",
-                "https://api.cloudflare.com/client/v4/zones?status=active&per_page=50",
-                &[("Authorization", &auth_hdr)],
-                None,
-            )?;
-            let zjson: Value = serde_json::from_str(&zones_resp.body)
-                .map_err(|_| AppError::BadRequest("解析 Cloudflare Zones 响应失败".to_string()))?;
-            let zone_id = zjson["result"]
-                .as_array()
-                .and_then(|arr| {
-                    arr.iter()
-                        .filter_map(|z| {
-                            let zname = z["name"].as_str()?;
-                            let zid = z["id"].as_str()?;
-                            if fqdn == zname || fqdn.ends_with(&format!(".{}", zname)) {
-                                Some((zname.len(), zid.to_string()))
-                            } else {
-                                None
-                            }
-                        })
-                        .max_by_key(|(len, _)| *len)
-                        .map(|(_, id)| id)
-                })
-                .ok_or_else(|| {
-                    AppError::BadRequest(format!(
-                        "Cloudflare 账户下未找到匹配 {} 的活动域名区域（请确认 Token 具备 Zone:Read 与 DNS:Edit 权限）",
-                        domain
-                    ))
-                })?;
-
-            let create_url = format!(
-                "https://api.cloudflare.com/client/v4/zones/{}/dns_records",
-                zone_id
-            );
-            let payload = json!({
-                "type": "TXT",
-                "name": fqdn,
-                "content": txt_val,
-                "ttl": 120,
-            })
-            .to_string();
-            let rec_resp = curl_request(
-                "POST",
-                &create_url,
-                &[
-                    ("Authorization", &auth_hdr),
-                    ("Content-Type", "application/json"),
-                ],
-                Some(&payload),
-            )?;
-            let rjson: Value = serde_json::from_str(&rec_resp.body).unwrap_or_default();
-            if rjson["success"].as_bool() != Some(true) {
-                return Err(AppError::BadRequest(format!(
-                    "添加 Cloudflare TXT 记录失败: {}",
-                    rec_resp.body
-                )));
-            }
-            let record_id = rjson["result"]["id"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
-            Ok(DnsCleanupHandle::Cloudflare {
-                token: creds.trim().to_string(),
-                zone_id,
-                record_id,
-            })
-        }
-        "dnspod" | "tencent" => {
-            let (id_part, key_part) = creds
-                .trim()
-                .split_once(',')
-                .or_else(|| creds.trim().split_once(':'))
-                .ok_or_else(|| {
-                    AppError::BadRequest(
-                        "腾讯云 / DNSPod 密钥请按 ID,Token 或 SecretId,SecretKey 格式填写".to_string(),
-                    )
-                })?;
-            let id_trim = id_part.trim();
-            let key_trim = key_part.trim();
-            let (sub, root) = split_root_domain(&fqdn);
-
-            // Auto-detect: numeric ID -> classic DNSPod Token (`dnsapi.cn`); alphanumeric (`AKID...`) -> Tencent Cloud API v3 (`TC3-HMAC-SHA256`)
-            if !id_trim.is_empty() && id_trim.bytes().all(|b| b.is_ascii_digit()) {
-                let login_tok = format!("{},{}", id_trim, key_trim);
-                let form = format!(
-                    "login_token={}&format=json&domain={}&sub_domain={}&record_type=TXT&record_line=%E9%BB%98%E8%AE%A4&value={}",
-                    url_encode(&login_tok),
-                    url_encode(&root),
-                    url_encode(&sub),
-                    url_encode(txt_val),
-                );
-                let resp = curl_request(
-                    "POST",
-                    "https://dnsapi.cn/Record.Create",
-                    &[("Content-Type", "application/x-www-form-urlencoded")],
-                    Some(&form),
-                )?;
-                let rjson: Value = serde_json::from_str(&resp.body).unwrap_or_default();
-                if rjson["status"]["code"].as_str() != Some("1") {
-                    return Err(AppError::BadRequest(format!(
-                        "添加 DNSPod TXT 记录失败: {}",
-                        resp.body
-                    )));
-                }
-                let record_id = rjson["record"]["id"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
-                Ok(DnsCleanupHandle::Dnspod {
-                    login_token: login_tok,
-                    root_domain: root,
-                    record_id,
-                })
-            } else {
-                let payload = json!({
-                    "Domain": root,
-                    "SubDomain": sub,
-                    "RecordType": "TXT",
-                    "RecordLine": "默认",
-                    "Value": txt_val,
-                })
-                .to_string();
-                let resp = tencent_tc3_request(id_trim, key_trim, "CreateRecord", &payload)?;
-                let rjson: Value = serde_json::from_str(&resp.body).unwrap_or_default();
-                if !rjson["Response"]["Error"].is_null() {
-                    return Err(AppError::BadRequest(format!(
-                        "腾讯云 DNSPod APIv3 添加 TXT 记录失败: {}",
-                        rjson["Response"]["Error"]
-                    )));
-                }
-                let record_id = rjson["Response"]["RecordId"]
-                    .as_u64()
-                    .ok_or_else(|| {
-                        AppError::BadRequest(format!(
-                            "腾讯云 DNSPod APIv3 响应异常: {}",
-                            resp.body
-                        ))
-                    })?;
-                Ok(DnsCleanupHandle::TencentCloud {
-                    secret_id: id_trim.to_string(),
-                    secret_key: key_trim.to_string(),
-                    root_domain: root,
-                    record_id,
-                })
-            }
-        }
-        "aliyun" => {
-            let (ak_id, ak_secret) = creds.split_once(',').or_else(|| creds.split_once(':')).ok_or_else(|| {
-                AppError::BadRequest("阿里云 DNS 密钥请按 AccessKeyId,AccessKeySecret 格式填写".to_string())
-            })?;
-            let (sub, root) = split_root_domain(&fqdn);
-            let resp = aliyun_rpc_request(
-                ak_id.trim(),
-                ak_secret.trim(),
-                &[
-                    ("Action", "AddDomainRecord"),
-                    ("DomainName", &root),
-                    ("RR", &sub),
-                    ("Type", "TXT"),
-                    ("Value", txt_val),
-                ],
-            )?;
-            let rjson: Value = serde_json::from_str(&resp.body).unwrap_or_default();
-            let Some(record_id) = rjson["RecordId"].as_str() else {
-                return Err(AppError::BadRequest(format!(
-                    "添加阿里云 DNS TXT 记录失败: {}",
-                    resp.body
-                )));
-            };
-            Ok(DnsCleanupHandle::Aliyun {
-                ak_id: ak_id.trim().to_string(),
-                ak_secret: ak_secret.trim().to_string(),
-                record_id: record_id.to_string(),
-            })
-        }
-        other => Err(AppError::BadRequest(format!(
-            "暂不支持的 DNS 服务商: {}",
-            other
-        ))),
-    }
-}
-
-fn remove_dns_txt_record(handle: DnsCleanupHandle) {
-    match handle {
-        DnsCleanupHandle::Cloudflare {
-            token,
-            zone_id,
-            record_id,
-        } => {
-            if !record_id.is_empty() {
-                let url = format!(
-                    "https://api.cloudflare.com/client/v4/zones/{}/dns_records/{}",
-                    zone_id, record_id
-                );
-                let auth = format!("Bearer {}", token);
-                let _ = curl_request("DELETE", &url, &[("Authorization", &auth)], None);
-            }
-        }
-        DnsCleanupHandle::Dnspod {
-            login_token,
-            root_domain,
-            record_id,
-        } => {
-            if !record_id.is_empty() {
-                let form = format!(
-                    "login_token={}&format=json&domain={}&record_id={}",
-                    url_encode(&login_token),
-                    url_encode(&root_domain),
-                    url_encode(&record_id)
-                );
-                let _ = curl_request(
-                    "POST",
-                    "https://dnsapi.cn/Record.Remove",
-                    &[("Content-Type", "application/x-www-form-urlencoded")],
-                    Some(&form),
-                );
-            }
-        }
-        DnsCleanupHandle::TencentCloud {
-            secret_id,
-            secret_key,
-            root_domain,
-            record_id,
-        } => {
-            if record_id > 0 {
-                let payload = json!({
-                    "Domain": root_domain,
-                    "RecordId": record_id,
-                })
-                .to_string();
-                let _ = tencent_tc3_request(&secret_id, &secret_key, "DeleteRecord", &payload);
-            }
-        }
-        DnsCleanupHandle::Aliyun {
-            ak_id,
-            ak_secret,
-            record_id,
-        } => {
-            if !record_id.is_empty() {
-                let _ = aliyun_rpc_request(
-                    &ak_id,
-                    &ak_secret,
-                    &[("Action", "DeleteDomainRecord"), ("RecordId", &record_id)],
-                );
-            }
-        }
-    }
-}
-
-/// Tencent Cloud API v3 (`TC3-HMAC-SHA256`) helper for `dnspod.tencentcloudapi.com`.
-fn tencent_tc3_request(
-    secret_id: &str,
-    secret_key: &str,
-    action: &str,
-    payload: &str,
-) -> Result<HttpResponse, AppError> {
-    type HmacSha256 = Hmac<Sha256>;
-    fn hmac_sha256(key: &[u8], msg: &[u8]) -> Result<Vec<u8>, AppError> {
-        let mut mac = HmacSha256::new_from_slice(key)
-            .map_err(|_| AppError::Internal("HMAC 初始化失败".to_string()))?;
-        mac.update(msg);
-        Ok(mac.finalize().into_bytes().to_vec())
-    }
-
-    let host = "dnspod.tencentcloudapi.com";
-    let service = "dnspod";
-    let now = Utc::now();
-    let timestamp = now.timestamp().to_string();
-    let date = now.format("%Y-%m-%d").to_string();
-    let content_type = "application/json; charset=utf-8";
-
-    let hashed_payload = hex::encode(Sha256::digest(payload.as_bytes()));
-    let canonical_headers = format!(
-        "content-type:{}\nhost:{}\nx-tc-action:{}\n",
-        content_type,
-        host,
-        action.to_lowercase()
-    );
-    let signed_headers = "content-type;host;x-tc-action";
-    let canonical_request = format!(
-        "POST\n/\n\n{}\n{}\n{}",
-        canonical_headers, signed_headers, hashed_payload
-    );
-
-    let credential_scope = format!("{}/{}/tc3_request", date, service);
-    let hashed_canonical_req = hex::encode(Sha256::digest(canonical_request.as_bytes()));
-    let string_to_sign = format!(
-        "TC3-HMAC-SHA256\n{}\n{}\n{}",
-        timestamp, credential_scope, hashed_canonical_req
-    );
-
-    let secret_date = hmac_sha256(format!("TC3{}", secret_key).as_bytes(), date.as_bytes())?;
-    let secret_service = hmac_sha256(&secret_date, service.as_bytes())?;
-    let secret_signing = hmac_sha256(&secret_service, b"tc3_request")?;
-    let signature = hex::encode(hmac_sha256(&secret_signing, string_to_sign.as_bytes())?);
-
-    let authorization = format!(
-        "TC3-HMAC-SHA256 Credential={}/{}, SignedHeaders={}, Signature={}",
-        secret_id, credential_scope, signed_headers, signature
-    );
-
-    curl_request(
-        "POST",
-        "https://dnspod.tencentcloudapi.com/",
-        &[
-            ("Authorization", &authorization),
-            ("Content-Type", content_type),
-            ("Host", host),
-            ("X-TC-Action", action),
-            ("X-TC-Timestamp", &timestamp),
-            ("X-TC-Version", "2021-03-23"),
-        ],
-        Some(payload),
-    )
-}
-
-/// Aliyun OpenAPI V3 (`ACS3-HMAC-SHA256`) request helper — zero SHA-1 dependency!
-fn aliyun_rpc_request(
-    ak_id: &str,
-    ak_secret: &str,
-    action_params: &[(&str, &str)],
-) -> Result<HttpResponse, AppError> {
-    type HmacSha256 = Hmac<Sha256>;
-
-    let host = "alidns.aliyuncs.com";
-    let mut action = "";
-    let mut query_pairs: Vec<(String, String)> = Vec::new();
-    for &(k, v) in action_params {
-        if k == "Action" {
-            action = v;
-        } else {
-            query_pairs.push((url_encode(k), url_encode(v)));
-        }
-    }
-    query_pairs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let canonical_query = query_pairs
-        .iter()
-        .map(|(k, v)| format!("{}={}", k, v))
-        .collect::<Vec<_>>()
-        .join("&");
-
-    let date_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let nonce = uuid::Uuid::new_v4().to_string();
-    let empty_payload_hash = hex::encode(Sha256::digest(b""));
-
-    let canonical_headers = format!(
-        "host:{}\nx-acs-action:{}\nx-acs-content-sha256:{}\nx-acs-date:{}\nx-acs-signature-nonce:{}\nx-acs-version:2015-01-09\n",
-        host, action, empty_payload_hash, date_iso, nonce
-    );
-    let signed_headers =
-        "host;x-acs-action;x-acs-content-sha256;x-acs-date;x-acs-signature-nonce;x-acs-version";
-    let canonical_req = format!(
-        "POST\n/\n{}\n{}\n{}\n{}",
-        canonical_query, canonical_headers, signed_headers, empty_payload_hash
-    );
-    let hashed_req = hex::encode(Sha256::digest(canonical_req.as_bytes()));
-    let string_to_sign = format!("ACS3-HMAC-SHA256\n{}", hashed_req);
-
-    let mut mac = HmacSha256::new_from_slice(ak_secret.as_bytes())
-        .map_err(|_| AppError::Internal("HMAC 初始化失败".to_string()))?;
-    mac.update(string_to_sign.as_bytes());
-    let signature = hex::encode(mac.finalize().into_bytes());
-
-    let auth_header = format!(
-        "ACS3-HMAC-SHA256 Credential={},SignedHeaders={},Signature={}",
-        ak_id, signed_headers, signature
-    );
-    let url = if canonical_query.is_empty() {
-        format!("https://{}/", host)
-    } else {
-        format!("https://{}/?{}", host, canonical_query)
-    };
-
-    curl_request(
-        "POST",
-        &url,
-        &[
-            ("x-acs-action", action),
-            ("x-acs-version", "2015-01-09"),
-            ("x-acs-date", &date_iso),
-            ("x-acs-signature-nonce", &nonce),
-            ("x-acs-content-sha256", &empty_payload_hash),
-            ("Authorization", &auth_header),
-        ],
-        Some(""),
-    )
-}
-
-fn url_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for b in input.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{:02X}", b));
-        }
-    }
-    out
-}
-
-/// Background ACME auto-renewal loop: checks every 6 hours and renews certificates expiring within 30 days.
+/// 后台续期：每 6 小时检查一次，到期前 30 天内自动续期。
 pub fn spawn_acme_renewer(state: AppState) {
     tokio::spawn(async move {
-        // Wait 90s after boot before initial check
         tokio::time::sleep(Duration::from_secs(90)).await;
         loop {
             let st = state.clone();
@@ -1333,26 +1766,42 @@ pub fn run_auto_renew_cycle(state: &AppState) {
         return;
     };
     let now = Utc::now().timestamp();
-    let data_dir = state.config_snapshot().data_dir;
     let mut any_renewed = false;
 
     for mut cert in certs {
-        if !cert.auto_renew {
+        if !cert.auto_renew || cert.provider == "manual" || cert.provider == "self_signed" {
             continue;
         }
-        if cert.provider == "manual" || cert.provider == "self_signed" {
+        let issued = cert.not_after > cert.not_before;
+        let remain_days = (cert.not_after - now) / 86400;
+        if !issued || remain_days > 30 {
             continue;
         }
-        // Renew if unissued (not_after <= not_before) OR remaining validity < 30 days
-        let remain_secs = cert.not_after - now;
-        if cert.not_after > cert.not_before && remain_secs > 30 * 86400 {
+        if is_manual_dns(&cert) {
+            if issued {
+                notify::notify_throttled(
+                    state,
+                    NotifyEvent::Ssl,
+                    &format!("acme_manual_reminded_{}", cert.id),
+                    3 * 86400,
+                    "证书即将到期，需要手动续期",
+                    &format!(
+                        "证书「{}」({}) 还剩 {} 天到期。它使用手动 DNS 验证，无法自动续期，请到 SSL 证书中心重新获取 TXT 记录完成续期。",
+                        cert.name,
+                        cert.domains.join(", "),
+                        remain_days
+                    ),
+                );
+            }
             continue;
         }
-        let creds = state.db.get_ssl_cert_credentials(&cert.id).ok().flatten();
-        match issue_or_renew_acme_cert(&data_dir, &mut cert, creds.as_deref()) {
+        let Some(_guard) = state.acme_jobs.try_begin(&cert.id, None) else {
+            continue;
+        };
+        match issue_certificate(state, &mut cert) {
             Ok(msg) => {
                 any_renewed = true;
-                let _ = state.db.upsert_ssl_cert(&cert, None);
+                let _ = state.db.upsert_ssl_cert(&cert);
                 let _ = state.db.write_audit(
                     "acme_renewer",
                     "127.0.0.1",
@@ -1365,8 +1814,22 @@ pub fn run_auto_renew_cycle(state: &AppState) {
             Err(err) => {
                 cert.last_renew_status = format!("自动续期失败: {}", err);
                 cert.updated_at = Utc::now().timestamp();
-                let _ = state.db.upsert_ssl_cert(&cert, None);
+                let _ = state.db.upsert_ssl_cert(&cert);
                 warn!("ACME auto-renew failed for {}: {}", cert.name, err);
+                notify::notify_throttled(
+                    state,
+                    NotifyEvent::Ssl,
+                    &format!("acme_renew_fail_notified_{}", cert.id),
+                    86400,
+                    "证书自动续期失败",
+                    &format!(
+                        "证书「{}」({}) 自动续期失败，剩余 {} 天。\n原因：{}",
+                        cert.name,
+                        cert.domains.join(", "),
+                        remain_days.max(0),
+                        err
+                    ),
+                );
             }
         }
     }
@@ -1379,6 +1842,42 @@ pub fn run_auto_renew_cycle(state: &AppState) {
     }
 }
 
+/// 把旧版保存在证书上的「逗号拼接」DNS 凭据迁移为独立的 DNS 账号（启动时执行一次）。
+pub fn migrate_legacy_dns_credentials(db: &crate::db::Database) {
+    let rows = match db.list_legacy_dns_credentials() {
+        Ok(r) => r,
+        Err(e) => {
+            warn!("读取旧版 DNS 凭据失败: {}", e);
+            return;
+        }
+    };
+    for (cert_id, cert_name, dns_provider, raw) in rows {
+        let Some((provider, fields)) =
+            dns_providers::legacy_credentials_to_fields(&dns_provider, &raw)
+        else {
+            warn!(
+                "证书 {} 的旧版 DNS 凭据格式无法识别，请在证书设置中重新选择 DNS 账号",
+                cert_name
+            );
+            continue;
+        };
+        let now = Utc::now().timestamp();
+        let account = DnsAccount {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: format!("{}（自动迁移）", cert_name),
+            provider,
+            fields,
+            configured: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        };
+        match db.attach_migrated_dns_account(&cert_id, &account) {
+            Ok(()) => info!("已把证书 {} 的 DNS 凭据迁移为 DNS 账号", cert_name),
+            Err(e) => warn!("迁移证书 {} 的 DNS 凭据失败: {}", cert_name, e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1388,55 +1887,194 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let k1 = AcmeAccountKey::load_or_create(dir.path()).expect("create key");
         let k2 = AcmeAccountKey::load_or_create(dir.path()).expect("reload key");
-        // Persistent account key must reload deterministically
         assert_eq!(k1.thumbprint, k2.thumbprint);
-        assert_eq!(k1.thumbprint.len(), 43); // 256-bit base64url without padding
-
-        let ka = k1.key_authorization("testToken123");
-        assert_eq!(ka, format!("testToken123.{}", k1.thumbprint));
-        let dns_txt = k1.dns01_txt_value("testToken123");
-        assert_eq!(dns_txt.len(), 43);
+        assert_eq!(k1.thumbprint.len(), 43);
+        assert_eq!(
+            k1.key_authorization("tok"),
+            format!("tok.{}", k1.thumbprint)
+        );
+        assert_eq!(k1.dns01_txt_value("tok").len(), 43);
 
         let jws_str = k1
             .sign_jws(
-                "https://acme-v02.api.letsencrypt.org/acme/new-acct",
+                "https://acme.example.com/new-acct",
                 "nonce_abc",
                 None,
                 Some(&json!({"termsOfServiceAgreed": true})),
             )
             .expect("sign jws");
         let parsed: Value = serde_json::from_str(&jws_str).unwrap();
-        let sig_bytes = B64URL
+        let sig = B64URL
             .decode(parsed["signature"].as_str().unwrap())
-            .expect("decode sig");
-        // ES256 JWS signature must be fixed 64-byte (R || S), never ASN.1 DER
-        assert_eq!(sig_bytes.len(), 64);
+            .unwrap();
+        assert_eq!(sig.len(), 64); // ES256 固定 64 字节 R||S
     }
 
     #[test]
-    fn fqdn_and_http_response_parser_work() {
-        assert_eq!(
-            normalize_acme_fqdn("*.sub.example.com"),
-            "_acme-challenge.sub.example.com"
+    fn eab_binding_is_hs256_over_account_jwk() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = AcmeAccountKey::load_or_create(dir.path()).unwrap();
+        let raw_key = b"0123456789abcdef0123456789abcdef";
+        // 标准 Base64（带 + / =）也应被接受
+        let std_b64 = base64::engine::general_purpose::STANDARD.encode(raw_key);
+        let eab = EabCredential {
+            kid: "kid-1".into(),
+            hmac_key: std_b64,
+        };
+        let jws = eab_jws(&eab, &key.jwk_value(), "https://acme.example.com/new-acct").unwrap();
+        let protected: Value =
+            serde_json::from_slice(&B64URL.decode(jws["protected"].as_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(protected["alg"], "HS256");
+        assert_eq!(protected["kid"], "kid-1");
+        assert!(protected.get("nonce").is_none());
+        let payload: Value =
+            serde_json::from_slice(&B64URL.decode(jws["payload"].as_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(payload, key.jwk_value());
+
+        let mut mac = Hmac::<Sha256>::new_from_slice(raw_key).unwrap();
+        mac.update(
+            format!(
+                "{}.{}",
+                jws["protected"].as_str().unwrap(),
+                jws["payload"].as_str().unwrap()
+            )
+            .as_bytes(),
         );
         assert_eq!(
-            split_root_domain("_acme-challenge.sub.example.com"),
-            ("_acme-challenge.sub".to_string(), "example.com".to_string())
+            jws["signature"].as_str().unwrap(),
+            B64URL.encode(mac.finalize().into_bytes())
         );
+    }
 
-        let raw = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nReplay-Nonce: n123\r\nLocation: https://ca/acct/1\r\n\r\n{\"status\":\"valid\"}";
-        let resp = parse_raw_http_response(raw).expect("parse http");
-        assert_eq!(resp.status, 201);
-        assert_eq!(resp.headers.get("replay-nonce").unwrap(), "n123");
-        assert_eq!(resp.headers.get("location").unwrap(), "https://ca/acct/1");
-        assert_eq!(resp.body, "{\"status\":\"valid\"}");
+    #[test]
+    fn problem_documents_and_hints_are_readable() {
+        let resp = HttpResponse {
+            status: 400,
+            headers: HashMap::new(),
+            body: r#"{"type":"urn:ietf:params:acme:error:rejectedIdentifier","detail":"bad","subproblems":[{"identifier":{"value":"a.example.com"},"detail":"nope"}]}"#.into(),
+        };
+        assert_eq!(
+            problem_message(&resp),
+            "[rejectedIdentifier] bad；a.example.com: nope"
+        );
+        assert!(is_problem(&resp, "rejectedIdentifier"));
+        assert!(challenge_hint("Timeout during connect (likely firewall problem)").contains("80"));
+        let mut h = HashMap::new();
+        h.insert("retry-after".to_string(), "120".to_string());
+        let r = HttpResponse {
+            status: 200,
+            headers: h,
+            body: String::new(),
+        };
+        assert_eq!(retry_after(&r, 3), Duration::from_secs(30));
+    }
 
+    #[test]
+    fn acme_logs_are_written_per_certificate() {
         let log_dir = tempfile::tempdir().expect("tempdir");
-        let logger = AcmeLogger::new(log_dir.path(), "cert_1", "zsproxy.zsan.top");
-        logger.log("[1/6] 初始化测试日志");
-        let per_cert = read_acme_logs(log_dir.path(), Some("cert_1"), 50);
-        let global = read_acme_logs(log_dir.path(), None, 50);
-        assert!(per_cert.contains("[zsproxy.zsan.top] [1/6] 初始化测试日志"));
-        assert!(global.contains("[zsproxy.zsan.top] [1/6] 初始化测试日志"));
+        let cert = SslCertificate {
+            id: "cert_1".into(),
+            name: "demo.example.com".into(),
+            domains: vec!["demo.example.com".into()],
+            issuer: String::new(),
+            provider: "letsencrypt".into(),
+            challenge_type: "http01".into(),
+            dns_provider: None,
+            auto_renew: true,
+            renew_hook: String::new(),
+            not_before: 0,
+            not_after: 0,
+            cert_path: String::new(),
+            key_path: String::new(),
+            last_renew_status: String::new(),
+            created_at: 0,
+            updated_at: 0,
+            dns_account_id: None,
+            acme_directory: String::new(),
+            issuing: false,
+            manual_records: Vec::new(),
+        };
+        let logger = AcmeLogger::new(log_dir.path(), &cert);
+        logger.log("初始化测试日志");
+        assert!(
+            read_acme_logs(log_dir.path(), Some("cert_1"), 50)
+                .contains("[demo.example.com] 初始化测试日志")
+        );
+        assert!(read_acme_logs(log_dir.path(), None, 50).contains("初始化测试日志"));
+    }
+
+    #[test]
+    fn temp_http01_responder_serves_only_known_tokens() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut map = HashMap::new();
+        map.insert("tok1".to_string(), "tok1.thumb".to_string());
+        let stop = Arc::new(AtomicBool::new(false));
+        let (t, s) = (Arc::new(map), stop.clone());
+        let h = thread::spawn(move || run_temp_http01_responder(listener, t, s));
+        let opts = RequestOptions::default();
+        let ok = httpc::request(
+            "GET",
+            &format!("http://127.0.0.1:{}/.well-known/acme-challenge/tok1", port),
+            &[("Host", "a.example.com")],
+            None,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(ok.status, 200);
+        assert_eq!(ok.body, "tok1.thumb");
+        let miss = httpc::request(
+            "GET",
+            &format!("http://127.0.0.1:{}/.well-known/acme-challenge/other", port),
+            &[],
+            None,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(miss.status, 404);
+        stop.store(true, Ordering::Relaxed);
+        h.join().unwrap();
+    }
+
+    /// 需要外网：在 Let's Encrypt 测试环境注册账户、再用 onlyReturnExisting 找回同一账户。
+    /// `cargo test -p zmpanel-server staging_account -- --ignored`
+    #[test]
+    #[ignore]
+    fn letsencrypt_staging_account_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = CaEndpoint {
+            directory: LETSENCRYPT_STAGING_DIR.to_string(),
+            eab: None,
+            email: String::new(),
+            label: "Let's Encrypt 测试环境",
+        };
+        let first = AcmeSession::open(dir.path(), &ca, None).expect("register");
+        let second = AcmeSession::open(dir.path(), &ca, None).expect("lookup");
+        assert!(first.account_url.starts_with("https://"));
+        assert_eq!(first.account_url, second.account_url);
+    }
+
+    #[test]
+    fn jobs_prevent_concurrent_issuance() {
+        let jobs = AcmeJobs::new();
+        let g = jobs
+            .try_begin(
+                "c1",
+                Some(SiteBinding {
+                    site_id: "s1".into(),
+                    previous_cert: None,
+                    force_https: true,
+                }),
+            )
+            .unwrap();
+        assert!(jobs.try_begin("c1", None).is_none());
+        assert!(jobs.is_running("c1"));
+        assert_eq!(jobs.binding_site_ids(), vec!["s1".to_string()]);
+        drop(g);
+        assert!(!jobs.is_running("c1"));
+        assert!(jobs.try_begin("c1", None).is_some());
     }
 }

@@ -61,6 +61,10 @@ pub async fn upsert_job(
             .into());
         }
     };
+    if kind == "backup" && !payload.target.trim().is_empty() {
+        serde_json::from_str::<crate::backup::CreateBackupRequest>(&payload.target)
+            .map_err(|e| AppError::BadRequest(format!("备份参数错误: {e}")))?;
+    }
     cron_jobs::validate_cron_expr(&payload.schedule)?;
 
     let now = Utc::now().timestamp();
@@ -132,7 +136,11 @@ pub async fn run_now(
         &auth.client_ip,
         "cron.run_now",
         &job_name,
-        if success { "手动执行成功" } else { "手动执行失败" },
+        if success {
+            "手动执行成功"
+        } else {
+            "手动执行失败"
+        },
     );
     Ok(Json(ApiResponse::success(CronExecResponse {
         success,

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   FileCode2,
@@ -16,7 +16,16 @@ import {
   X,
 } from 'lucide-vue-next'
 import CodeEditor from '@/components/CodeEditor.vue'
+import AcmeOptionsFields from '@/components/ssl/AcmeOptionsFields.vue'
+import ManualDnsDialog from '@/components/ssl/ManualDnsDialog.vue'
 import { apiRequest } from '@/api/client'
+import {
+  acmeEligibleDomains,
+  acmeOptionsPayload,
+  MANUAL_DNS,
+  type AcmeOptions,
+  type SslCertificate,
+} from '@/api/ssl'
 import { useThemeStore } from '@/stores/theme'
 
 type WebsiteKind = 'rust' | 'go' | 'python' | 'proxy' | 'static'
@@ -44,12 +53,22 @@ interface WebsiteWithRuntime {
   pid?: number | null
   restart_count: number
   nginx_conf_path: string
+  ssl_issuing: boolean
 }
 
 interface SslOption {
   id: string
   name: string
   domains: string[]
+  not_before: number
+  not_after: number
+}
+
+/** SSL 下拉框里「申请新证书」选项的值 */
+const NEW_CERT = '__new__'
+
+function defaultAcmeOptions(): AcmeOptions {
+  return { provider: 'letsencrypt', acme_directory: '', challenge_type: 'http01', dns_mode: '' }
 }
 
 interface VenvOption {
@@ -88,6 +107,12 @@ const errorMsg = ref('')
 
 // Create / Edit modal
 const modalOpen = ref(false)
+const saving = ref(false)
+/** 编辑前已绑定的证书：申请新证书成功前继续使用它 */
+const originalCertId = ref('')
+const acmeOptions = ref<AcmeOptions>(defaultAcmeOptions())
+const manualDns = ref<{ cert: SslCertificate; siteId: string; forceHttps: boolean } | null>(null)
+let issuingTimer: number | null = null
 const form = ref({
   id: '' as string | undefined,
   name: '',
@@ -126,6 +151,26 @@ const filteredSites = computed(() =>
   activeTab.value === 'all' ? sites.value : sites.value.filter((s) => s.kind === activeTab.value),
 )
 
+const formDomains = computed(() =>
+  form.value.domainsText
+    .split(/[\n,，\s]+/)
+    .map((d) => d.trim())
+    .filter(Boolean),
+)
+const acmeDomains = computed(() => acmeEligibleDomains(formDomains.value))
+const wantsNewCert = computed(() => form.value.ssl_cert_id === NEW_CERT)
+
+/** 有网站正在后台签发证书时定时刷新，签发结束后自动停止 */
+function scheduleIssuingPoll() {
+  const need = sites.value.some((s) => s.ssl_issuing)
+  if (need && issuingTimer === null) {
+    issuingTimer = window.setInterval(loadAll, 4000)
+  } else if (!need && issuingTimer !== null) {
+    window.clearInterval(issuingTimer)
+    issuingTimer = null
+  }
+}
+
 function showMsg(msg: string) {
   notice.value = msg
   errorMsg.value = ''
@@ -141,9 +186,19 @@ async function loadAll() {
       apiRequest<SslOption[]>('/ssl/certs').catch(() => []),
       apiRequest<{ venvs: VenvOption[] }>('/store/uv/overview').catch(() => ({ venvs: [] })),
     ])
+    const wasIssuing = sites.value.filter((x) => x.ssl_issuing)
     sites.value = s
-    sslCerts.value = certs
+    // 只列出已签发的证书供直接绑定（未签发的绑定会被后端拒绝）
+    sslCerts.value = certs.filter((c) => c.not_after > c.not_before)
     pythonVenvs.value = uv.venvs || []
+    for (const previous of wasIssuing) {
+      const site = s.find((x) => x.id === previous.id)
+      if (site && !site.ssl_issuing) {
+        if (site.ssl_cert_id && site.ssl_cert_id !== previous.ssl_cert_id) showMsg(`网站「${site.name}」的证书已签发并绑定`)
+        else errorMsg.value = `网站「${site.name}」的新证书未绑定，请到「SSL 证书」查看日志`
+      }
+    }
+    scheduleIssuingPoll()
   } catch (err: any) {
     errorMsg.value = err?.message || '加载网站列表失败'
   }
@@ -179,10 +234,14 @@ function openCreate(kind?: WebsiteKind) {
     reset_custom_nginx: false,
     remark: '',
   }
+  originalCertId.value = ''
+  acmeOptions.value = defaultAcmeOptions()
   modalOpen.value = true
 }
 
 function openEdit(site: WebsiteWithRuntime) {
+  originalCertId.value = site.ssl_cert_id || ''
+  acmeOptions.value = defaultAcmeOptions()
   form.value = {
     id: site.id,
     name: site.name,
@@ -209,14 +268,18 @@ function openEdit(site: WebsiteWithRuntime) {
 
 async function saveSite() {
   errorMsg.value = ''
-  const domains = form.value.domainsText
-    .split(/[\n,\s]+/)
-    .map((d) => d.trim())
-    .filter(Boolean)
+  const domains = formDomains.value
   const bodyMbNum = Number(form.value.client_max_body_mb)
   const clientMaxBodyMb = Number.isFinite(bodyMbNum) && bodyMbNum > 0 ? Math.round(bodyMbNum) : null
+  const newCert = wantsNewCert.value
+  if (newCert && acmeDomains.value.length === 0) {
+    errorMsg.value = '绑定域名里没有可申请证书的域名（IP 不能申请 ACME 证书，可改用自签名证书）'
+    return
+  }
+  saving.value = true
   try {
-    await apiRequest('/websites', {
+    // 申请新证书时先保存网站：编辑场景继续用原证书，签发成功后再自动换绑
+    const site = await apiRequest<WebsiteWithRuntime>('/websites', {
       method: 'POST',
       body: JSON.stringify({
         id: form.value.id,
@@ -231,8 +294,8 @@ async function saveSite() {
         proxy_target: form.value.proxy_target || null,
         websocket_enabled: form.value.websocket_enabled,
         spa_fallback: form.value.spa_fallback,
-        ssl_cert_id: form.value.ssl_cert_id || null,
-        force_https: form.value.force_https,
+        ssl_cert_id: newCert ? originalCertId.value || null : form.value.ssl_cert_id || null,
+        force_https: newCert && !originalCertId.value ? false : form.value.force_https,
         auto_restart: form.value.auto_restart,
         client_max_body_mb: clientMaxBodyMb,
         reset_custom_nginx: form.value.reset_custom_nginx,
@@ -240,11 +303,45 @@ async function saveSite() {
       }),
     })
     modalOpen.value = false
-    showMsg('网站配置已保存并生成 Nginx 站点文件')
+    if (!newCert) {
+      showMsg('网站配置已保存并生成 Nginx 站点文件')
+      await loadAll()
+      return
+    }
+    const manual = acmeOptions.value.challenge_type === 'dns01' && acmeOptions.value.dns_mode === MANUAL_DNS
+    try {
+      const cert = await apiRequest<SslCertificate>('/ssl/certs/acme', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: site.name,
+          domains: acmeDomains.value,
+          ...acmeOptionsPayload(acmeOptions.value),
+          auto_renew: true,
+          issue_now: !manual,
+          bind_site_id: site.id,
+          bind_force_https: form.value.force_https,
+        }),
+      })
+      if (manual) {
+        manualDns.value = { cert, siteId: site.id, forceHttps: form.value.force_https }
+      } else {
+        showMsg('网站已保存，证书正在后台签发，成功后自动绑定（进度见「SSL 证书」日志）')
+      }
+    } catch (err: any) {
+      errorMsg.value = `网站已保存，但证书申请未提交：${err?.message || '未知错误'}。可在网站设置里重新选择「申请新证书」`
+    }
     await loadAll()
   } catch (err: any) {
     errorMsg.value = err?.message || '保存网站失败'
+  } finally {
+    saving.value = false
   }
+}
+
+function onManualStarted() {
+  manualDns.value = null
+  showMsg('已提交验证，证书正在后台签发，成功后自动绑定')
+  loadAll()
 }
 
 async function deleteSite(site: WebsiteWithRuntime) {
@@ -332,6 +429,9 @@ async function refreshSiteLogs() {
 }
 
 onMounted(loadAll)
+onBeforeUnmount(() => {
+  if (issuingTimer !== null) window.clearInterval(issuingTimer)
+})
 </script>
 
 <template>
@@ -452,7 +552,12 @@ onMounted(loadAll)
                 </div>
               </td>
               <td class="py-2.5 px-2">
-                <span v-if="s.ssl_cert_id" class="text-emerald-400">已绑定 SSL</span>
+                <span v-if="s.ssl_issuing" class="inline-flex items-center gap-1" style="color: var(--zm-accent)">
+                  <RefreshCw class="h-3 w-3 animate-spin" /> 证书签发中
+                </span>
+                <span v-else-if="s.ssl_cert_id" class="text-emerald-400">
+                  已绑定 SSL<span v-if="s.force_https" class="opacity-70"> · 强制 HTTPS</span>
+                </span>
                 <span v-else class="opacity-50">仅 HTTP</span>
               </td>
               <td class="py-2.5 px-3 text-right space-x-1 whitespace-nowrap">
@@ -565,9 +670,10 @@ onMounted(loadAll)
           </div>
 
           <div>
-            <label class="block mb-1 opacity-75">绑定 SSL 证书（独立证书中心）</label>
+            <label class="block mb-1 opacity-75">SSL 证书</label>
             <select v-model="form.ssl_cert_id" class="zm-input">
               <option value="">暂不绑定（仅 HTTP）</option>
+              <option :value="NEW_CERT">＋ 申请新证书（保存后自动签发并绑定）</option>
               <option v-for="c in sslCerts" :key="c.id" :value="c.id">
                 {{ c.name }} ({{ c.domains.join(', ') }})
               </option>
@@ -583,6 +689,17 @@ onMounted(loadAll)
               class="zm-input font-mono"
               placeholder="留空继承 Nginx 全局上限 (默认 50MB)"
             />
+          </div>
+          <div
+            v-if="wantsNewCert"
+            class="sm:col-span-2 rounded-lg p-3 space-y-2"
+            style="border: 1px solid var(--zm-border); background: var(--zm-surface-elevated)"
+          >
+            <div class="opacity-80">
+              将为以下域名申请证书：
+              <span class="font-mono">{{ acmeDomains.join(', ') || '（请先填写绑定域名）' }}</span>
+            </div>
+            <AcmeOptionsFields v-model="acmeOptions" :domains="acmeDomains" />
           </div>
           <div class="sm:col-span-2 flex flex-wrap items-center gap-4 pt-1">
             <label class="flex items-center gap-1.5 cursor-pointer">
@@ -611,11 +728,22 @@ onMounted(loadAll)
         </div>
 
         <div class="flex justify-end gap-2 pt-2">
-          <button class="zm-btn" @click="modalOpen = false">取消</button>
-          <button class="zm-btn zm-btn-primary" @click="saveSite">保存站点</button>
+          <button class="zm-btn" :disabled="saving" @click="modalOpen = false">取消</button>
+          <button class="zm-btn zm-btn-primary" :disabled="saving" @click="saveSite">
+            {{ saving ? '保存中...' : wantsNewCert ? '保存并申请证书' : '保存站点' }}
+          </button>
         </div>
       </div>
     </div>
+
+    <ManualDnsDialog
+      v-if="manualDns"
+      :cert="manualDns.cert"
+      :bind-site-id="manualDns.siteId"
+      :bind-force-https="manualDns.forceHttps"
+      @close="manualDns = null"
+      @started="onManualStarted"
+    />
 
     <!-- Nginx Config Editor Modal -->
     <div v-if="nginxModalOpen" class="fixed inset-0 z-50 flex flex-col p-4 bg-black/70">
