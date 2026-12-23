@@ -6,7 +6,7 @@ use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::process::Command;
 use uuid::Uuid;
-use zmpanel_core::{AppError, FirewallRule, FirewallStatus};
+use zmpanel_core::{AppError, FirewallRule, FirewallStatus, PortRateRule};
 
 use crate::db::Database;
 
@@ -354,10 +354,45 @@ pub fn check_anti_lockout(
     Ok(())
 }
 
+/// Check whether a normalized port spec (`"22"` or `"20-25"`) covers `target`.
+pub fn port_spec_contains(spec: &str, target: u16) -> bool {
+    let clean = spec.trim();
+    if let Some((a, b)) = clean.split_once('-') {
+        let Ok(start) = a.trim().parse::<u16>() else {
+            return false;
+        };
+        let Ok(end) = b.trim().parse::<u16>() else {
+            return false;
+        };
+        target >= start && target <= end
+    } else {
+        clean.parse::<u16>().ok() == Some(target)
+    }
+}
+
+/// Return true when `rules` contains at least one enabled TCP `allow` rule restricted to a specific
+/// source IP/CIDR (i.e. not `any` and not `bridge`) covering `port`.
+/// When true, strict-mode anti-lockout skips emitting an unconditional `tcp dport <port> accept`
+/// so explicit source-IP whitelists (e.g. SSH allowlists imported from UFW) stay strictly enforced.
+pub fn has_source_allow_whitelist(rules: &[FirewallRule], port: u16) -> bool {
+    rules.iter().any(|r| {
+        if !r.enabled || r.action != "allow" {
+            return false;
+        }
+        let proto_ok = r.protocol == "tcp" || r.protocol == "both";
+        let src = r.source.trim();
+        let restricted_src =
+            !src.is_empty() && !src.eq_ignore_ascii_case("any") && src != "bridge";
+        proto_ok && restricted_src && port_spec_contains(&r.port, port)
+    })
+}
+
 /// Build an atomic native nftables script for `table inet zmpanel`.
 /// - Always permits loopback (`lo`) and `ct state established,related` first (preserves internal proxies & outbound traffic)
 /// - Enforces security IP ban sets (`banned_v4` / `banned_v6`) immediately
+/// - Supports optional per-port dynamic kernel rate-limiting (`ratelimit_v4`/`ratelimit_v6`) with security whitelist exemption
 /// - In strict whitelist mode (`default_policy == "drop"`), guarantees ICMP/ICMPv6 and anti-lockout `protected_ports`
+///   (unless a protected port already has explicit source-IP allow whitelist rules)
 /// - Applies explicit `deny` rules before `allow` rules so targeted blocks always win over broad allows
 /// - Optionally appends a rate-limited `ZMPANEL_DROP:` kernel log rule at the end of `input` when `log_port_scan` is enabled under `policy drop`
 /// - Never touches `forward` / `nat` hooks, leaving Docker container networking completely intact
@@ -376,6 +411,26 @@ pub fn build_nftables_script_with_options(
     default_policy: &str,
     protected_ports: &[u16],
     log_port_scan: bool,
+) -> String {
+    build_nftables_script_v2(
+        rules,
+        banned_ips,
+        default_policy,
+        protected_ports,
+        log_port_scan,
+        &[],
+        &[],
+    )
+}
+
+pub fn build_nftables_script_v2(
+    rules: &[FirewallRule],
+    banned_ips: &[String],
+    default_policy: &str,
+    protected_ports: &[u16],
+    log_port_scan: bool,
+    rate_rules: &[PortRateRule],
+    whitelisted_ips: &[String],
 ) -> String {
     let policy = if default_policy == "drop" {
         "drop"
@@ -416,12 +471,73 @@ pub fn build_nftables_script_with_options(
         }
     }
 
+    // Kernel-level dynamic rate-limit brute-force protection for arbitrary ports (e.g. frp RDP/SSH forwards).
+    // Whitelisted IPs/CIDRs are exempted via `!= @rate_wl_v4/v6` so they skip throttling without bypassing port denies.
+    let active_rate_rules: Vec<&PortRateRule> = rate_rules
+        .iter()
+        .filter(|r| r.enabled && validate_port_spec(&r.port).is_ok())
+        .collect();
+    if !active_rate_rules.is_empty() {
+        let mut wl_v4 = Vec::new();
+        let mut wl_v6 = Vec::new();
+        for raw in whitelisted_ips {
+            if let Ok(norm) = validate_ip_or_cidr(raw)
+                && norm != "any"
+            {
+                if norm.contains(':') {
+                    wl_v6.push(norm);
+                } else {
+                    wl_v4.push(norm);
+                }
+            }
+        }
+        script.push_str("add set inet zmpanel rate_wl_v4 { type ipv4_addr; flags interval; auto-merge; }\n");
+        script.push_str("add set inet zmpanel rate_wl_v6 { type ipv6_addr; flags interval; auto-merge; }\n");
+        for item in &wl_v4 {
+            script.push_str(&format!(
+                "add element inet zmpanel rate_wl_v4 {{ {} }}\n",
+                item
+            ));
+        }
+        for item in &wl_v6 {
+            script.push_str(&format!(
+                "add element inet zmpanel rate_wl_v6 {{ {} }}\n",
+                item
+            ));
+        }
+        script.push_str(
+            "add set inet zmpanel ratelimit_v4 { type ipv4_addr; flags dynamic, timeout; timeout 30m; }\n\
+             add set inet zmpanel ratelimit_v6 { type ipv6_addr; flags dynamic, timeout; timeout 30m; }\n\
+             add rule inet zmpanel input ip saddr != @rate_wl_v4 ip saddr @ratelimit_v4 drop\n\
+             add rule inet zmpanel input ip6 saddr != @rate_wl_v6 ip6 saddr @ratelimit_v6 drop\n",
+        );
+        for (idx, rr) in active_rate_rules.iter().enumerate() {
+            let Ok((_, _, norm_port)) = validate_port_spec(&rr.port) else {
+                continue;
+            };
+            let rate = rr.max_conns_per_min.clamp(1, 6000);
+            let burst = rr.burst.clamp(1, 10000);
+            let ban_m = rr.ban_minutes.clamp(1, 10080);
+            let protos: Vec<&str> = match rr.protocol.as_str() {
+                "udp" => vec!["udp"],
+                "both" => vec!["tcp", "udp"],
+                _ => vec!["tcp"],
+            };
+            for proto in protos {
+                script.push_str(&format!(
+                    "add rule inet zmpanel input ip saddr != @rate_wl_v4 {proto} dport {norm_port} ct state new meter rl_v4_{idx}_{proto} {{ ip saddr limit rate over {rate}/minute burst {burst} packets }} add @ratelimit_v4 {{ ip saddr timeout {ban_m}m }} log prefix \"ZMPANEL_RATEBAN: \" level info drop\n\
+                     add rule inet zmpanel input ip6 saddr != @rate_wl_v6 {proto} dport {norm_port} ct state new meter rl_v6_{idx}_{proto} {{ ip6 saddr limit rate over {rate}/minute burst {burst} packets }} add @ratelimit_v6 {{ ip6 saddr timeout {ban_m}m }} log prefix \"ZMPANEL_RATEBAN: \" level info drop\n"
+                ));
+            }
+        }
+    }
+
     if policy == "drop" {
         script.push_str("add rule inet zmpanel input ip protocol icmp accept\n");
         script.push_str("add rule inet zmpanel input ip6 nexthdr icmpv6 accept\n");
         let mut emitted_protected = HashSet::new();
         for &p in protected_ports {
-            if p > 0 && emitted_protected.insert(p) {
+            if p > 0 && emitted_protected.insert(p) && !has_source_allow_whitelist(rules, p) {
                 script.push_str(&format!(
                     "add rule inet zmpanel input tcp dport {} accept\n",
                     p
@@ -525,6 +641,26 @@ pub fn sync_system_firewall_full(
     protected_ports: &[u16],
     log_port_scan: bool,
 ) -> String {
+    sync_system_firewall_v2(
+        rules,
+        banned_ips,
+        default_policy,
+        protected_ports,
+        log_port_scan,
+        &[],
+        &[],
+    )
+}
+
+pub fn sync_system_firewall_v2(
+    rules: &[FirewallRule],
+    banned_ips: &[String],
+    default_policy: &str,
+    protected_ports: &[u16],
+    log_port_scan: bool,
+    rate_rules: &[PortRateRule],
+    whitelisted_ips: &[String],
+) -> String {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (
@@ -533,6 +669,8 @@ pub fn sync_system_firewall_full(
             default_policy,
             protected_ports,
             log_port_scan,
+            rate_rules,
+            whitelisted_ips,
         );
         "规则已保存到本地数据库（Linux 服务器将自动同步至原生 nftables）".to_string()
     }
@@ -546,6 +684,8 @@ pub fn sync_system_firewall_full(
                 default_policy,
                 protected_ports,
                 log_port_scan,
+                rate_rules,
+                whitelisted_ips,
             ),
             "iptables" => sync_iptables_all(
                 rules,
@@ -570,13 +710,17 @@ fn sync_nftables(
     default_policy: &str,
     protected_ports: &[u16],
     log_port_scan: bool,
+    rate_rules: &[PortRateRule],
+    whitelisted_ips: &[String],
 ) -> String {
-    let script = build_nftables_script_with_options(
+    let script = build_nftables_script_v2(
         rules,
         banned_ips,
         default_policy,
         protected_ports,
         log_port_scan,
+        rate_rules,
+        whitelisted_ips,
     );
 
     let mut child = match Command::new("nft")
@@ -682,7 +826,7 @@ fn sync_iptables_all(
                 .args(["-A", "ZMPANEL_RULES", "-p", icmp_proto, "-j", "ACCEPT"])
                 .status();
             for &p in protected_ports {
-                if p > 0 {
+                if p > 0 && !has_source_allow_whitelist(rules, p) {
                     let _ = Command::new(bin)
                         .args([
                             "-A",
@@ -1097,30 +1241,34 @@ pub fn takeover_conflicting_firewall(
             imported_rules = parse_firewalld_rules(&ports, &svcs);
         }
 
-        // Always guarantee SSH port and Panel port are explicitly visible in rule table too
+        // Always guarantee SSH port and Panel port are covered, WITHOUT overriding explicit source-IP whitelists.
         let now = Utc::now().timestamp();
         let ssh_ports = crate::ssh_config::effective_ports();
+        let existing = db
+            .list_firewall_rules()
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        let mut combined_check = existing.clone();
+        combined_check.extend(imported_rules.iter().cloned());
         let labeled = ssh_ports
             .iter()
             .map(|p| (*p, "SSH 端口 (防自锁)"))
             .chain(std::iter::once((panel_port, "zmpanel 面板端口 (防自锁)")));
         for (p, label) in labeled {
-            imported_rules.push(FirewallRule {
-                id: Uuid::new_v4().to_string(),
-                port: p.to_string(),
-                protocol: "tcp".to_string(),
-                action: "allow".to_string(),
-                source: "any".to_string(),
-                remark: label.to_string(),
-                enabled: true,
-                created_at: now,
-            });
+            if !has_source_allow_whitelist(&combined_check, p) {
+                imported_rules.push(FirewallRule {
+                    id: Uuid::new_v4().to_string(),
+                    port: p.to_string(),
+                    protocol: "tcp".to_string(),
+                    action: "allow".to_string(),
+                    source: "any".to_string(),
+                    remark: label.to_string(),
+                    enabled: true,
+                    created_at: now,
+                });
+            }
         }
 
         // Deduplicate against existing rules in DB
-        let existing = db
-            .list_firewall_rules()
-            .map_err(|e| AppError::Internal(e.to_string()))?;
         let mut existing_keys: HashSet<(String, String, String, String)> = existing
             .iter()
             .map(|r| {
@@ -1142,7 +1290,12 @@ pub fn takeover_conflicting_firewall(
                 r.source.clone(),
             );
             if existing_keys.insert(key) {
-                added_ports.push(format!("{}/{}", r.port, r.protocol));
+                let label = if r.source != "any" {
+                    format!("{}/{} ({})", r.port, r.protocol, r.source)
+                } else {
+                    format!("{}/{}", r.port, r.protocol)
+                };
+                added_ports.push(label);
                 db.upsert_firewall_rule(&r)
                     .map_err(|e| AppError::Internal(e.to_string()))?;
             }
@@ -1157,15 +1310,33 @@ pub fn takeover_conflicting_firewall(
         if !protected.contains(&panel_port) {
             protected.push(panel_port);
         }
-        let log_port_scan = db
+        let sec_cfg = db
             .get_setting("security_engine_config")
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str::<zmpanel_core::SecurityConfig>(&s).ok())
-            .map(|c| c.enabled && c.port_scan_enabled)
-            .unwrap_or(true);
-        let pre_sync =
-            sync_system_firewall_full(&all_rules, banned_ips, "drop", &protected, log_port_scan);
+            .unwrap_or_default();
+        let log_port_scan = sec_cfg.enabled && sec_cfg.port_scan_enabled;
+        let rate_rules: &[PortRateRule] = if sec_cfg.enabled && sec_cfg.port_rate_guard_enabled {
+            &sec_cfg.port_rate_rules
+        } else {
+            &[]
+        };
+        let whitelist_ips: Vec<String> = db
+            .list_security_whitelist()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|w| w.ip)
+            .collect();
+        let pre_sync = sync_system_firewall_v2(
+            &all_rules,
+            banned_ips,
+            "drop",
+            &protected,
+            log_port_scan,
+            rate_rules,
+            &whitelist_ips,
+        );
         if pre_sync.contains("失败") {
             return Err(AppError::Internal(format!(
                 "下发 zmpanel 原生防火墙失败，已中止接管以防断网: {}",
@@ -1209,8 +1380,15 @@ pub fn takeover_conflicting_firewall(
         }
 
         // Step 4: Final atomic re-sync to guarantee clean state
-        let final_sync =
-            sync_system_firewall_full(&all_rules, banned_ips, "drop", &protected, log_port_scan);
+        let final_sync = sync_system_firewall_v2(
+            &all_rules,
+            banned_ips,
+            "drop",
+            &protected,
+            log_port_scan,
+            rate_rules,
+            &whitelist_ips,
+        );
         Ok(format!(
             "接管成功！{}，导入 {} 条规则（{}），并已切换至严格白名单模式 (policy drop)。{}",
             if stopped_label.is_empty() {
@@ -1405,5 +1583,45 @@ table ip6 filter {
         for iface in ["docker0", "br-*"] {
             assert!(!script.contains(&format!("input iifname \"{iface}\" accept")));
         }
+    }
+
+    #[test]
+    fn preserves_ssh_source_whitelist_and_adds_port_rate_limits() {
+        let ssh_wl = FirewallRule {
+            id: "ssh-1".into(),
+            port: "22".into(),
+            protocol: "tcp".into(),
+            action: "allow".into(),
+            source: "198.51.100.10".into(),
+            remark: "Home".into(),
+            enabled: true,
+            created_at: 0,
+        };
+        let rr = PortRateRule {
+            id: "rl-rdp".into(),
+            port: "33389".into(),
+            protocol: "both".into(),
+            max_conns_per_min: 6,
+            burst: 8,
+            ban_minutes: 60,
+            remark: "RDP".into(),
+            enabled: true,
+        };
+        let wl = vec!["198.51.100.10".to_string(), "2001:db8::1".to_string()];
+
+        let s = build_nftables_script_v2(&[ssh_wl], &[], "drop", &[22, 18080], true, &[rr], &wl);
+        // Port 22 has an explicit source-IP whitelist -> must NOT emit unconditional accept
+        assert!(!s.contains("input tcp dport 22 accept"));
+        assert!(s.contains("ip saddr 198.51.100.10 tcp dport 22 accept"));
+        // Port 18080 has no source whitelist -> still emits anti-lockout accept
+        assert!(s.contains("input tcp dport 18080 accept"));
+        // Dynamic rate-limit rules and whitelist exemption emitted
+        assert!(s.contains("add element inet zmpanel rate_wl_v4 { 198.51.100.10 }"));
+        assert!(s.contains("add element inet zmpanel rate_wl_v6 { 2001:db8::1 }"));
+        assert!(s.contains("ip saddr != @rate_wl_v4 ip saddr @ratelimit_v4 drop"));
+        assert!(s.contains(
+            "tcp dport 33389 ct state new meter rl_v4_0_tcp { ip saddr limit rate over 6/minute burst 8 packets } add @ratelimit_v4 { ip saddr timeout 60m }"
+        ));
+        assert!(s.contains("udp dport 33389 ct state new meter rl_v4_0_udp"));
     }
 }

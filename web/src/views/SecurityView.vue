@@ -4,6 +4,17 @@ import { useRouter } from 'vue-router'
 import { Ban, CheckCircle2, Lock, Plus, RefreshCw, ShieldAlert, Trash2, Unlock } from 'lucide-vue-next'
 import { apiRequest, formatTimestamp } from '@/api/client'
 
+interface PortRateRule {
+  id: string
+  port: string
+  protocol: string
+  max_conns_per_min: number
+  burst: number
+  ban_minutes: number
+  remark: string
+  enabled: boolean
+}
+
 interface SecurityConfig {
   enabled: boolean
   ssh_guard_enabled: boolean
@@ -15,6 +26,8 @@ interface SecurityConfig {
   web_scan_threshold: number
   ban_duration_secs: number
   nginx_log_path: string
+  port_rate_guard_enabled?: boolean
+  port_rate_rules?: PortRateRule[]
 }
 
 interface SecurityBanItem {
@@ -129,6 +142,18 @@ const config = ref<SecurityConfig>({
   web_scan_threshold: 12,
   ban_duration_secs: 3600,
   nginx_log_path: '/var/log/nginx/access.log',
+  port_rate_guard_enabled: false,
+  port_rate_rules: [],
+})
+const newRateRule = ref<PortRateRule>({
+  id: '',
+  port: '',
+  protocol: 'tcp',
+  max_conns_per_min: 8,
+  burst: 10,
+  ban_minutes: 60,
+  remark: '',
+  enabled: true,
 })
 const bans = ref<SecurityBanItem[]>([])
 const events = ref<SecurityEventItem[]>([])
@@ -150,6 +175,7 @@ const errorMsg = ref('')
 const CATEGORY_MAP: Record<string, string> = {
   ssh: 'SSH 爆破',
   port_scan: '端口扫描',
+  rate_limit: '端口限速',
   web: '异常 Web',
   manual: '手动封禁',
   system: '系统',
@@ -264,7 +290,11 @@ async function loadOverview() {
       whitelist: WhitelistItem[]
       ssh_hardening: SshHardeningStatus
     }>('/security/overview')
-    config.value = res.config
+    config.value = {
+      ...res.config,
+      port_rate_guard_enabled: Boolean(res.config.port_rate_guard_enabled),
+      port_rate_rules: Array.isArray(res.config.port_rate_rules) ? res.config.port_rate_rules : [],
+    }
     bans.value = res.bans
     events.value = res.events
     whitelist.value = res.whitelist
@@ -316,14 +346,49 @@ async function unban(ip: string) {
 async function saveConfig() {
   errorMsg.value = ''
   try {
-    await apiRequest('/security/config', {
+    const saved = await apiRequest<SecurityConfig>('/security/config', {
       method: 'PUT',
       body: JSON.stringify(config.value),
     })
+    config.value = {
+      ...saved,
+      port_rate_guard_enabled: Boolean(saved.port_rate_guard_enabled),
+      port_rate_rules: Array.isArray(saved.port_rate_rules) ? saved.port_rate_rules : [],
+    }
     notice.value = '内置安全引擎配置已保存并立即生效'
   } catch (err: any) {
     errorMsg.value = err?.message || '保存配置失败'
   }
+}
+
+function addRateRule() {
+  const port = newRateRule.value.port.trim()
+  if (!port) return
+  if (!config.value.port_rate_rules) config.value.port_rate_rules = []
+  config.value.port_rate_rules.push({
+    id: `rl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    port,
+    protocol: newRateRule.value.protocol,
+    max_conns_per_min: Math.max(1, Number(newRateRule.value.max_conns_per_min) || 8),
+    burst: Math.max(1, Number(newRateRule.value.burst) || 10),
+    ban_minutes: Math.max(1, Number(newRateRule.value.ban_minutes) || 60),
+    remark: newRateRule.value.remark.trim(),
+    enabled: true,
+  })
+  newRateRule.value = {
+    id: '',
+    port: '',
+    protocol: 'tcp',
+    max_conns_per_min: 8,
+    burst: 10,
+    ban_minutes: 60,
+    remark: '',
+    enabled: true,
+  }
+}
+
+function removeRateRule(id: string) {
+  config.value.port_rate_rules = (config.value.port_rate_rules || []).filter((r) => r.id !== id)
 }
 
 async function addWhitelist() {
@@ -833,6 +898,48 @@ onMounted(() => {
           <div>
             <label class="block mb-1 opacity-75">Nginx 访问日志路径</label>
             <input v-model="config.nginx_log_path" class="zm-input font-mono" />
+          </div>
+
+          <div class="col-span-2 pt-3 border-t space-y-2" style="border-color: var(--zm-border)">
+            <label class="flex items-center gap-2 cursor-pointer font-medium">
+              <input v-model="config.port_rate_guard_enabled" type="checkbox" />
+              通用端口 / 转发防爆破（内核 nftables 动态限速，无需加死白名单）
+            </label>
+            <p class="opacity-70 leading-relaxed">
+              适合 frp / RDP / 非标 SSH 等需要从任意动态 IP 访问的端口：单 IP 超过每分钟新建连接阈值即在内核静音丢弃，右侧白名单 IP 自动豁免。修改后点击下方「保存防御策略」生效。
+            </p>
+            <div class="space-y-1.5">
+              <div
+                v-for="rr in config.port_rate_rules || []"
+                :key="rr.id"
+                class="flex flex-wrap items-center justify-between gap-2 rounded-lg px-2.5 py-1.5"
+                style="background: var(--zm-surface-elevated); border: 1px solid var(--zm-border)"
+              >
+                <label class="flex items-center gap-2 cursor-pointer">
+                  <input v-model="rr.enabled" type="checkbox" />
+                  <span class="font-mono font-semibold">{{ rr.port }}/{{ rr.protocol }}</span>
+                  <span class="opacity-75">&gt;{{ rr.max_conns_per_min }}/min · 突发 {{ rr.burst }} · 封 {{ rr.ban_minutes }}m</span>
+                  <span v-if="rr.remark" class="opacity-60">{{ rr.remark }}</span>
+                </label>
+                <button type="button" class="zm-btn zm-btn-danger !py-0.5 !px-1.5" @click="removeRateRule(rr.id)">
+                  <Trash2 class="h-3 w-3" />
+                </button>
+              </div>
+            </div>
+            <div class="grid grid-cols-6 gap-1.5 items-end pt-1">
+              <input v-model="newRateRule.port" class="zm-input font-mono col-span-1" placeholder="端口" />
+              <select v-model="newRateRule.protocol" class="zm-input col-span-1">
+                <option value="tcp">TCP</option>
+                <option value="udp">UDP</option>
+                <option value="both">Both</option>
+              </select>
+              <input v-model.number="newRateRule.max_conns_per_min" type="number" min="1" class="zm-input col-span-1" title="每分钟新连接阈值" placeholder="次/分" />
+              <input v-model.number="newRateRule.ban_minutes" type="number" min="1" class="zm-input col-span-1" title="拉黑分钟数" placeholder="封禁分" />
+              <input v-model="newRateRule.remark" class="zm-input col-span-1" placeholder="备注" />
+              <button type="button" class="zm-btn zm-btn-secondary col-span-1 justify-center" @click="addRateRule">
+                <Plus class="h-3 w-3" /> 添加
+              </button>
+            </div>
           </div>
         </div>
         <button class="zm-btn zm-btn-primary text-xs" @click="saveConfig">

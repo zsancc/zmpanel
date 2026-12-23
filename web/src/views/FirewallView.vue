@@ -109,7 +109,7 @@ async function changePolicy(nextPolicy: 'accept' | 'drop') {
 async function takeoverFirewall() {
   const fwName = (status.value?.conflict_firewall || '外部防火墙').toUpperCase()
   const ok = window.confirm(
-    `确定由 zmpanel 一键安全接管防火墙并停用 ${fwName} 吗？\n\n执行步骤（零断网、零裸奔）：\n1. 自动导入 ${fwName} 中现有的全部放行/拒绝端口到 zmpanel；\n2. 自动保底放行 SSH 与面板端口，先原子下发原生 nftables 严格白名单 (policy drop)；\n3. 停用并禁用 ${fwName}（保留 Docker 网络链不受影响）。`,
+    `确定由 zmpanel 一键安全接管防火墙并停用 ${fwName} 吗？\n\n执行步骤（零断网、零裸奔）：\n1. 自动导入 ${fwName} 中现有的全部放行/拒绝端口及源 IP 白名单到 zmpanel；\n2. 自动保底放行 SSH 与面板端口（若 SSH 已配置源 IP 白名单则严格保留白名单，不再对全网开放），先原子下发原生 nftables 严格白名单 (policy drop)；\n3. 停用并禁用 ${fwName}（保留 Docker 网络链不受影响）。`,
   )
   if (!ok) return
 

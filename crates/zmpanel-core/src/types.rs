@@ -539,6 +539,20 @@ pub struct FirewallRule {
 // ---------- Stage 3: Security Center (Built-in Lightweight IPS) ----------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortRateRule {
+    pub id: String,
+    pub port: String,     // e.g. "33389", "5622", "17718-17720"
+    pub protocol: String, // tcp / udp / both
+    pub max_conns_per_min: u32,
+    pub burst: u32,
+    pub ban_minutes: u32,
+    #[serde(default)]
+    pub remark: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecurityConfig {
     pub enabled: bool,
     pub ssh_guard_enabled: bool,
@@ -550,6 +564,10 @@ pub struct SecurityConfig {
     pub web_scan_threshold: u32,
     pub ban_duration_secs: i64,
     pub nginx_log_path: String,
+    #[serde(default)]
+    pub port_rate_guard_enabled: bool,
+    #[serde(default)]
+    pub port_rate_rules: Vec<PortRateRule>,
 }
 
 impl Default for SecurityConfig {
@@ -565,6 +583,8 @@ impl Default for SecurityConfig {
             web_scan_threshold: 12,
             ban_duration_secs: 3600,
             nginx_log_path: "/var/log/nginx/access.log".to_string(),
+            port_rate_guard_enabled: false,
+            port_rate_rules: vec![],
         }
     }
 }

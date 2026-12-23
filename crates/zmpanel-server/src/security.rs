@@ -538,15 +538,38 @@ pub fn run_security_cycle_at(state: &AppState, now: i64) -> usize {
         ));
     }
 
-    // 3. Port Scan Detection (incremental kernel firewall drop logs + sliding window)
-    if cfg.port_scan_enabled {
+    // 3. Port Scan Detection & kernel dynamic rate-limit ban events (incremental kernel firewall logs)
+    if cfg.port_scan_enabled || cfg.port_rate_guard_enabled {
         let kern_lines = read_kernel_log_incremental(&state.security_rt, now);
-        findings.extend(state.security_rt.ingest_port_scan_lines(
-            &kern_lines,
-            now,
-            window_secs,
-            cfg.port_scan_threshold,
-        ));
+        if cfg.port_rate_guard_enabled {
+            for line in &kern_lines {
+                if let Some((ip, port)) = extract_rate_ban_tuple(line) {
+                    let reason = format!("端口 {} 触发动态限频防爆破，内核已临时静音丢弃", port);
+                    let _ = state.db.insert_security_event(
+                        "rate_limit",
+                        &ip,
+                        &reason,
+                        "rate_banned",
+                        &line.chars().take(240).collect::<String>(),
+                    );
+                    state
+                        .security_rt
+                        .queue_ban_alert(format!("{} [rate_limit] {}", ip, reason));
+                }
+            }
+        }
+        if cfg.port_scan_enabled {
+            let scan_lines: Vec<String> = kern_lines
+                .into_iter()
+                .filter(|l| !l.contains("ZMPANEL_RATEBAN:"))
+                .collect();
+            findings.extend(state.security_rt.ingest_port_scan_lines(
+                &scan_lines,
+                now,
+                window_secs,
+                cfg.port_scan_threshold,
+            ));
+        }
     }
 
     // 4. Web Scanner / Abnormal HTTP Detection (incremental global + per-site managed access logs)
@@ -648,11 +671,31 @@ pub fn resync_firewall(state: &AppState) -> String {
         .into_iter()
         .map(|b| b.ip)
         .collect();
+    let whitelist: Vec<String> = state
+        .db
+        .list_security_whitelist()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|w| w.ip)
+        .collect();
     let policy = firewall::load_default_policy(&state.db);
     let sec_cfg = load_security_config(state);
     let log_port_scan = sec_cfg.enabled && sec_cfg.port_scan_enabled;
+    let rate_rules = if sec_cfg.enabled && sec_cfg.port_rate_guard_enabled {
+        sec_cfg.port_rate_rules.as_slice()
+    } else {
+        &[]
+    };
     let protected = firewall::protected_ports(state.config_snapshot().port);
-    firewall::sync_system_firewall_full(&rules, &bans, &policy, &protected, log_port_scan)
+    firewall::sync_system_firewall_v2(
+        &rules,
+        &bans,
+        &policy,
+        &protected,
+        log_port_scan,
+        rate_rules,
+        &whitelist,
+    )
 }
 
 fn extract_ssh_failure_ip(line: &str) -> Option<String> {
@@ -692,6 +735,13 @@ pub fn analyze_ssh_lines(lines: &[String], threshold: u32) -> Vec<DetectionFindi
             sample: sample.chars().take(240).collect(),
         })
         .collect()
+}
+
+fn extract_rate_ban_tuple(line: &str) -> Option<(String, u16)> {
+    if !line.contains("ZMPANEL_RATEBAN:") {
+        return None;
+    }
+    extract_port_scan_tuple(line)
 }
 
 fn extract_port_scan_tuple(line: &str) -> Option<(String, u16)> {
@@ -1183,5 +1233,16 @@ mod tests {
             new_kernel_lines(&mut tail, "[5000] SRC=192.0.2.1 DPT=24\n").len(),
             1
         );
+    }
+
+    #[test]
+    fn parses_kernel_rate_ban_log_line() {
+        let line = "[123.4] ZMPANEL_RATEBAN: IN=eth0 OUT= SRC=203.0.113.42 DST=198.51.100.1 PROTO=TCP SPT=51234 DPT=33389 SYN";
+        assert_eq!(
+            extract_rate_ban_tuple(line),
+            Some(("203.0.113.42".to_string(), 33389))
+        );
+        let drop_line = "[123.4] ZMPANEL_DROP: IN=eth0 OUT= SRC=203.0.113.42 DST=198.51.100.1 PROTO=TCP SPT=51234 DPT=33389 SYN";
+        assert_eq!(extract_rate_ban_tuple(drop_line), None);
     }
 }

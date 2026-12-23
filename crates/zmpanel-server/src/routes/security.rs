@@ -78,12 +78,30 @@ pub async fn overview(
 pub async fn save_config(
     State(state): State<AppState>,
     auth: AuthUser,
-    Json(payload): Json<SecurityConfig>,
+    Json(mut payload): Json<SecurityConfig>,
 ) -> ServerResult<Json<ApiResponse<SecurityConfig>>> {
+    for rr in &mut payload.port_rate_rules {
+        let (_, _, norm_port) = firewall::validate_port_spec(&rr.port)?;
+        rr.port = norm_port;
+        rr.protocol = match rr.protocol.to_ascii_lowercase().as_str() {
+            "tcp" => "tcp".to_string(),
+            "udp" => "udp".to_string(),
+            "both" => "both".to_string(),
+            _ => {
+                return Err(AppError::BadRequest("限速规则协议仅支持 tcp / udp / both".to_string()).into());
+            }
+        };
+        rr.max_conns_per_min = rr.max_conns_per_min.clamp(1, 6000);
+        rr.burst = rr.burst.clamp(1, 10000);
+        rr.ban_minutes = rr.ban_minutes.clamp(1, 10080);
+        if rr.id.trim().is_empty() {
+            rr.id = uuid::Uuid::new_v4().to_string();
+        }
+    }
     let raw = serde_json::to_string(&payload)
         .map_err(|e| AppError::Internal(format!("序列化安全配置失败: {}", e)))?;
     state.db.set_setting("security_engine_config", &raw)?;
-    // Re-sync firewall rules immediately so toggling `port_scan_enabled` adds/removes the kernel log rule
+    // Re-sync firewall rules immediately so toggling `port_scan_enabled` or `port_rate_guard_enabled` updates nftables
     let st = state.clone();
     let _ = tokio::task::spawn_blocking(move || security::resync_firewall(&st)).await;
     let _ = state.db.write_audit(
@@ -92,11 +110,13 @@ pub async fn save_config(
         "security.config",
         "engine",
         &format!(
-            "enabled={}, ssh={}, scan={}, web={}",
+            "enabled={}, ssh={}, scan={}, web={}, rate_guard={}({})",
             payload.enabled,
             payload.ssh_guard_enabled,
             payload.port_scan_enabled,
-            payload.web_guard_enabled
+            payload.web_guard_enabled,
+            payload.port_rate_guard_enabled,
+            payload.port_rate_rules.len()
         ),
     );
     Ok(Json(ApiResponse::success(payload)))
@@ -211,6 +231,8 @@ pub async fn remove_whitelist(
     Path(ip): Path<String>,
 ) -> ServerResult<Json<ApiResponse<bool>>> {
     state.db.delete_security_whitelist(&ip)?;
+    let st = state.clone();
+    let _ = tokio::task::spawn_blocking(move || security::resync_firewall(&st)).await;
     let _ = state.db.write_audit(
         &auth.user.username,
         &auth.client_ip,
