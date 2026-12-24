@@ -218,38 +218,22 @@ pub fn list_store_apps(store_dir: &Path) -> Vec<StoreAppItem> {
 }
 
 fn probe_service_running(app_id: &str) -> bool {
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = app_id;
-        true
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let os = detect_os_family();
-        let svc = match (os.as_str(), app_id) {
-            (_, "python-uv") => return true,
-            (_, "docker") => "docker",
-            (_, "nginx") => "nginx",
-            ("alpine", "redis") => "redis",
-            (_, "redis") => "redis-server",
-            (_, "postgresql") => "postgresql",
-            (_, "mongodb") => "mongod",
-            _ => return true,
-        };
-        if os == "alpine" {
-            Command::new("rc-service")
-                .args([svc, "status"])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        } else {
-            Command::new("systemctl")
-                .args(["is-active", "--quiet", svc])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
+    let candidates: &[&str] = match app_id {
+        "python-uv" => return true,
+        "docker" => &["docker"],
+        "nginx" => &["nginx"],
+        "redis" => {
+            if detect_os_family() == "alpine" {
+                &["redis", "redis-server"]
+            } else {
+                &["redis-server", "redis"]
+            }
         }
-    }
+        "postgresql" => &["postgresql"],
+        "mongodb" => &["mongod", "mongodb"],
+        _ => return true,
+    };
+    crate::db_common::is_any_service_active(candidates)
 }
 
 /// Sort Debian/Ubuntu `/usr/lib/postgresql/<major>/bin/postgres` entries by descending version.

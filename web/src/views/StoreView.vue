@@ -3,6 +3,9 @@ import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { AlertTriangle, Box, CheckCircle2, Database, Download, Plus, RefreshCw, Shield, Store, Terminal, Trash2 } from 'lucide-vue-next'
 import { apiRequest } from '@/api/client'
+import PgManager from '@/components/PgManager.vue'
+import RedisManager from '@/components/RedisManager.vue'
+import MongoManager from '@/components/MongoManager.vue'
 
 interface StoreAppItem {
   id: string
@@ -65,6 +68,16 @@ const activeDbInstalled = computed(() => isAppInstalled(activeDbSub.value))
 
 // Redis / PostgreSQL / MongoDB service configs
 const activeDbSub = ref<'redis' | 'postgresql' | 'mongodb'>('redis')
+const redisViewMode = ref<'native' | 'compose'>('native')
+const pgViewMode = ref<'native' | 'compose'>('native')
+const mongoViewMode = ref<'native' | 'compose'>('native')
+const showingNativeDbManager = computed(() => {
+  const sub = activeDbSub.value
+  if (!isAppInstalled(sub)) return false
+  if (sub === 'redis') return redisViewMode.value === 'native'
+  if (sub === 'postgresql') return pgViewMode.value === 'native'
+  return mongoViewMode.value === 'native'
+})
 const redisCfg = ref({
   bind: '127.0.0.1',
   port: 6379,
@@ -682,6 +695,7 @@ onMounted(loadAll)
       </div>
 
       <div
+        v-if="!showingNativeDbManager"
         class="rounded-lg px-3.5 py-2.5 text-xs flex items-start gap-2"
         :style="
           activeDbInstalled
@@ -704,106 +718,169 @@ onMounted(loadAll)
       </div>
 
       <!-- Redis -->
-      <div v-if="activeDbSub === 'redis'" class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div class="zm-card p-5 space-y-3">
-          <div class="font-semibold text-sm">Redis 服务参数配置（支持小内存防 OOM 上限）</div>
-          <div class="grid grid-cols-2 gap-2.5">
-            <div><label class="block mb-1 opacity-75">监听地址</label><input v-model="redisCfg.bind" class="zm-input font-mono" /></div>
-            <div><label class="block mb-1 opacity-75">端口</label><input v-model.number="redisCfg.port" type="number" class="zm-input font-mono" /></div>
-            <div><label class="block mb-1 opacity-75">最大内存上限 (MB)</label><input v-model.number="redisCfg.maxmemory_mb" type="number" class="zm-input font-mono" /></div>
-            <div>
-              <label class="block mb-1 opacity-75">内存淘汰策略</label>
-              <select v-model="redisCfg.maxmemory_policy" class="zm-input">
-                <option value="allkeys-lru">allkeys-lru (推荐)</option>
-                <option value="volatile-lru">volatile-lru</option>
-                <option value="noeviction">noeviction</option>
-              </select>
+      <div v-if="activeDbSub === 'redis'" class="space-y-3">
+        <div v-if="isAppInstalled('redis')" class="flex gap-2">
+          <button
+            class="zm-btn !py-1 !px-2.5 text-xs"
+            :class="{ 'zm-btn-primary': redisViewMode === 'native' }"
+            @click="redisViewMode = 'native'"
+          >
+            原生缓存管理（状态 / 键浏览 / 调优 / RDB）
+          </button>
+          <button
+            class="zm-btn !py-1 !px-2.5 text-xs"
+            :class="{ 'zm-btn-primary': redisViewMode === 'compose' }"
+            @click="redisViewMode = 'compose'"
+          >
+            Docker Compose 模板
+          </button>
+        </div>
+
+        <RedisManager v-if="isAppInstalled('redis') && redisViewMode === 'native'" />
+
+        <div v-else class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div class="zm-card p-5 space-y-3">
+            <div class="font-semibold text-sm">Redis 服务参数配置（支持小内存防 OOM 上限）</div>
+            <div class="grid grid-cols-2 gap-2.5">
+              <div><label class="block mb-1 opacity-75">监听地址</label><input v-model="redisCfg.bind" class="zm-input font-mono" /></div>
+              <div><label class="block mb-1 opacity-75">端口</label><input v-model.number="redisCfg.port" type="number" class="zm-input font-mono" /></div>
+              <div><label class="block mb-1 opacity-75">最大内存上限 (MB)</label><input v-model.number="redisCfg.maxmemory_mb" type="number" class="zm-input font-mono" /></div>
+              <div>
+                <label class="block mb-1 opacity-75">内存淘汰策略</label>
+                <select v-model="redisCfg.maxmemory_policy" class="zm-input">
+                  <option value="allkeys-lru">allkeys-lru (推荐)</option>
+                  <option value="volatile-lru">volatile-lru</option>
+                  <option value="noeviction">noeviction</option>
+                </select>
+              </div>
+            </div>
+            <div><label class="block mb-1 opacity-75">访问密码 (requirepass，留空无密码)</label><input v-model="redisCfg.password" type="password" class="zm-input font-mono" /></div>
+            <label class="flex items-center gap-2 cursor-pointer"><input v-model="redisCfg.appendonly" type="checkbox" /> 开启 AOF 持久化</label>
+            <div class="flex gap-2 pt-1">
+              <button class="zm-btn" @click="saveDbService('redis')">保存配置</button>
+              <button
+                class="zm-btn zm-btn-primary"
+                :disabled="!dockerNestingSupported"
+                :title="!dockerNestingSupported ? '当前容器环境不支持嵌套 Docker' : ''"
+                @click="sendToDockerWorkspace('redis')"
+              >
+                <Box class="h-3.5 w-3.5" /> 一键生成 Docker 工作区
+              </button>
             </div>
           </div>
-          <div><label class="block mb-1 opacity-75">访问密码 (requirepass，留空无密码)</label><input v-model="redisCfg.password" type="password" class="zm-input font-mono" /></div>
-          <label class="flex items-center gap-2 cursor-pointer"><input v-model="redisCfg.appendonly" type="checkbox" /> 开启 AOF 持久化</label>
-          <div class="flex gap-2 pt-1">
-            <button class="zm-btn" @click="saveDbService('redis')">保存配置</button>
-            <button
-              class="zm-btn zm-btn-primary"
-              :disabled="!dockerNestingSupported"
-              :title="!dockerNestingSupported ? '当前容器环境不支持嵌套 Docker' : ''"
-              @click="sendToDockerWorkspace('redis')"
-            >
-              <Box class="h-3.5 w-3.5" /> 一键生成 Docker 工作区
-            </button>
+          <div class="zm-card p-5 flex flex-col gap-2">
+            <div class="font-semibold">生成的 Redis Compose 模板</div>
+            <pre class="flex-1 overflow-auto rounded-lg p-3 font-mono text-[11px] m-0" style="background: var(--zm-term-bg); color: var(--zm-term-fg)">{{ redisCompose }}</pre>
           </div>
-        </div>
-        <div class="zm-card p-5 flex flex-col gap-2">
-          <div class="font-semibold">生成的 Redis Compose 模板</div>
-          <pre class="flex-1 overflow-auto rounded-lg p-3 font-mono text-[11px] m-0" style="background: var(--zm-term-bg); color: var(--zm-term-fg)">{{ redisCompose }}</pre>
         </div>
       </div>
 
       <!-- PostgreSQL -->
-      <div v-if="activeDbSub === 'postgresql'" class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div class="zm-card p-5 space-y-3">
-          <div class="font-semibold text-sm">PostgreSQL 参数调优（默认适配低配 VPS）</div>
-          <div class="grid grid-cols-2 gap-2.5">
-            <div><label class="block mb-1 opacity-75">监听地址</label><input v-model="pgCfg.bind" class="zm-input font-mono" /></div>
-            <div><label class="block mb-1 opacity-75">端口</label><input v-model.number="pgCfg.port" type="number" class="zm-input font-mono" /></div>
-            <div><label class="block mb-1 opacity-75">管理员用户名</label><input v-model="pgCfg.superuser" class="zm-input font-mono" /></div>
-            <div><label class="block mb-1 opacity-75">默认数据库名</label><input v-model="pgCfg.default_db" class="zm-input font-mono" /></div>
-            <div><label class="block mb-1 opacity-75">shared_buffers (MB)</label><input v-model.number="pgCfg.shared_buffers_mb" type="number" class="zm-input font-mono" /></div>
-            <div><label class="block mb-1 opacity-75">max_connections</label><input v-model.number="pgCfg.max_connections" type="number" class="zm-input font-mono" /></div>
-          </div>
-          <div><label class="block mb-1 opacity-75">管理员密码</label><input v-model="pgCfg.password" type="password" class="zm-input font-mono" placeholder="强烈建议设置强密码" /></div>
-          <div class="flex gap-2 pt-1">
-            <button class="zm-btn" @click="saveDbService('postgresql')">保存配置</button>
-            <button
-              class="zm-btn zm-btn-primary"
-              :disabled="!dockerNestingSupported"
-              :title="!dockerNestingSupported ? '当前容器环境不支持嵌套 Docker' : ''"
-              @click="sendToDockerWorkspace('postgresql')"
-            >
-              <Box class="h-3.5 w-3.5" /> 一键生成 Docker 工作区
-            </button>
-          </div>
+      <div v-if="activeDbSub === 'postgresql'" class="space-y-3">
+        <div v-if="isAppInstalled('postgresql')" class="flex gap-2">
+          <button
+            class="zm-btn !py-1 !px-2.5 text-xs"
+            :class="{ 'zm-btn-primary': pgViewMode === 'native' }"
+            @click="pgViewMode = 'native'"
+          >
+            原生数据库管理（建库 / 用户 / 备份）
+          </button>
+          <button
+            class="zm-btn !py-1 !px-2.5 text-xs"
+            :class="{ 'zm-btn-primary': pgViewMode === 'compose' }"
+            @click="pgViewMode = 'compose'"
+          >
+            Docker Compose 模板
+          </button>
         </div>
-        <div class="zm-card p-5 flex flex-col gap-2">
-          <div class="font-semibold">生成的 PostgreSQL Compose 模板</div>
-          <pre class="flex-1 overflow-auto rounded-lg p-3 font-mono text-[11px] m-0" style="background: var(--zm-term-bg); color: var(--zm-term-fg)">{{ pgCompose }}</pre>
+
+        <PgManager v-if="isAppInstalled('postgresql') && pgViewMode === 'native'" />
+
+        <div v-else class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div class="zm-card p-5 space-y-3">
+            <div class="font-semibold text-sm">PostgreSQL 参数调优（默认适配低配 VPS）</div>
+            <div class="grid grid-cols-2 gap-2.5">
+              <div><label class="block mb-1 opacity-75">监听地址</label><input v-model="pgCfg.bind" class="zm-input font-mono" /></div>
+              <div><label class="block mb-1 opacity-75">端口</label><input v-model.number="pgCfg.port" type="number" class="zm-input font-mono" /></div>
+              <div><label class="block mb-1 opacity-75">管理员用户名</label><input v-model="pgCfg.superuser" class="zm-input font-mono" /></div>
+              <div><label class="block mb-1 opacity-75">默认数据库名</label><input v-model="pgCfg.default_db" class="zm-input font-mono" /></div>
+              <div><label class="block mb-1 opacity-75">shared_buffers (MB)</label><input v-model.number="pgCfg.shared_buffers_mb" type="number" class="zm-input font-mono" /></div>
+              <div><label class="block mb-1 opacity-75">max_connections</label><input v-model.number="pgCfg.max_connections" type="number" class="zm-input font-mono" /></div>
+            </div>
+            <div><label class="block mb-1 opacity-75">管理员密码</label><input v-model="pgCfg.password" type="password" class="zm-input font-mono" placeholder="强烈建议设置强密码" /></div>
+            <div class="flex gap-2 pt-1">
+              <button class="zm-btn" @click="saveDbService('postgresql')">保存配置</button>
+              <button
+                class="zm-btn zm-btn-primary"
+                :disabled="!dockerNestingSupported"
+                :title="!dockerNestingSupported ? '当前容器环境不支持嵌套 Docker' : ''"
+                @click="sendToDockerWorkspace('postgresql')"
+              >
+                <Box class="h-3.5 w-3.5" /> 一键生成 Docker 工作区
+              </button>
+            </div>
+          </div>
+          <div class="zm-card p-5 flex flex-col gap-2">
+            <div class="font-semibold">生成的 PostgreSQL Compose 模板</div>
+            <pre class="flex-1 overflow-auto rounded-lg p-3 font-mono text-[11px] m-0" style="background: var(--zm-term-bg); color: var(--zm-term-fg)">{{ pgCompose }}</pre>
+          </div>
         </div>
       </div>
 
       <!-- MongoDB -->
-      <div v-if="activeDbSub === 'mongodb'" class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <div class="zm-card p-5 space-y-3">
-          <div class="font-semibold text-sm">MongoDB 配置（兼容无 AVX NAT 小鸡）</div>
-          <div class="grid grid-cols-2 gap-2.5">
-            <div><label class="block mb-1 opacity-75">监听地址</label><input v-model="mongoCfg.bind" class="zm-input font-mono" /></div>
-            <div><label class="block mb-1 opacity-75">端口</label><input v-model.number="mongoCfg.port" type="number" class="zm-input font-mono" /></div>
-            <div><label class="block mb-1 opacity-75">Root 用户名</label><input v-model="mongoCfg.root_user" class="zm-input font-mono" /></div>
-            <div>
-              <label class="block mb-1 opacity-75">镜像版本标签</label>
-              <select v-model="mongoCfg.image_tag" class="zm-input">
-                <option value="4.4">mongo:4.4（无需 CPU AVX，适配 NAT 小鸡）</option>
-                <option value="7">mongo:7（现代版本，需 CPU 支持 AVX）</option>
-              </select>
-            </div>
-            <div><label class="block mb-1 opacity-75">WiredTiger 缓存上限 (GB)</label><input v-model.number="mongoCfg.cache_size_gb" type="number" step="0.05" min="0.1" class="zm-input font-mono" /></div>
-          </div>
-          <div><label class="block mb-1 opacity-75">Root 密码</label><input v-model="mongoCfg.root_password" type="password" class="zm-input font-mono" /></div>
-          <div class="flex gap-2 pt-1">
-            <button class="zm-btn" @click="saveDbService('mongodb')">保存配置</button>
-            <button
-              class="zm-btn zm-btn-primary"
-              :disabled="!dockerNestingSupported"
-              :title="!dockerNestingSupported ? '当前容器环境不支持嵌套 Docker' : ''"
-              @click="sendToDockerWorkspace('mongodb')"
-            >
-              <Box class="h-3.5 w-3.5" /> 一键生成 Docker 工作区
-            </button>
-          </div>
+      <div v-if="activeDbSub === 'mongodb'" class="space-y-3">
+        <div v-if="isAppInstalled('mongodb')" class="flex gap-2">
+          <button
+            class="zm-btn !py-1 !px-2.5 text-xs"
+            :class="{ 'zm-btn-primary': mongoViewMode === 'native' }"
+            @click="mongoViewMode = 'native'"
+          >
+            原生数据库管理（建库 / 用户 / 备份）
+          </button>
+          <button
+            class="zm-btn !py-1 !px-2.5 text-xs"
+            :class="{ 'zm-btn-primary': mongoViewMode === 'compose' }"
+            @click="mongoViewMode = 'compose'"
+          >
+            Docker Compose 模板
+          </button>
         </div>
-        <div class="zm-card p-5 flex flex-col gap-2">
-          <div class="font-semibold">生成的 MongoDB Compose 模板</div>
-          <pre class="flex-1 overflow-auto rounded-lg p-3 font-mono text-[11px] m-0" style="background: var(--zm-term-bg); color: var(--zm-term-fg)">{{ mongoCompose }}</pre>
+
+        <MongoManager v-if="isAppInstalled('mongodb') && mongoViewMode === 'native'" />
+
+        <div v-else class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div class="zm-card p-5 space-y-3">
+            <div class="font-semibold text-sm">MongoDB 配置（兼容无 AVX NAT 小鸡）</div>
+            <div class="grid grid-cols-2 gap-2.5">
+              <div><label class="block mb-1 opacity-75">监听地址</label><input v-model="mongoCfg.bind" class="zm-input font-mono" /></div>
+              <div><label class="block mb-1 opacity-75">端口</label><input v-model.number="mongoCfg.port" type="number" class="zm-input font-mono" /></div>
+              <div><label class="block mb-1 opacity-75">Root 用户名</label><input v-model="mongoCfg.root_user" class="zm-input font-mono" /></div>
+              <div>
+                <label class="block mb-1 opacity-75">镜像版本标签</label>
+                <select v-model="mongoCfg.image_tag" class="zm-input">
+                  <option value="4.4">mongo:4.4（无需 CPU AVX，适配 NAT 小鸡）</option>
+                  <option value="7">mongo:7（现代版本，需 CPU 支持 AVX）</option>
+                </select>
+              </div>
+              <div><label class="block mb-1 opacity-75">WiredTiger 缓存上限 (GB)</label><input v-model.number="mongoCfg.cache_size_gb" type="number" step="0.05" min="0.1" class="zm-input font-mono" /></div>
+            </div>
+            <div><label class="block mb-1 opacity-75">Root 密码</label><input v-model="mongoCfg.root_password" type="password" class="zm-input font-mono" /></div>
+            <div class="flex gap-2 pt-1">
+              <button class="zm-btn" @click="saveDbService('mongodb')">保存配置</button>
+              <button
+                class="zm-btn zm-btn-primary"
+                :disabled="!dockerNestingSupported"
+                :title="!dockerNestingSupported ? '当前容器环境不支持嵌套 Docker' : ''"
+                @click="sendToDockerWorkspace('mongodb')"
+              >
+                <Box class="h-3.5 w-3.5" /> 一键生成 Docker 工作区
+              </button>
+            </div>
+          </div>
+          <div class="zm-card p-5 flex flex-col gap-2">
+            <div class="font-semibold">生成的 MongoDB Compose 模板</div>
+            <pre class="flex-1 overflow-auto rounded-lg p-3 font-mono text-[11px] m-0" style="background: var(--zm-term-bg); color: var(--zm-term-fg)">{{ mongoCompose }}</pre>
+          </div>
         </div>
       </div>
     </div>

@@ -247,6 +247,15 @@ fn label_from_path(path: &str) -> String {
     if p == "/store/uv/pip/install" {
         return "uv 安装依赖包".to_string();
     }
+    if p.starts_with("/store/pg/databases/") && p.ends_with("/backup") {
+        return "备份 PostgreSQL 数据库".to_string();
+    }
+    if p == "/store/redis/backup" {
+        return "备份 Redis RDB 快照".to_string();
+    }
+    if p.starts_with("/store/mongo/databases/") && p.ends_with("/backup") {
+        return "备份 MongoDB 数据库".to_string();
+    }
     if p == "/security/vuln/fix" {
         return "系统漏洞补丁修复".to_string();
     }
@@ -537,6 +546,15 @@ mod tests {
         );
         assert_eq!(label_from_path("/docker/install"), "安装 Docker 引擎");
         assert_eq!(label_from_path("/security/vuln/fix"), "系统漏洞补丁修复");
+        assert_eq!(
+            label_from_path("/store/pg/databases/app/backup"),
+            "备份 PostgreSQL 数据库"
+        );
+        assert_eq!(label_from_path("/store/redis/backup"), "备份 Redis RDB 快照");
+        assert_eq!(
+            label_from_path("/store/mongo/databases/app/backup"),
+            "备份 MongoDB 数据库"
+        );
     }
 
     #[test]

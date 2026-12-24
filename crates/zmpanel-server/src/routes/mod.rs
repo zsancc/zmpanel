@@ -6,8 +6,11 @@ pub mod docker;
 pub mod files;
 pub mod firewall;
 pub mod logs;
+pub mod mongo;
 pub mod operations;
+pub mod pg;
 pub(crate) mod readonly;
+pub mod redis;
 pub mod security;
 pub mod ssl;
 pub mod store;
@@ -210,6 +213,64 @@ pub fn build_inner_router(state: AppState) -> Router {
         .route(
             "/store/services/to-docker",
             post(store::create_docker_workspace_for_service),
+        )
+        // Native PostgreSQL administration (peer auth, stdin SQL, pg_dump backups)
+        .route("/store/pg/overview", get(pg::overview))
+        .route("/store/pg/databases", post(pg::create_database))
+        .route("/store/pg/databases/{name}", delete(pg::drop_database))
+        .route(
+            "/store/pg/databases/{name}/backup",
+            post(pg::backup_database).layer(background.clone()),
+        )
+        .route("/store/pg/roles", post(pg::create_role))
+        .route("/store/pg/roles/{name}", delete(pg::drop_role))
+        .route("/store/pg/roles/{name}/password", put(pg::reset_password))
+        .route("/store/pg/grant", post(pg::grant_privilege))
+        .route("/store/pg/settings", put(pg::update_settings))
+        .route("/store/pg/control", post(pg::control))
+        .route(
+            "/store/pg/backups/{filename}",
+            get(pg::download_backup).delete(pg::delete_backup),
+        )
+        // Native Redis administration (direct loopback RESP2 + atomic redis.conf)
+        .route("/store/redis/overview", get(redis::overview))
+        .route("/store/redis/settings", put(redis::update_settings))
+        .route("/store/redis/control", post(redis::control))
+        .route("/store/redis/keys", get(redis::scan_keys).post(redis::set_key).delete(redis::delete_key))
+        .route("/store/redis/key", get(redis::get_key))
+        .route("/store/redis/flushdb", post(redis::flush_db))
+        .route("/store/redis/bgsave", post(redis::bgsave))
+        .route(
+            "/store/redis/backup",
+            post(redis::backup_rdb).layer(background.clone()),
+        )
+        .route(
+            "/store/redis/backups/{filename}",
+            get(redis::download_backup).delete(redis::delete_backup),
+        )
+        // Native MongoDB administration (0600 temp JS/YAML scripts + mongod.conf)
+        .route("/store/mongo/overview", get(mongo::overview))
+        .route(
+            "/store/mongo/auth",
+            put(mongo::save_auth).delete(mongo::clear_auth),
+        )
+        .route("/store/mongo/databases", post(mongo::create_database))
+        .route("/store/mongo/databases/{name}", delete(mongo::drop_database))
+        .route(
+            "/store/mongo/databases/{name}/backup",
+            post(mongo::backup_database).layer(background.clone()),
+        )
+        .route("/store/mongo/users", post(mongo::create_user))
+        .route("/store/mongo/users/{name}", delete(mongo::drop_user))
+        .route(
+            "/store/mongo/users/{name}/password",
+            put(mongo::reset_password),
+        )
+        .route("/store/mongo/settings", put(mongo::update_settings))
+        .route("/store/mongo/control", post(mongo::control))
+        .route(
+            "/store/mongo/backups/{filename}",
+            get(mongo::download_backup).delete(mongo::delete_backup),
         )
         // Stage 2: Backup & Migration Framework
         .route(
