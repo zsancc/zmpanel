@@ -73,13 +73,16 @@ pub async fn list_apps(
 pub async fn install_app(
     State(state): State<AppState>,
     auth: AuthUser,
+    op: Option<axum::Extension<crate::routes::operations::OpSink>>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<ApiResponse<String>>> {
     let app_id = id.clone();
     let st_for_sync = state.clone();
+    let op_sink = op.map(|e| e.0);
     let out = tokio::task::spawn_blocking(move || -> Result<String, AppError> {
         let proxy = crate::updater::load_proxy_config(&st_for_sync.db);
-        let mut msg = store::install_native_app_with_proxy(&app_id, &proxy)?;
+        let mut msg =
+            store::install_native_app_with_proxy_op(&app_id, &proxy, op_sink.as_ref())?;
         if app_id == "nginx" {
             match crate::websites::reconcile_all_nginx_configs(&st_for_sync) {
                 Ok(()) => msg.push_str("\n[zmpanel] 已自动初始化并挂载 00-zmpanel.conf 与全局安全规则"),
@@ -219,10 +222,12 @@ pub async fn uv_overview(
 pub async fn uv_install_python(
     State(state): State<AppState>,
     auth: AuthUser,
+    op: Option<axum::Extension<crate::routes::operations::OpSink>>,
     Json(payload): Json<InstallPythonRequest>,
 ) -> ServerResult<Json<ApiResponse<String>>> {
     let ver = payload.version.clone();
-    let out = tokio::task::spawn_blocking(move || store::uv_install_python(&ver))
+    let op_sink = op.map(|e| e.0);
+    let out = tokio::task::spawn_blocking(move || store::uv_install_python_op(&ver, op_sink.as_ref()))
         .await
         .map_err(|e| AppError::Internal(e.to_string()))??;
     let _ = state.db.write_audit(
@@ -238,6 +243,7 @@ pub async fn uv_install_python(
 pub async fn uv_create_venv(
     State(state): State<AppState>,
     auth: AuthUser,
+    op: Option<axum::Extension<crate::routes::operations::OpSink>>,
     Json(payload): Json<CreateVenvRequest>,
 ) -> ServerResult<Json<ApiResponse<PythonVenvItem>>> {
     if payload.name.trim().is_empty() || payload.path.trim().is_empty() {
@@ -245,8 +251,9 @@ pub async fn uv_create_venv(
     }
     let py_ver = payload.python_version.clone().unwrap_or_default();
     let path_in = payload.path.clone();
+    let op_sink = op.map(|e| e.0);
     let created_path =
-        tokio::task::spawn_blocking(move || store::uv_create_venv(&path_in, &py_ver))
+        tokio::task::spawn_blocking(move || store::uv_create_venv_op(&path_in, &py_ver, op_sink.as_ref()))
             .await
             .map_err(|e| AppError::Internal(e.to_string()))??;
 
@@ -291,15 +298,18 @@ pub async fn uv_delete_venv(
 pub async fn uv_pip_install(
     State(state): State<AppState>,
     auth: AuthUser,
+    op: Option<axum::Extension<crate::routes::operations::OpSink>>,
     Json(payload): Json<PipInstallRequest>,
 ) -> ServerResult<Json<ApiResponse<String>>> {
     let target = payload.venv_path.clone();
     let pkgs = payload.packages.clone();
+    let op_sink = op.map(|e| e.0);
     let out = tokio::task::spawn_blocking(move || {
-        store::uv_pip_install(
+        store::uv_pip_install_op(
             &payload.venv_path,
             &payload.packages,
             payload.index_url.as_deref(),
+            op_sink.as_ref(),
         )
     })
     .await

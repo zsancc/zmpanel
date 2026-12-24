@@ -190,6 +190,11 @@ pub fn list_store_apps(store_dir: &Path) -> Vec<StoreAppItem> {
                     host_env.virt_label
                 ));
             }
+            let running = if installed {
+                probe_service_running(&e.id)
+            } else {
+                false
+            };
             StoreAppItem {
                 id: e.id,
                 name: e.name,
@@ -199,7 +204,7 @@ pub fn list_store_apps(store_dir: &Path) -> Vec<StoreAppItem> {
                 supported_os: e.supported_os,
                 install_modes: e.install_modes,
                 installed,
-                running: installed,
+                running,
                 version,
                 has_manager: e.has_manager,
                 compat_warning: if warnings.is_empty() {
@@ -212,17 +217,101 @@ pub fn list_store_apps(store_dir: &Path) -> Vec<StoreAppItem> {
         .collect()
 }
 
+fn probe_service_running(app_id: &str) -> bool {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = app_id;
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let os = detect_os_family();
+        let svc = match (os.as_str(), app_id) {
+            (_, "python-uv") => return true,
+            (_, "docker") => "docker",
+            (_, "nginx") => "nginx",
+            ("alpine", "redis") => "redis",
+            (_, "redis") => "redis-server",
+            (_, "postgresql") => "postgresql",
+            (_, "mongodb") => "mongod",
+            _ => return true,
+        };
+        if os == "alpine" {
+            Command::new("rc-service")
+                .args([svc, "status"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        } else {
+            Command::new("systemctl")
+                .args(["is-active", "--quiet", svc])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+    }
+}
+
+/// Sort Debian/Ubuntu `/usr/lib/postgresql/<major>/bin/postgres` entries by descending version.
+#[cfg(any(target_os = "linux", test))]
+fn discover_postgres_bins(base_dir: &Path) -> Vec<String> {
+    let Ok(rd) = fs::read_dir(base_dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(Vec<u32>, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let ver_str = name.to_string_lossy();
+        let parts: Vec<u32> = ver_str
+            .split('.')
+            .filter_map(|p| p.parse::<u32>().ok())
+            .collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let bin = entry.path().join("bin").join("postgres");
+        if bin.is_file() {
+            found.push((parts, bin));
+        }
+    }
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found
+        .into_iter()
+        .map(|(_, p)| p.to_string_lossy().to_string())
+        .collect()
+}
+
 fn resolve_binary_candidates(bin: &str) -> Vec<String> {
     #[allow(unused_mut)]
     let mut list = vec![bin.to_string()];
     #[cfg(target_os = "linux")]
     {
-        if bin == "uv" {
-            list.push("/usr/local/bin/uv".to_string());
-            list.push("/root/.local/bin/uv".to_string());
-            if let Ok(home) = std::env::var("HOME") {
-                list.push(format!("{}/.local/bin/uv", home.trim_end_matches('/')));
+        match bin {
+            "uv" => {
+                list.push("/usr/local/bin/uv".to_string());
+                list.push("/root/.local/bin/uv".to_string());
+                if let Ok(home) = std::env::var("HOME") {
+                    list.push(format!("{}/.local/bin/uv", home.trim_end_matches('/')));
+                }
             }
+            "postgres" => {
+                // Debian/Ubuntu place server binaries under /usr/lib/postgresql/<major>/bin (not in PATH).
+                list.extend(discover_postgres_bins(Path::new("/usr/lib/postgresql")));
+                list.push("/usr/local/pgsql/bin/postgres".to_string());
+            }
+            "nginx" => {
+                list.push("/usr/sbin/nginx".to_string());
+                list.push("/usr/local/nginx/sbin/nginx".to_string());
+            }
+            "redis-server" => {
+                list.push("/usr/sbin/redis-server".to_string());
+                list.push("/usr/local/bin/redis-server".to_string());
+            }
+            "mongod" => {
+                list.push("/usr/sbin/mongod".to_string());
+                list.push("/usr/local/bin/mongod".to_string());
+            }
+            _ => {}
         }
     }
     list
@@ -231,6 +320,9 @@ fn resolve_binary_candidates(bin: &str) -> Vec<String> {
 fn probe_binary(bin: &str, args: &[String]) -> (bool, String) {
     for candidate in resolve_binary_candidates(bin) {
         if let Ok(out) = Command::new(&candidate).args(args).output() {
+            if !out.status.success() {
+                continue;
+            }
             let text = if !out.stdout.is_empty() {
                 String::from_utf8_lossy(&out.stdout).to_string()
             } else {
@@ -251,9 +343,17 @@ pub fn install_native_app_with_proxy(
     app_id: &str,
     proxy: &DownloadProxyConfig,
 ) -> Result<String, AppError> {
+    install_native_app_with_proxy_op(app_id, proxy, None)
+}
+
+pub fn install_native_app_with_proxy_op(
+    app_id: &str,
+    proxy: &DownloadProxyConfig,
+    op: Option<&crate::routes::operations::OpSink>,
+) -> Result<String, AppError> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (app_id, proxy);
+        let _ = (app_id, proxy, op);
         return Err(AppError::BadRequest(
             "软件商店原生包安装仅支持 Debian / Ubuntu / Alpine Linux 服务器".to_string(),
         ));
@@ -262,10 +362,10 @@ pub fn install_native_app_with_proxy(
     #[cfg(target_os = "linux")]
     {
         if app_id == "docker" {
-            return crate::docker::install_docker_engine();
+            return crate::docker::install_docker_engine_op(op);
         }
         if app_id == "python-uv" {
-            return install_uv_linux(proxy);
+            return install_uv_linux(proxy, op);
         }
         let os = detect_os_family();
         let pkg = match (os.as_str(), app_id) {
@@ -291,17 +391,32 @@ pub fn install_native_app_with_proxy(
         };
 
         let out = if os == "alpine" {
-            Command::new("apk")
-                .args(["add", "--no-cache", pkg])
-                .output()
-                .map_err(|e| AppError::Internal(format!("执行 apk 失败: {}", e)))?
+            if let Some(s) = op {
+                s.step(format!("正在通过 apk 安装 {pkg}..."));
+            }
+            crate::routes::operations::run_command(
+                op,
+                Command::new("apk").args(["add", "--no-cache", pkg]),
+            )
+            .map_err(|e| AppError::Internal(format!("执行 apk 失败: {}", e)))?
         } else {
-            let _ = Command::new("apt-get").args(["update"]).output();
-            Command::new("apt-get")
-                .args(["install", "-y", pkg])
-                .env("DEBIAN_FRONTEND", "noninteractive")
-                .output()
-                .map_err(|e| AppError::Internal(format!("执行 apt-get 失败: {}", e)))?
+            if let Some(s) = op {
+                s.step("正在更新 apt 软件源索引...");
+            }
+            let _ = crate::routes::operations::run_command(
+                op,
+                Command::new("apt-get").args(["update"]),
+            );
+            if let Some(s) = op {
+                s.step(format!("正在通过 apt-get 安装 {pkg}..."));
+            }
+            crate::routes::operations::run_command(
+                op,
+                Command::new("apt-get")
+                    .args(["install", "-y", pkg])
+                    .env("DEBIAN_FRONTEND", "noninteractive"),
+            )
+            .map_err(|e| AppError::Internal(format!("执行 apt-get 失败: {}", e)))?
         };
 
         let combined = format!(
@@ -320,15 +435,23 @@ pub fn install_native_app_with_proxy(
                 _ => None,
             };
             if let Some(svc) = svc_name {
+                if let Some(s) = op {
+                    s.step(format!("正在启用并启动系统服务 {svc}..."));
+                }
                 if os == "alpine" {
-                    let _ = Command::new("rc-update")
-                        .args(["add", svc, "default"])
-                        .output();
-                    let _ = Command::new("rc-service").args([svc, "start"]).output();
+                    let _ = crate::routes::operations::run_command(
+                        op,
+                        Command::new("rc-update").args(["add", svc, "default"]),
+                    );
+                    let _ = crate::routes::operations::run_command(
+                        op,
+                        Command::new("rc-service").args([svc, "start"]),
+                    );
                 } else {
-                    let _ = Command::new("systemctl")
-                        .args(["enable", "--now", svc])
-                        .output();
+                    let _ = crate::routes::operations::run_command(
+                        op,
+                        Command::new("systemctl").args(["enable", "--now", svc]),
+                    );
                 }
             }
             Ok(combined)
@@ -339,7 +462,10 @@ pub fn install_native_app_with_proxy(
 }
 
 #[cfg(target_os = "linux")]
-fn install_uv_linux(proxy: &DownloadProxyConfig) -> Result<String, AppError> {
+fn install_uv_linux(
+    proxy: &DownloadProxyConfig,
+    op: Option<&crate::routes::operations::OpSink>,
+) -> Result<String, AppError> {
     use flate2::read::GzDecoder;
     use std::os::unix::fs::PermissionsExt;
 
@@ -362,15 +488,28 @@ fn install_uv_linux(proxy: &DownloadProxyConfig) -> Result<String, AppError> {
     fs::create_dir_all(&dest_dir).map_err(io)?;
     let stage = tempfile::tempdir_in(&dest_dir).map_err(io)?;
     let tmp_tar = stage.path().join("uv.tar.gz");
+    if let Some(s) = op {
+        s.step("正在获取官方 uv SHA256 校验值...");
+    }
     let digest = crate::updater::official_https_bytes(&format!("{url}.sha256"), proxy)?;
     let digest = std::str::from_utf8(&digest)
         .ok()
         .and_then(|s| s.split_whitespace().next())
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or_else(|| AppError::BadRequest("官方 uv 校验文件格式错误".into()))?;
+    if let Some(s) = op {
+        s.step(format!("正在下载 uv 静态包 ({arch_triple})..."));
+        s.log(format!("[下载] {url}"));
+    }
     crate::updater::curl_download_to_file(&url, &tmp_tar, proxy, 180)?;
+    if let Some(s) = op {
+        s.step("正在校验 SHA256 完整性...");
+    }
     if !crate::updater::sha256_file(&tmp_tar)?.eq_ignore_ascii_case(digest) {
         return Err(AppError::BadRequest("uv SHA256 校验失败，未安装".into()));
+    }
+    if let Some(s) = op {
+        s.step("正在解压并安装至 /usr/local/bin...");
     }
 
     let file = fs::File::open(&tmp_tar)
@@ -612,7 +751,7 @@ pub fn analyze_and_prepare_nginx_conf(
     }
 }
 
-fn collect_system_top_http_directives() -> HashSet<String> {
+pub(crate) fn collect_system_top_http_directives() -> HashSet<String> {
     #[cfg(target_os = "linux")]
     {
         if let Ok(raw) = fs::read_to_string("/etc/nginx/nginx.conf") {
@@ -647,6 +786,38 @@ pub fn ensure_nginx_security_files(nginx_dir: &Path, db: &Database) -> Result<()
             .map_err(|e| AppError::Forbidden(format!("初始化 server_waf.conf 失败: {}", e)))?;
     }
     Ok(())
+}
+
+/// Deduplicate an existing `http_security.conf` against top-level `http {}` directives
+/// present in `/etc/nginx/nginx.conf` (handles the case where `zmpanel` initialized
+/// `http_security.conf` before system Nginx was installed).
+pub fn deduplicate_http_conf_against_existing(
+    conf: &str,
+    existing_top_directives: &HashSet<String>,
+) -> (String, bool) {
+    let mut changed = false;
+    let mut out = Vec::new();
+    for line in conf.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.contains('{') {
+            let dir = trimmed
+                .split(|c: char| c.is_whitespace() || c == ';')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !dir.is_empty() && dir != "limit_req_zone" && existing_top_directives.contains(&dir)
+            {
+                changed = true;
+                continue;
+            }
+        }
+        out.push(line);
+    }
+    let mut result = out.join("\n");
+    if conf.ends_with('\n') && !result.ends_with('\n') {
+        result.push('\n');
+    }
+    (result, changed)
 }
 
 /// Render pure `http {}`-level directives (`http_security.conf`).
@@ -867,6 +1038,13 @@ pub fn uv_status() -> (bool, String, String) {
 }
 
 pub fn uv_install_python(version: &str) -> Result<String, AppError> {
+    uv_install_python_op(version, None)
+}
+
+pub fn uv_install_python_op(
+    version: &str,
+    op: Option<&crate::routes::operations::OpSink>,
+) -> Result<String, AppError> {
     let clean = version.trim();
     if clean.is_empty()
         || !clean
@@ -878,10 +1056,14 @@ pub fn uv_install_python(version: &str) -> Result<String, AppError> {
         ));
     }
     let uv_bin = find_uv_bin();
-    let out = Command::new(&uv_bin)
-        .args(["python", "install", clean])
-        .output()
-        .map_err(|e| AppError::BadRequest(format!("无法调用 uv（请确认已安装 uv）: {}", e)))?;
+    if let Some(s) = op {
+        s.step(format!("正在通过 uv 安装 Python {clean}..."));
+    }
+    let out = crate::routes::operations::run_command(
+        op,
+        Command::new(&uv_bin).args(["python", "install", clean]),
+    )
+    .map_err(|e| AppError::BadRequest(format!("无法调用 uv（请确认已安装 uv）: {}", e)))?;
     let combined = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.stdout),
@@ -900,6 +1082,14 @@ pub fn uv_install_python(version: &str) -> Result<String, AppError> {
 }
 
 pub fn uv_create_venv(path_raw: &str, python_version: &str) -> Result<String, AppError> {
+    uv_create_venv_op(path_raw, python_version, None)
+}
+
+pub fn uv_create_venv_op(
+    path_raw: &str,
+    python_version: &str,
+    op: Option<&crate::routes::operations::OpSink>,
+) -> Result<String, AppError> {
     let target = files::resolve_safe_path(path_raw)?;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
@@ -911,9 +1101,10 @@ pub fn uv_create_venv(path_raw: &str, python_version: &str) -> Result<String, Ap
         args.push(python_version.trim().to_string());
     }
     let uv_bin = find_uv_bin();
-    let out = Command::new(&uv_bin)
-        .args(&args)
-        .output()
+    if let Some(s) = op {
+        s.step(format!("正在创建虚拟环境 {}...", target.display()));
+    }
+    let out = crate::routes::operations::run_command(op, Command::new(&uv_bin).args(&args))
         .map_err(|e| AppError::BadRequest(format!("无法调用 uv 创建虚拟环境: {}", e)))?;
     let combined = format!(
         "{}\n{}",
@@ -936,6 +1127,15 @@ pub fn uv_pip_install(
     venv_path: &str,
     packages: &[String],
     index_url: Option<&str>,
+) -> Result<String, AppError> {
+    uv_pip_install_op(venv_path, packages, index_url, None)
+}
+
+pub fn uv_pip_install_op(
+    venv_path: &str,
+    packages: &[String],
+    index_url: Option<&str>,
+    op: Option<&crate::routes::operations::OpSink>,
 ) -> Result<String, AppError> {
     if packages.is_empty() {
         return Err(AppError::BadRequest("请输入至少一个包名".to_string()));
@@ -966,9 +1166,10 @@ pub fn uv_pip_install(
     }
 
     let uv_bin = find_uv_bin();
-    let out = Command::new(&uv_bin)
-        .args(&args)
-        .output()
+    if let Some(s) = op {
+        s.step(format!("正在安装依赖包: {}", packages.join(", ")));
+    }
+    let out = crate::routes::operations::run_command(op, Command::new(&uv_bin).args(&args))
         .map_err(|e| AppError::BadRequest(format!("无法调用 uv pip install: {}", e)))?;
     let combined = format!(
         "{}\n{}",
@@ -1214,5 +1415,33 @@ http {
             plan.normalized_content
                 .contains("        client_max_body_size 100m;")
         );
+    }
+
+    #[test]
+    fn discovers_debian_postgres_bins_sorted_descending() {
+        let dir = tempfile::tempdir().unwrap();
+        for ver in ["14", "16", "15", "not-a-ver"] {
+            let bin_dir = dir.path().join(ver).join("bin");
+            fs::create_dir_all(&bin_dir).unwrap();
+            fs::write(bin_dir.join("postgres"), b"stub").unwrap();
+        }
+        let found = discover_postgres_bins(dir.path());
+        assert_eq!(found.len(), 3);
+        assert!(found[0].contains("16"));
+        assert!(found[1].contains("15"));
+        assert!(found[2].contains("14"));
+    }
+
+    #[test]
+    fn strips_duplicate_http_directives_when_nginx_installed_after_panel() {
+        let pre_existing = "# Generated by zmpanel\nserver_tokens off;\ngzip on;\ngzip_vary on;\nlimit_req_zone $binary_remote_addr zone=zmpanel_cc:10m rate=20r/s;\n";
+        let mut system_dirs = HashSet::new();
+        system_dirs.insert("gzip".to_string());
+        let (cleaned, changed) = deduplicate_http_conf_against_existing(pre_existing, &system_dirs);
+        assert!(changed);
+        assert!(!cleaned.contains("\ngzip on;\n"));
+        assert!(cleaned.contains("gzip_vary on;"));
+        assert!(cleaned.contains("server_tokens off;"));
+        assert!(cleaned.contains("limit_req_zone"));
     }
 }

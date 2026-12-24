@@ -52,6 +52,7 @@ const busy = ref(false)
 const installingId = ref('')
 
 const isAppInstalled = (id: string) => apps.value.some((a) => a.id === id && a.installed)
+const appInfo = (id: string) => apps.value.find((a) => a.id === id)
 const nginxInstalled = computed(() => isAppInstalled('nginx'))
 const anyDbConfigurable = computed(
   () =>
@@ -60,6 +61,7 @@ const anyDbConfigurable = computed(
     isAppInstalled('postgresql') ||
     isAppInstalled('mongodb'),
 )
+const activeDbInstalled = computed(() => isAppInstalled(activeDbSub.value))
 
 // Redis / PostgreSQL / MongoDB service configs
 const activeDbSub = ref<'redis' | 'postgresql' | 'mongodb'>('redis')
@@ -388,7 +390,7 @@ onMounted(loadAll)
         :class="{ 'zm-btn-primary': activeTab === 'db' }"
         @click="activeTab = 'db'"
       >
-        <Database class="h-3.5 w-3.5" /> Redis / PostgreSQL / MongoDB
+        <Database class="h-3.5 w-3.5" /> 数据库配置 / Docker 模板
       </button>
     </div>
 
@@ -416,7 +418,15 @@ onMounted(loadAll)
                   : { background: 'var(--zm-surface-elevated)', color: 'var(--zm-text-muted)' }
               "
             >
-              {{ app.installed ? '已安装' : '未安装' }}
+              {{
+                app.installed
+                  ? app.id === 'python-uv'
+                    ? '已安装'
+                    : app.running
+                      ? '已安装 · 运行中'
+                      : '已安装 · 未运行'
+                  : '未安装'
+              }}
             </span>
           </div>
           <p class="text-xs opacity-80 leading-relaxed">{{ app.description }}</p>
@@ -659,13 +669,38 @@ onMounted(loadAll)
       <div class="flex gap-2">
         <button class="zm-btn !py-1.5 text-xs" :class="{ 'zm-btn-primary': activeDbSub === 'redis' }" @click="activeDbSub = 'redis'">
           Redis
+          <span class="rounded px-1 text-[10px] opacity-80">{{ isAppInstalled('redis') ? '已装原生' : 'Docker 模板' }}</span>
         </button>
         <button class="zm-btn !py-1.5 text-xs" :class="{ 'zm-btn-primary': activeDbSub === 'postgresql' }" @click="activeDbSub = 'postgresql'">
           PostgreSQL
+          <span class="rounded px-1 text-[10px] opacity-80">{{ isAppInstalled('postgresql') ? '已装原生' : 'Docker 模板' }}</span>
         </button>
         <button class="zm-btn !py-1.5 text-xs" :class="{ 'zm-btn-primary': activeDbSub === 'mongodb' }" @click="activeDbSub = 'mongodb'">
           MongoDB
+          <span class="rounded px-1 text-[10px] opacity-80">{{ isAppInstalled('mongodb') ? '已装原生' : 'Docker 模板' }}</span>
         </button>
+      </div>
+
+      <div
+        class="rounded-lg px-3.5 py-2.5 text-xs flex items-start gap-2"
+        :style="
+          activeDbInstalled
+            ? { background: 'var(--zm-accent-soft)', border: '1px solid var(--zm-accent)', color: 'var(--zm-text)' }
+            : { background: 'rgba(245, 158, 11, 0.10)', border: '1px solid rgba(245, 158, 11, 0.35)', color: 'var(--zm-text)' }
+        "
+      >
+        <CheckCircle2 v-if="activeDbInstalled" class="h-4 w-4 shrink-0 mt-0.5" style="color: var(--zm-accent)" />
+        <AlertTriangle v-else class="h-4 w-4 shrink-0 mt-0.5" style="color: var(--zm-warning)" />
+        <div class="leading-relaxed">
+          <template v-if="activeDbInstalled">
+            已检测到宿主机原生安装 <strong>{{ appInfo(activeDbSub)?.name }}</strong>
+            <span v-if="appInfo(activeDbSub)?.version" class="font-mono opacity-80">（{{ appInfo(activeDbSub)?.version }}）</span>，当前状态：{{ appInfo(activeDbSub)?.running ? '运行中' : '未运行' }}。
+            本页「保存配置」仅生成 <code>zmpanel</code> 模板文件与 Docker Compose，不会自动改写或重启宿主机原生服务配置。
+          </template>
+          <template v-else>
+            当前宿主机<strong>未检测到原生 {{ activeDbSub }}</strong>。本页用于提前编辑参数并生成 <code>docker-compose.yml</code> 编排模板，点击「一键生成 Docker 工作区」即可通过容器部署；如需原生安装请回到「全部软件」。
+          </template>
+        </div>
       </div>
 
       <!-- Redis -->

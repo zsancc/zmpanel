@@ -44,7 +44,9 @@ pub fn build_app(state: AppState) -> Router {
 pub fn build_inner_router(state: AppState) -> Router {
     let background = axum::middleware::from_fn_with_state(state.clone(), operations::submit);
     let api = Router::new()
+        .route("/operations", get(operations::list))
         .route("/operations/{id}", get(operations::poll))
+        .route("/operations/{id}/detail", get(operations::detail))
         // Public auth endpoints (still behind security entry)
         .route("/auth/login", post(auth::login))
         .route("/auth/status", get(auth::auth_status))

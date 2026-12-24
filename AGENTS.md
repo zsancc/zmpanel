@@ -92,7 +92,8 @@ $env:NO_PROXY="*"
 - 已接入告警、UTC 账单日、Docker 官方源及 Compose 导入和编辑、uv 官方校验、上传进度和原子替换、原生下载。耗时接口支持 Prefer: respond-async，状态按用户和节点隔离。安装与 CLI 改从受限文件加载凭据，可选 --systemd-sites 跨面板重启保留网站进程。WSL 无 systemd，仅模拟管理器实测。
 - v0.2.3 已发布并核验 GitHub Actions、latest、两个架构和 SHA256。开发验证记录见本地 docs/worklog.md，不随发布上传。尚需真实 Linux 发行版验证 SSH、systemd、Docker 安装、ACME 和通知通道。
 - 2026-12-20 已按授权清理历史文档并移除旧发布及标签，当前仅保留 v0.2.3，文件树不变。后续改写历史需另获授权。推送时明确指定新版本标签，避免从旧克隆批量推回历史标签。旧链接和平台缓存的处理进度仅记在本地 docs/worklog.md。
-- v0.2.4（待核验）：`firewall.rs` 在严格模式及接管 UFW 时保留受保护端口（如 SSH）已有的源 IP/CIDR 白名单，不再无条件追加全网放行（删空时自动保底防自锁）；安全中心新增通用端口/转发原生 `nftables` 动态限速防爆破（`PortRateRule`，白名单 IP 自动豁免，触发事件记为 `rate_limit`）。
+- v0.2.4（已发布并上线核验）：`firewall.rs` 在严格模式及接管 UFW 时保留受保护端口（如 SSH）已有的源 IP/CIDR 白名单，不再无条件追加全网放行（删空时自动保底防自锁）；安全中心新增通用端口/转发原生 `nftables` 动态限速防爆破（`PortRateRule`，白名单 IP 自动豁免，触发事件记为 `rate_limit`）。
+- v0.2.5（待核验）：`operations.rs` 升级为宝塔式「后台任务与实时日志」中心（`GET /operations` 与 `/detail`、双管道流式 stdout/stderr、192 KB 环形缓冲、顶栏常驻「任务」按钮与 `TaskDrawer.vue`）；`store.rs` 补齐 Debian/Ubuntu `/usr/lib/postgresql/*/bin/postgres` 多版本探测与 `systemctl`/`rc-service` 真实运行状态探测，前端明确区分「已装原生」与「Docker 模板」；`websites.rs` 在挂载桥接前自动去重 `http_security.conf` 中与后装 `/etc/nginx/nginx.conf` 冲突的顶层指令（如 `gzip on;`）。
 
 ## 7. 踩过的坑与注意事项
 - 本地 Windows 走 Vite 的 emptyOutDir 时，Node 的递归删除可能返回成功但留下旧文件。web/vite.config.ts 在写入后核对本次清单，仅清理默认输出目录内残留的带哈希 JS/CSS，其他陌生文件会阻止构建。发布前先构建前端，再构建 Rust，防止 rust-embed 把旧页面一起打包。

@@ -58,8 +58,11 @@ pub async fn status(_auth: AuthUser) -> ServerResult<Json<ApiResponse<DockerStat
 pub async fn install_engine(
     State(state): State<AppState>,
     auth: AuthUser,
+    op: Option<axum::Extension<crate::routes::operations::OpSink>>,
 ) -> ServerResult<Json<ApiResponse<String>>> {
-    let out = tokio::task::spawn_blocking(docker::install_docker_engine)
+    let op_sink = op.map(|e| e.0);
+    let out =
+        tokio::task::spawn_blocking(move || docker::install_docker_engine_op(op_sink.as_ref()))
         .await
         .map_err(|e| AppError::Internal(e.to_string()))??;
     let _ = state.db.write_audit(
@@ -255,6 +258,7 @@ pub async fn delete_project(
 pub async fn project_compose_action(
     State(state): State<AppState>,
     auth: AuthUser,
+    op: Option<axum::Extension<crate::routes::operations::OpSink>>,
     Path(id): Path<String>,
     Json(payload): Json<ComposeActionRequest>,
 ) -> ServerResult<Json<ApiResponse<String>>> {
@@ -264,11 +268,12 @@ pub async fn project_compose_action(
         .ok_or_else(|| AppError::NotFound("未找到该 Docker 工作区".to_string()))?;
     let p_clone = project.clone();
     let act = payload.action.clone();
+    let op_sink = op.map(|e| e.0);
     let out = tokio::task::spawn_blocking(move || {
         if act == "deploy_cmd" {
-            docker::run_project_deploy_cmd(&p_clone)
+            docker::run_project_deploy_cmd_op(&p_clone, op_sink.as_ref())
         } else {
-            docker::run_compose_action(&p_clone, &act)
+            docker::run_compose_action_op(&p_clone, &act, op_sink.as_ref())
         }
     })
     .await

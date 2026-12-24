@@ -1,6 +1,47 @@
-import { reactive } from 'vue'
+import { reactive, ref } from 'vue'
 
-export const pendingOperations = reactive(new Map<string, { label: string; elapsed: number }>())
+export interface OperationSummary {
+  id: string
+  label: string
+  status: 'running' | 'success' | 'failed'
+  step: string
+  started_at: number
+  finished_at: number | null
+  elapsed: number
+  error: string | null
+  log_bytes: number
+  truncated: boolean
+}
+
+export interface OperationDetail {
+  id: string
+  label: string
+  status: 'running' | 'success' | 'failed'
+  step: string
+  started_at: number
+  finished_at: number | null
+  elapsed: number
+  error: string | null
+  logs: string
+  truncated: boolean
+}
+
+export const pendingOperations = reactive(
+  new Map<string, { label: string; elapsed: number; step: string }>(),
+)
+export const recentOperations = ref<OperationSummary[]>([])
+export const taskDrawerOpen = ref(false)
+export const selectedTaskId = ref<string | null>(null)
+
+export function openTaskDrawer(id?: string) {
+  if (id) {
+    selectedTaskId.value = id
+  } else if (!selectedTaskId.value) {
+    const running = recentOperations.value.find((op) => op.status === 'running')
+    selectedTaskId.value = running?.id || recentOperations.value[0]?.id || null
+  }
+  taskDrawerOpen.value = true
+}
 
 declare global {
   interface Window {
@@ -121,17 +162,24 @@ export async function apiRequest<T>(
     const id = pending?.data?.operation
     if (typeof id !== 'string' || !/^[0-9a-f-]{36}$/.test(id)) throw new Error('后台任务编号无效')
     const labels: Record<string,string> = { docker:'Docker',store:'软件管理',security:'安全修复',cron:'计划任务',backups:'备份与恢复',ssl:'证书验证' }
-    const label = labels[path.split('/')[1]] || '后台操作'
-    let elapsed = 0
+    let label = pending?.data?.label || labels[path.split('/')[1]] || '后台操作'
+    let elapsed = Number(pending?.data?.elapsed) || 0
+    let step = pending?.data?.step || '已加入后台队列，准备执行...'
     try {
       do {
-        pendingOperations.set(id,{label,elapsed})
-        await new Promise(resolve => window.setTimeout(resolve, elapsed < 5 ? 600 : 2000))
+        pendingOperations.set(id, { label, elapsed, step })
+        await new Promise(resolve => window.setTimeout(resolve, elapsed < 5 ? 600 : 1500))
         resp = await fetch(apiUrl('/operations/'+id),{headers,credentials:'include',cache:'no-store',signal:options.signal})
-        if (resp.status === 202) elapsed = (await resp.json()).data.elapsed
+        if (resp.status === 202) {
+          const d = (await resp.json()).data
+          elapsed = Number(d?.elapsed) || 0
+          if (typeof d?.label === 'string' && d.label) label = d.label
+          if (typeof d?.step === 'string' && d.step) step = d.step
+        }
       } while (resp.status === 202)
     } finally {
       pendingOperations.delete(id)
+      void refreshOperations().catch(() => {})
     }
   }
 
@@ -144,6 +192,20 @@ export async function apiRequest<T>(
     throw new Error(msg)
   }
   return json.data as T
+}
+
+export async function refreshOperations(): Promise<OperationSummary[]> {
+  try {
+    const list = await apiRequest<OperationSummary[]>('/operations')
+    recentOperations.value = Array.isArray(list) ? list : []
+    return recentOperations.value
+  } catch {
+    return recentOperations.value
+  }
+}
+
+export async function fetchOperationDetail(id: string): Promise<OperationDetail> {
+  return apiRequest<OperationDetail>(`/operations/${encodeURIComponent(id)}/detail`)
 }
 
 export function formatBytes(bytes: number): string {

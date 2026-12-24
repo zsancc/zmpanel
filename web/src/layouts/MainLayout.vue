@@ -29,7 +29,14 @@ import {
   Terminal,
   X,
 } from 'lucide-vue-next'
-import { apiRequest, pendingOperations } from '@/api/client'
+import {
+  apiRequest,
+  openTaskDrawer,
+  pendingOperations,
+  recentOperations,
+  refreshOperations,
+} from '@/api/client'
+import TaskDrawer from '@/components/TaskDrawer.vue'
 import { useAuthStore } from '@/stores/auth'
 import { type NodeSummary, useNodeStore } from '@/stores/node'
 import { ACCENT_PRESETS, THEME_PRESETS, useThemeStore } from '@/stores/theme'
@@ -195,6 +202,7 @@ function isActive(to: string) {
 
 onMounted(() => {
   nodeStore.loadNodes()
+  void refreshOperations()
   nodeRefreshTimer = window.setInterval(() => {
     nodeStore.loadNodes()
   }, 15000)
@@ -530,6 +538,28 @@ onBeforeUnmount(() => {
 
         <div class="flex items-center gap-2 relative">
           <button
+            type="button"
+            class="zm-btn !py-1.5 !px-2.5 text-xs"
+            title="查看后台任务与实时日志"
+            @click="openTaskDrawer()"
+          >
+            <RefreshCw
+              v-if="pendingOperations.size > 0"
+              class="h-3.5 w-3.5 animate-spin"
+              style="color: var(--zm-accent)"
+            />
+            <ScrollText v-else class="h-3.5 w-3.5" style="color: var(--zm-accent)" />
+            <span class="hidden sm:inline">任务</span>
+            <span
+              v-if="pendingOperations.size > 0 || recentOperations.some((op) => op.status === 'running')"
+              class="rounded-full px-1.5 py-0.2 text-[10px] font-semibold"
+              style="background: var(--zm-accent-soft); color: var(--zm-accent)"
+            >
+              {{ Math.max(pendingOperations.size, recentOperations.filter((op) => op.status === 'running').length) }}
+            </span>
+          </button>
+
+          <button
             class="zm-btn !py-1.5 !px-2.5 text-xs"
             title="重启面板或服务器"
             @click="powerMenuOpen = !powerMenuOpen; themePickerOpen = false"
@@ -682,12 +712,36 @@ onBeforeUnmount(() => {
             </button>
           </div>
         </div>
-        <div v-if="pendingOperations.size" class="zm-card mb-3 px-4 py-2 text-xs flex flex-wrap gap-4" role="status">
-          <span v-for="[id, op] in pendingOperations" :key="id" class="flex gap-2 items-center">
-            <RefreshCw class="h-3 w-3 animate-spin" />{{ op.label }} 正在后台执行 · {{ op.elapsed }} 秒
-          </span>
+        <div
+          v-if="pendingOperations.size"
+          class="zm-card mb-3 px-4 py-2 text-xs flex flex-wrap items-center justify-between gap-3"
+          role="status"
+          style="border-color: var(--zm-accent); background: var(--zm-accent-soft)"
+        >
+          <div class="flex flex-wrap gap-4 items-center min-w-0">
+            <button
+              v-for="[id, op] in pendingOperations"
+              :key="id"
+              type="button"
+              class="flex gap-2 items-center text-left hover:underline cursor-pointer"
+              @click="openTaskDrawer(id)"
+            >
+              <RefreshCw class="h-3 w-3 animate-spin shrink-0" style="color: var(--zm-accent)" />
+              <span class="font-medium">{{ op.label }}</span>
+              <span class="opacity-75 truncate max-w-xs">{{ op.step }}</span>
+              <span class="opacity-65 tabular-nums">· {{ op.elapsed }} 秒</span>
+            </button>
+          </div>
+          <button
+            type="button"
+            class="zm-btn !py-1 !px-2.5 text-[11px] shrink-0"
+            @click="openTaskDrawer([...pendingOperations.keys()][0])"
+          >
+            <ScrollText class="h-3 w-3" /> 查看实时日志
+          </button>
         </div>
         <router-view :key="routeViewKey" />
+        <TaskDrawer />
       </main>
     </div>
   </div>

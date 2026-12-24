@@ -1191,7 +1191,8 @@ pub fn refresh_system_nginx_bridge_only(nginx_dir: &Path) -> Result<(), AppError
         }
     };
 
-    // Guarantee http_security.conf and server_waf.conf always exist on disk (never missing!)
+    // Guarantee http_security.conf and server_waf.conf always exist on disk and never duplicate
+    // top-level directives present in a newly installed `/etc/nginx/nginx.conf` (e.g. Ubuntu `gzip on;`).
     let http_sec = nginx_dir.join("http_security.conf");
     if !http_sec.is_file() {
         fs::write(
@@ -1199,6 +1200,17 @@ pub fn refresh_system_nginx_bridge_only(nginx_dir: &Path) -> Result<(), AppError
             store::render_nginx_http_conf(&NginxSecurityConfig::default()),
         )
         .map_err(|e| AppError::Forbidden(format!("写入默认 http_security.conf 失败: {}", e)))?;
+    } else if let Ok(current) = fs::read_to_string(&http_sec) {
+        let existing_dirs = store::collect_system_top_http_directives();
+        if !existing_dirs.is_empty() {
+            let (deduped, changed) =
+                store::deduplicate_http_conf_against_existing(&current, &existing_dirs);
+            if changed {
+                fs::write(&http_sec, deduped).map_err(|e| {
+                    AppError::Forbidden(format!("更新去重 http_security.conf 失败: {}", e))
+                })?;
+            }
+        }
     }
     let waf_sec = nginx_dir.join("server_waf.conf");
     if !waf_sec.is_file() {

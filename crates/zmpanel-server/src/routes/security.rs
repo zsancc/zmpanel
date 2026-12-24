@@ -402,11 +402,13 @@ pub async fn scan_vulnerabilities(
 pub async fn fix_vulnerabilities(
     State(state): State<AppState>,
     auth: AuthUser,
+    op: Option<axum::Extension<crate::routes::operations::OpSink>>,
     Json(payload): Json<VulnFixRequest>,
 ) -> ServerResult<Json<ApiResponse<String>>> {
     let pkgs = payload.packages.clone();
     let all_sec = payload.fix_all_security;
-    let out = tokio::task::spawn_blocking(move || vuln::fix_packages(&pkgs, all_sec))
+    let op_sink = op.map(|e| e.0);
+    let out = tokio::task::spawn_blocking(move || vuln::fix_packages_op(&pkgs, all_sec, op_sink.as_ref()))
         .await
         .map_err(|e| AppError::Internal(e.to_string()))??;
     let target = if payload.packages.is_empty() {

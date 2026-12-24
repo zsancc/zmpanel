@@ -923,9 +923,17 @@ pub fn validate_package_name(pkg: &str) -> Result<String, AppError> {
 
 /// Upgrade specified packages (or all critical/high/security packages when `fix_all_security` is true).
 pub fn fix_packages(packages: &[String], fix_all_security: bool) -> Result<String, AppError> {
+    fix_packages_op(packages, fix_all_security, None)
+}
+
+pub fn fix_packages_op(
+    packages: &[String],
+    fix_all_security: bool,
+    op: Option<&crate::routes::operations::OpSink>,
+) -> Result<String, AppError> {
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (packages, fix_all_security);
+        let _ = (packages, fix_all_security, op);
         return Err(AppError::BadRequest(
             "一键漏洞补丁修复仅支持 Debian / Ubuntu / Alpine Linux 服务器".to_string(),
         ));
@@ -941,6 +949,9 @@ pub fn fix_packages(packages: &[String], fix_all_security: bool) -> Result<Strin
             }
             valid
         } else if fix_all_security {
+            if let Some(s) = op {
+                s.step("正在重新扫描待修复安全补丁...");
+            }
             let report = run_vuln_scan(true);
             report
                 .packages
@@ -960,17 +971,26 @@ pub fn fix_packages(packages: &[String], fix_all_security: bool) -> Result<Strin
 
         let os = detect_os_family();
         let out = if os == "alpine" {
+            if let Some(s) = op {
+                s.step(format!("正在通过 apk 升级: {}", target_pkgs.join(", ")));
+            }
             let mut args = vec!["upgrade".to_string()];
             args.extend(target_pkgs.iter().cloned());
-            Command::new("apk")
-                .args(&args)
-                .output()
+            crate::routes::operations::run_command(op, Command::new("apk").args(&args))
                 .map_err(|e| AppError::Internal(format!("执行 apk upgrade 失败: {}", e)))?
         } else {
-            let _ = Command::new("apt-get")
-                .args(["update", "-qq"])
-                .env("DEBIAN_FRONTEND", "noninteractive")
-                .output();
+            if let Some(s) = op {
+                s.step("正在更新 apt 软件源索引...");
+            }
+            let _ = crate::routes::operations::run_command(
+                op,
+                Command::new("apt-get")
+                    .args(["update", "-qq"])
+                    .env("DEBIAN_FRONTEND", "noninteractive"),
+            );
+            if let Some(s) = op {
+                s.step(format!("正在升级补丁包: {}", target_pkgs.join(", ")));
+            }
             let mut args = vec![
                 "install".to_string(),
                 "-y".to_string(),
@@ -981,11 +1001,13 @@ pub fn fix_packages(packages: &[String], fix_all_security: bool) -> Result<Strin
                 "Dpkg::Options::=--force-confold".to_string(),
             ];
             args.extend(target_pkgs.iter().cloned());
-            Command::new("apt-get")
-                .args(&args)
-                .env("DEBIAN_FRONTEND", "noninteractive")
-                .output()
-                .map_err(|e| AppError::Internal(format!("执行 apt-get 升级失败: {}", e)))?
+            crate::routes::operations::run_command(
+                op,
+                Command::new("apt-get")
+                    .args(&args)
+                    .env("DEBIAN_FRONTEND", "noninteractive"),
+            )
+            .map_err(|e| AppError::Internal(format!("执行 apt-get 升级失败: {}", e)))?
         };
 
         let mut combined = format!(
@@ -1005,13 +1027,17 @@ pub fn fix_packages(packages: &[String], fix_all_security: bool) -> Result<Strin
 
         // Post-fix smart actions
         if target_pkgs.iter().any(|p| p.starts_with("nginx")) {
-            let test_ok = Command::new("nginx")
-                .arg("-t")
-                .output()
+            if let Some(s) = op {
+                s.step("正在校验并平滑重载 Nginx...");
+            }
+            let test_ok = crate::routes::operations::run_command(op, Command::new("nginx").arg("-t"))
                 .map(|o| o.status.success())
                 .unwrap_or(false);
             if test_ok {
-                let _ = Command::new("nginx").args(["-s", "reload"]).output();
+                let _ = crate::routes::operations::run_command(
+                    op,
+                    Command::new("nginx").args(["-s", "reload"]),
+                );
                 combined.push_str(
                     "\n[zmpanel] 已自动校验并平滑重载 Nginx (nginx -t && nginx -s reload)",
                 );

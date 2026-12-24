@@ -79,8 +79,15 @@ pub fn check_docker_status() -> DockerStatusResponse {
 /// Install Docker Engine & Compose natively via distribution package manager (Debian/Ubuntu/Alpine).
 /// Blocks installation on unprivileged Docker/OpenVZ/non-nesting LXC containers.
 pub fn install_docker_engine() -> Result<String, AppError> {
+    install_docker_engine_op(None)
+}
+
+pub fn install_docker_engine_op(
+    op: Option<&crate::routes::operations::OpSink>,
+) -> Result<String, AppError> {
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = op;
         return Err(AppError::BadRequest(
             "一键安装 Docker 引擎仅支持 Debian / Ubuntu / Alpine Linux 服务器".to_string(),
         ));
@@ -100,10 +107,14 @@ pub fn install_docker_engine() -> Result<String, AppError> {
         let mut logs = Vec::new();
 
         if os == "alpine" {
-            let out = Command::new("apk")
-                .args(["add", "--no-cache", "docker", "docker-cli-compose"])
-                .output()
-                .map_err(|e| AppError::Internal(format!("执行 apk 安装 Docker 失败: {}", e)))?;
+            if let Some(s) = op {
+                s.step("正在通过 apk 安装 Docker 与 Compose...");
+            }
+            let out = crate::routes::operations::run_command(
+                op,
+                Command::new("apk").args(["add", "--no-cache", "docker", "docker-cli-compose"]),
+            )
+            .map_err(|e| AppError::Internal(format!("执行 apk 安装 Docker 失败: {}", e)))?;
             logs.push(format!(
                 "{}\n{}",
                 String::from_utf8_lossy(&out.stdout),
@@ -115,14 +126,19 @@ pub fn install_docker_engine() -> Result<String, AppError> {
                     logs.join("\n").trim()
                 )));
             }
-            let _ = Command::new("rc-update")
-                .args(["add", "docker", "default"])
-                .output();
-            let _ = Command::new("rc-service")
-                .args(["docker", "start"])
-                .output();
+            if let Some(s) = op {
+                s.step("正在启用并启动 docker 服务...");
+            }
+            let _ = crate::routes::operations::run_command(
+                op,
+                Command::new("rc-update").args(["add", "docker", "default"]),
+            );
+            let _ = crate::routes::operations::run_command(
+                op,
+                Command::new("rc-service").args(["docker", "start"]),
+            );
         } else {
-            install_docker_apt(&os)?;
+            install_docker_apt(&os, op)?;
         }
 
         let st = check_docker_status();
@@ -408,6 +424,14 @@ pub fn init_project_workspace(
 }
 
 pub fn run_compose_action(project: &DockerProject, action: &str) -> Result<String, AppError> {
+    run_compose_action_op(project, action, None)
+}
+
+pub fn run_compose_action_op(
+    project: &DockerProject,
+    action: &str,
+    op: Option<&crate::routes::operations::OpSink>,
+) -> Result<String, AppError> {
     let work_dir = files::resolve_safe_path(&project.work_dir)?;
     if !work_dir.is_dir() {
         return Err(AppError::NotFound(format!(
@@ -431,12 +455,22 @@ pub fn run_compose_action(project: &DockerProject, action: &str) -> Result<Strin
             )));
         }
     };
-    run_docker(&args, Some(&work_dir))
+    if let Some(s) = op {
+        s.step(format!("正在执行 docker {}", args.join(" ")));
+    }
+    run_docker_op(&args, Some(&work_dir), op)
 }
 
 /// Safely execute a saved `docker ...` deployment command without invoking a shell.
 /// Supports multiline `\` continuations and deterministic expansion of `$(pwd)` / `` `pwd` `` / `$PWD` / `${PWD}`.
 pub fn run_project_deploy_cmd(project: &DockerProject) -> Result<String, AppError> {
+    run_project_deploy_cmd_op(project, None)
+}
+
+pub fn run_project_deploy_cmd_op(
+    project: &DockerProject,
+    op: Option<&crate::routes::operations::OpSink>,
+) -> Result<String, AppError> {
     let work_dir = files::resolve_safe_path(&project.work_dir)?;
     if !work_dir.is_dir() {
         return Err(AppError::NotFound(format!(
@@ -459,10 +493,13 @@ pub fn run_project_deploy_cmd(project: &DockerProject) -> Result<String, AppErro
         ));
     }
     let args: Vec<&str> = tokens[1..].iter().map(|s| s.as_str()).collect();
-    let out = Command::new(&tokens[0])
-        .args(&args)
-        .current_dir(&work_dir)
-        .output()
+    if let Some(s) = op {
+        s.step(format!("正在项目 {} 执行部署命令...", project.name));
+        s.log(format!("[命令] {}", project.deploy_cmd.trim()));
+    }
+    let mut cmd = Command::new(&tokens[0]);
+    cmd.args(&args).current_dir(&work_dir);
+    let out = crate::routes::operations::run_command(op, &mut cmd)
         .map_err(|e| AppError::Internal(format!("执行命令失败: {}", e)))?;
 
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -495,12 +532,20 @@ pub fn run_project_deploy_cmd(project: &DockerProject) -> Result<String, AppErro
 }
 
 fn run_docker(args: &[&str], cwd: Option<&Path>) -> Result<String, AppError> {
+    run_docker_op(args, cwd, None)
+}
+
+fn run_docker_op(
+    args: &[&str],
+    cwd: Option<&Path>,
+    op: Option<&crate::routes::operations::OpSink>,
+) -> Result<String, AppError> {
     let mut cmd = Command::new("docker");
     cmd.args(args);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    let out = cmd.output().map_err(|e| {
+    let out = crate::routes::operations::run_command(op, &mut cmd).map_err(|e| {
         AppError::BadRequest(format!(
             "无法调用 docker 命令（请确认已安装 Docker）: {}",
             e
@@ -773,13 +818,15 @@ mod tests {
 }
 
 #[cfg(target_os = "linux")]
-fn install_docker_apt(os: &str) -> Result<(), AppError> {
+fn install_docker_apt(
+    os: &str,
+    op: Option<&crate::routes::operations::OpSink>,
+) -> Result<(), AppError> {
     use std::os::unix::fs::PermissionsExt;
-    fn run(cmd: &str, args: &[&str]) -> Result<String, AppError> {
-        let out = Command::new(cmd)
-            .args(args)
-            .env("DEBIAN_FRONTEND", "noninteractive")
-            .output()
+    let run = |cmd: &str, args: &[&str], stream: bool| -> Result<String, AppError> {
+        let mut c = Command::new(cmd);
+        c.args(args).env("DEBIAN_FRONTEND", "noninteractive");
+        let out = crate::routes::operations::run_command(if stream { op } else { None }, &mut c)
             .map_err(|e| AppError::Internal(format!("{cmd}: {e}")))?;
         if !out.status.success() {
             return Err(AppError::BadRequest(format!(
@@ -788,7 +835,7 @@ fn install_docker_apt(os: &str) -> Result<(), AppError> {
             )));
         }
         Ok(String::from_utf8_lossy(&out.stdout).trim().into())
-    }
+    };
     fn publish(path: &str, bytes: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
         let dir = Path::new(path).parent().unwrap();
@@ -807,7 +854,7 @@ fn install_docker_apt(os: &str) -> Result<(), AppError> {
         .find_map(|l| l.strip_prefix("VERSION_CODENAME="))
         .unwrap_or("")
         .trim_matches('"');
-    let arch = run("dpkg", &["--print-architecture"])?;
+    let arch = run("dpkg", &["--print-architecture"], false)?;
     if !matches!(os, "debian" | "ubuntu")
         || code.is_empty()
         || !code.bytes().all(|b| b.is_ascii_lowercase())
@@ -817,11 +864,18 @@ fn install_docker_apt(os: &str) -> Result<(), AppError> {
             "无法确定 Docker 官方源所需的发行版或架构".into(),
         ));
     }
-    run("apt-get", &["update", "-qq"])?;
+    if let Some(s) = op {
+        s.step("正在更新 apt 软件源并安装基础依赖...");
+    }
+    run("apt-get", &["update", "-qq"], true)?;
     run(
         "apt-get",
         &["install", "--no-remove", "-y", "ca-certificates", "curl"],
+        true,
     )?;
+    if let Some(s) = op {
+        s.step("正在下载并校验 Docker 官方 GPG 公钥...");
+    }
     let base = format!("https://download.docker.com/linux/{os}");
     let key = run(
         "curl",
@@ -834,6 +888,7 @@ fn install_docker_apt(os: &str) -> Result<(), AppError> {
             "60",
             &format!("{base}/gpg"),
         ],
+        false,
     )?;
     if !key.starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----") {
         return Err(AppError::BadRequest("Docker 签名公钥格式无效".into()));
@@ -846,7 +901,10 @@ fn install_docker_apt(os: &str) -> Result<(), AppError> {
         source.as_bytes(),
     )
     .map_err(io)?;
-    run("apt-get", &["update", "-qq"])?;
+    if let Some(s) = op {
+        s.step("正在从 Docker 官方源安装 docker-ce 与 Compose 插件...");
+    }
+    run("apt-get", &["update", "-qq"], true)?;
     run(
         "apt-get",
         &[
@@ -859,7 +917,11 @@ fn install_docker_apt(os: &str) -> Result<(), AppError> {
             "docker-buildx-plugin",
             "docker-compose-plugin",
         ],
+        true,
     )?;
-    run("systemctl", &["enable", "--now", "docker"])?;
+    if let Some(s) = op {
+        s.step("正在启动并启用 docker 服务...");
+    }
+    run("systemctl", &["enable", "--now", "docker"], true)?;
     Ok(())
 }

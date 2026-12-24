@@ -2835,4 +2835,37 @@ async fn async_operation_requires_auth_and_returns_original_status() {
     })
     .await
     .unwrap();
+
+    // Task center endpoints expose history summary, live/final logs, and error message
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/zm_secret/api/operations")
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json = read_json(list_resp).await;
+    let items = list_json["data"].as_array().unwrap();
+    assert!(items.iter().any(|it| it["id"] == id && it["status"] == "failed"));
+
+    let detail_resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/zm_secret/api/operations/{id}/detail"))
+                .header(header::AUTHORIZATION, &auth)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail_json = read_json(detail_resp).await;
+    assert_eq!(detail_json["data"]["label"], "手动执行计划任务");
+    assert_eq!(detail_json["data"]["status"], "failed");
+    assert!(detail_json["data"]["logs"].as_str().unwrap().contains("[错误]"));
 }
