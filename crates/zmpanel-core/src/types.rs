@@ -276,6 +276,10 @@ pub struct DockerContainerInfo {
     pub created: String,
     pub cpu_pct: String,
     pub mem_usage: String,
+    #[serde(default)]
+    pub compose_project: String,
+    #[serde(default)]
+    pub compose_working_dir: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -155,6 +155,18 @@ pub fn install_docker_engine_op(
     }
 }
 
+/// Extract a value by key from Docker's comma-separated `Labels` string (`k1=v1,k2=v2`).
+fn extract_docker_label(labels: &str, target_key: &str) -> String {
+    for part in labels.split(',') {
+        if let Some((k, v)) = part.split_once('=')
+            && k.trim() == target_key
+        {
+            return v.trim().to_string();
+        }
+    }
+    String::new()
+}
+
 pub fn list_containers(include_all: bool) -> Result<Vec<DockerContainerInfo>, AppError> {
     let mut args = vec!["ps", "--format", "{{json .}}"];
     if include_all {
@@ -200,6 +212,7 @@ pub fn list_containers(include_all: bool) -> Result<Vec<DockerContainerInfo>, Ap
                 .or_else(|| stats_map.get(&name))
                 .cloned()
                 .unwrap_or_else(|| ("-".to_string(), "-".to_string()));
+            let labels = v["Labels"].as_str().unwrap_or("");
             list.push(DockerContainerInfo {
                 id,
                 name,
@@ -210,6 +223,11 @@ pub fn list_containers(include_all: bool) -> Result<Vec<DockerContainerInfo>, Ap
                 created: v["CreatedAt"].as_str().unwrap_or("").to_string(),
                 cpu_pct,
                 mem_usage,
+                compose_project: extract_docker_label(labels, "com.docker.compose.project"),
+                compose_working_dir: extract_docker_label(
+                    labels,
+                    "com.docker.compose.project.working_dir",
+                ),
             });
         }
     }
@@ -443,6 +461,8 @@ pub fn run_compose_action_op(
     let args: Vec<&str> = match action {
         "up" => vec!["compose", "-f", compose_file, "up", "-d"],
         "up_build" => vec!["compose", "-f", compose_file, "up", "-d", "--build"],
+        "start" => vec!["compose", "-f", compose_file, "start"],
+        "stop" => vec!["compose", "-f", compose_file, "stop"],
         "pull" => vec!["compose", "-f", compose_file, "pull"],
         "down" => vec!["compose", "-f", compose_file, "down"],
         "restart" => vec!["compose", "-f", compose_file, "restart"],
@@ -724,6 +744,20 @@ fn parse_args(input: &str, cwd: Option<&str>) -> Result<Vec<String>, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_compose_labels_from_docker_ps() {
+        let labels = "com.docker.compose.config-hash=abc,com.docker.compose.project=demo-app,com.docker.compose.project.working_dir=/opt/demo-app,maintainer=ops";
+        assert_eq!(
+            extract_docker_label(labels, "com.docker.compose.project"),
+            "demo-app"
+        );
+        assert_eq!(
+            extract_docker_label(labels, "com.docker.compose.project.working_dir"),
+            "/opt/demo-app"
+        );
+        assert_eq!(extract_docker_label(labels, "missing"), "");
+    }
 
     #[test]
     fn imports_compose_without_replacing_existing_files() {
