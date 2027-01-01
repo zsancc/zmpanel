@@ -482,12 +482,12 @@ onBeforeUnmount(() => {
                 暂无证书。点右上角「申请证书」，或在添加网站时直接申请
               </td>
             </tr>
-            <tr v-for="c in certs" :key="c.id" class="border-b hover:bg-white/5 align-top" style="border-color: var(--zm-border)">
+            <tr v-for="c in certs" :key="c.id" class="border-b zm-hover align-top" style="border-color: var(--zm-border)">
               <td class="py-2.5 px-3">
                 <div class="font-semibold">{{ c.name }}</div>
-                <div class="font-mono text-[11px] opacity-80 break-all">{{ c.domains.join(', ') }}</div>
+                <div class="font-mono text-[0.8125rem] opacity-80 break-all">{{ c.domains.join(', ') }}</div>
                 <button
-                  class="font-mono text-[10px] opacity-50 hover:underline cursor-pointer text-left break-all"
+                  class="font-mono text-[0.75rem] opacity-50 hover:underline cursor-pointer text-left break-all"
                   title="点击复制证书路径"
                   @click="copyText(c.cert_path)"
                 >
@@ -496,51 +496,51 @@ onBeforeUnmount(() => {
               </td>
               <td class="py-2.5 px-2">
                 <div>{{ issued(c) ? c.issuer : caLabel(c.provider) }}</div>
-                <div class="text-[11px] opacity-60">
+                <div class="text-[0.8125rem] opacity-60">
                   {{ caLabel(c.provider) }}
                   <template v-if="isAcmeCert(c)"> · {{ validationLabel(c) }}</template>
                   <template v-if="c.auto_renew && isAcmeCert(c)"> · {{ isManualDns(c) ? '到期提醒' : '自动续期' }}</template>
                 </div>
-                <div v-if="c.issuing" class="text-[11px] mt-0.5 flex items-center gap-1" style="color: var(--zm-accent)">
+                <div v-if="c.issuing" class="text-[0.8125rem] mt-0.5 flex items-center gap-1" style="color: var(--zm-accent)">
                   <RefreshCw class="h-3 w-3 animate-spin" /> 后台签发中...
                 </div>
                 <div
                   v-else-if="c.last_renew_status"
-                  class="text-[11px] break-words max-w-sm mt-0.5"
+                  class="text-[0.8125rem] break-words max-w-sm mt-0.5"
                   :class="c.last_renew_status.includes('失败') ? 'text-rose-400' : 'opacity-75'"
                 >
                   {{ c.last_renew_status }}
                 </div>
-                <div v-if="c.manual_records.length > 0 && !c.issuing" class="text-[11px] mt-0.5" style="color: var(--zm-warning)">
+                <div v-if="c.manual_records.length > 0 && !c.issuing" class="text-[0.8125rem] mt-0.5" style="color: var(--zm-warning)">
                   有 {{ c.manual_records.length }} 条 TXT 记录待添加
                 </div>
               </td>
               <td class="py-2.5 px-2 whitespace-nowrap">
                 <template v-if="issued(c)">
-                  <span v-if="remainDays(c) > 30" class="text-emerald-400 font-medium">剩余 {{ remainDays(c) }} 天</span>
-                  <span v-else-if="remainDays(c) > 0" class="text-amber-400 font-medium">即将过期（{{ remainDays(c) }} 天）</span>
+                  <span v-if="remainDays(c) > 30" class="font-medium" style="color: var(--zm-badge-ok-fg)">剩余 {{ remainDays(c) }} 天</span>
+                  <span v-else-if="remainDays(c) > 0" class="font-medium" style="color: var(--zm-warning)">即将过期（{{ remainDays(c) }} 天）</span>
                   <span v-else class="text-rose-400">已过期</span>
-                  <div class="text-[10px] opacity-60">止于 {{ formatTimestamp(c.not_after) }}</div>
+                  <div class="text-[0.75rem] opacity-60">止于 {{ formatTimestamp(c.not_after) }}</div>
                 </template>
                 <span v-else class="opacity-60">尚未签发</span>
               </td>
               <td class="py-2.5 px-3 text-right space-x-1 whitespace-nowrap">
                 <template v-if="isAcmeCert(c)">
-                  <button class="zm-btn zm-btn-primary !py-1 !px-2 text-[11px]" :disabled="c.issuing" @click="issueNow(c)">
+                  <button class="zm-btn zm-btn-primary !py-1 !px-2 text-[0.8125rem]" :disabled="c.issuing" @click="issueNow(c)">
                     <RefreshCw class="h-3 w-3" :class="{ 'animate-spin': c.issuing }" />
                     {{ c.issuing ? '签发中' : isManualDns(c) ? (c.manual_records.length ? '继续验证' : '手动验证签发') : issued(c) ? '立即续期' : '立即签发' }}
                   </button>
-                  <button class="zm-btn !py-1 !px-2 text-[11px]" title="修改申请设置" :disabled="c.issuing" @click="openEditAcme(c)">
+                  <button class="zm-btn !py-1 !px-2 text-[0.8125rem]" title="修改申请设置" :disabled="c.issuing" @click="openEditAcme(c)">
                     <Settings2 class="h-3 w-3" />
                   </button>
-                  <button class="zm-btn !py-1 !px-2 text-[11px]" title="签发日志" @click="openLogs(c)">
+                  <button class="zm-btn !py-1 !px-2 text-[0.8125rem]" title="签发日志" @click="openLogs(c)">
                     <ScrollText class="h-3 w-3" />
                   </button>
                 </template>
-                <button v-if="issued(c)" class="zm-btn !py-1 !px-2 text-[11px]" title="查看 / 导出" @click="openExport(c)">
+                <button v-if="issued(c)" class="zm-btn !py-1 !px-2 text-[0.8125rem]" title="查看 / 导出" @click="openExport(c)">
                   <Download class="h-3 w-3" />
                 </button>
-                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[11px]" :disabled="c.issuing" @click="deleteCert(c)">
+                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[0.8125rem]" :disabled="c.issuing" @click="deleteCert(c)">
                   <Trash2 class="h-3 w-3" />
                 </button>
               </td>
@@ -743,14 +743,14 @@ onBeforeUnmount(() => {
         </div>
         <div class="flex items-center justify-between">
           <span class="font-medium">证书链 (fullchain.pem)</span>
-          <button class="zm-btn !py-1 text-[11px]" @click="copyText(exportModal.cert_pem)"><Copy class="h-3 w-3" /> 复制证书</button>
+          <button class="zm-btn !py-1 text-[0.8125rem]" @click="copyText(exportModal.cert_pem)"><Copy class="h-3 w-3" /> 复制证书</button>
         </div>
-        <textarea readonly :value="exportModal.cert_pem" rows="6" class="zm-input font-mono text-[11px]" />
+        <textarea readonly :value="exportModal.cert_pem" rows="6" class="zm-input font-mono text-[0.8125rem]" />
         <div class="flex items-center justify-between">
           <span class="font-medium">私钥 (privkey.pem)</span>
-          <button class="zm-btn !py-1 text-[11px]" @click="copyText(exportModal.key_pem)"><Copy class="h-3 w-3" /> 复制私钥</button>
+          <button class="zm-btn !py-1 text-[0.8125rem]" @click="copyText(exportModal.key_pem)"><Copy class="h-3 w-3" /> 复制私钥</button>
         </div>
-        <textarea readonly :value="exportModal.key_pem" rows="5" class="zm-input font-mono text-[11px]" />
+        <textarea readonly :value="exportModal.key_pem" rows="5" class="zm-input font-mono text-[0.8125rem]" />
       </div>
     </div>
   </div>

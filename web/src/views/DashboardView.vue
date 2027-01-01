@@ -222,7 +222,7 @@ onBeforeUnmount(() => {
       class="zm-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
       style="border-color: rgba(245, 158, 11, 0.55); background: rgba(245, 158, 11, 0.08)"
     >
-      <div class="flex items-center gap-2 text-amber-300">
+      <div class="flex items-center gap-2" style="color: var(--zm-warning)">
         <ShieldAlert class="h-4 w-4 shrink-0" />
         <span>当前面板正在公网 HTTP 明文访问，建议开启面板原生 HTTPS（支持域名证书全绿锁或纯 IP 一键自签，无需 Nginx）。</span>
       </div>
@@ -252,8 +252,8 @@ onBeforeUnmount(() => {
           发现新版本 v{{ updateManifest.version }}（当前 v{{ auth.profile?.version }}）
         </div>
         <div class="opacity-80">{{ updateManifest.changelog }}</div>
-        <div class="font-mono text-[10px] opacity-70 break-all">下载源: {{ updateManifest.download_url }}</div>
-        <div class="font-mono text-[10px] opacity-60">SHA256: {{ updateManifest.sha256 }}</div>
+        <div class="font-mono text-[0.75rem] opacity-70 break-all">下载源: {{ updateManifest.download_url }}</div>
+        <div class="font-mono text-[0.75rem] opacity-60">SHA256: {{ updateManifest.sha256 }}</div>
       </div>
       <div class="flex items-center gap-2">
         <button class="zm-btn text-xs" :disabled="applyingUpdate" @click="router.push('/settings')">下载代理设置</button>
@@ -291,7 +291,7 @@ onBeforeUnmount(() => {
             :style="{ width: `${Math.min(100, snapshot.cpu_usage)}%`, background: 'var(--zm-accent)' }"
           />
         </div>
-        <div class="text-[11px] truncate" style="color: var(--zm-text-muted)">
+        <div class="text-[0.8125rem] truncate" style="color: var(--zm-text-muted)">
           {{ snapshot.cpu_brand }}
         </div>
       </div>
@@ -314,7 +314,7 @@ onBeforeUnmount(() => {
             :style="{ width: `${memPct}%`, background: memPct > 85 ? 'var(--zm-danger)' : 'var(--zm-info)' }"
           />
         </div>
-        <div class="flex items-center justify-between text-[11px]" style="color: var(--zm-text-muted)">
+        <div class="flex items-center justify-between text-[0.8125rem]" style="color: var(--zm-text-muted)">
           <span>面板自身占用: <strong style="color: var(--zm-accent)">{{ formatBytes(snapshot.panel_rss_bytes) }}</strong></span>
         </div>
       </div>
@@ -324,7 +324,7 @@ onBeforeUnmount(() => {
         <div class="flex items-center justify-between">
           <span class="text-xs font-medium" style="color: var(--zm-text-muted)">Swap 虚拟内存</span>
           <button
-            class="text-[11px] font-medium underline cursor-pointer"
+            class="text-[0.8125rem] font-medium underline cursor-pointer"
             style="color: var(--zm-accent)"
             @click="swapModalOpen = true"
           >
@@ -343,7 +343,7 @@ onBeforeUnmount(() => {
             :style="{ width: `${swapPct}%`, background: 'var(--zm-warning)' }"
           />
         </div>
-        <div class="text-[11px]" style="color: var(--zm-text-muted)">
+        <div class="text-[0.8125rem]" style="color: var(--zm-text-muted)">
           256MB 小鸡建议配置 512MB~1GB Swap 防 OOM
         </div>
       </div>
@@ -364,7 +364,7 @@ onBeforeUnmount(() => {
             <div class="font-bold text-sm mt-0.5">{{ formatBytes(snapshot.net_tx_rate) }}/s</div>
           </div>
         </div>
-        <div class="flex items-center justify-between text-[11px]" style="color: var(--zm-text-muted)">
+        <div class="flex items-center justify-between text-[0.8125rem]" style="color: var(--zm-text-muted)">
           <span>本月累计: ↓ {{ formatBytes(snapshot.net_rx_month) }}</span>
           <span>↑ {{ formatBytes(snapshot.net_tx_month) }}</span>
         </div>
@@ -405,7 +405,7 @@ onBeforeUnmount(() => {
               <span>{{ snapshot.runtime_env.virt_label }}</span>
               <span
                 v-if="!snapshot.runtime_env.docker_nesting_supported"
-                class="rounded px-1.5 py-0.5 text-[10px]"
+                class="rounded px-1.5 py-0.5 text-[0.75rem]"
                 style="background: rgba(239,68,68,0.14); color: var(--zm-danger)"
                 :title="snapshot.runtime_env.docker_nesting_reason"
               >
@@ -443,7 +443,7 @@ onBeforeUnmount(() => {
           >
             <div class="flex items-center justify-between text-xs">
               <span class="font-semibold truncate">{{ d.mount_point }}</span>
-              <span class="px-1.5 py-0.5 rounded text-[10px]" style="background: var(--zm-surface)">
+              <span class="px-1.5 py-0.5 rounded text-[0.75rem]" style="background: var(--zm-surface)">
                 {{ d.fs_type }}
               </span>
             </div>
@@ -456,7 +456,7 @@ onBeforeUnmount(() => {
                 }"
               />
             </div>
-            <div class="flex justify-between text-[11px]" style="color: var(--zm-text-muted)">
+            <div class="flex justify-between text-[0.8125rem]" style="color: var(--zm-text-muted)">
               <span>已用 {{ formatBytes(d.used_bytes) }}</span>
               <span>总计 {{ formatBytes(d.total_bytes) }} (可用 {{ formatBytes(d.available_bytes) }})</span>
             </div>
@@ -485,7 +485,7 @@ onBeforeUnmount(() => {
         </p>
         <div
           v-if="snapshot?.runtime_env?.inside_container"
-          class="text-[11px] p-2.5 rounded-lg"
+          class="text-[0.8125rem] p-2.5 rounded-lg"
           style="background: rgba(245,158,11,0.12); color: var(--zm-warning)"
         >
           提示：当前检测到运行在「{{ snapshot.runtime_env.virt_label }}」中，宿主机通常会限制容器内核执行 <code>swapon</code>，若开启失败属宿主机限制。

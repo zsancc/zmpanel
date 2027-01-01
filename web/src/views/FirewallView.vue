@@ -170,9 +170,9 @@ onMounted(loadOverview)
       style="border-color: rgba(245, 158, 11, 0.7); background: rgba(245, 158, 11, 0.1)"
     >
       <div class="flex items-start gap-2.5 min-w-0 flex-1">
-        <AlertTriangle class="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+        <AlertTriangle class="h-4 w-4 shrink-0 mt-0.5" style="color: var(--zm-warning)" />
         <div class="space-y-1">
-          <div class="font-semibold text-amber-300">
+          <div class="font-semibold" style="color: var(--zm-warning)">
             检测到系统防火墙冲突（{{ status.conflict_firewall.toUpperCase() }} 与原生 nftables 并存）
           </div>
           <div class="opacity-90 leading-relaxed">{{ status.conflict_warning }}</div>
@@ -199,7 +199,7 @@ onMounted(loadOverview)
               {{ status.backend }}
             </span>
             <span
-              class="rounded px-2 py-0.5 text-[11px] font-semibold"
+              class="rounded px-2 py-0.5 text-[0.8125rem] font-semibold"
               :style="
                 status.default_policy === 'drop'
                   ? { background: 'rgba(16, 185, 129, 0.15)', color: '#10b981' }
@@ -215,9 +215,9 @@ onMounted(loadOverview)
           class="flex items-center gap-2 rounded-lg px-3 py-2"
           style="background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.3)"
         >
-          <ShieldAlert class="h-4 w-4 text-emerald-400 shrink-0" />
+          <ShieldAlert class="h-4 w-4 shrink-0" style="color: var(--zm-badge-ok-fg)" />
           <div>
-            <div class="font-semibold text-emerald-400">防自锁保护已生效</div>
+            <div class="font-semibold" style="color: var(--zm-badge-ok-fg)">防自锁保护已生效</div>
             <div class="opacity-80 font-mono">
               保底放行: SSH {{ status.ssh_port }} / 面板 {{ status.panel_port }}
             </div>
@@ -241,7 +241,7 @@ onMounted(loadOverview)
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
           <button
-            class="zm-btn !py-1 !px-2.5 text-[11px]"
+            class="zm-btn !py-1 !px-2.5 text-[0.8125rem]"
             :class="{ 'zm-btn-primary': status.default_policy === 'accept' }"
             :disabled="busy"
             @click="changePolicy('accept')"
@@ -249,7 +249,7 @@ onMounted(loadOverview)
             宽松模式 (accept)
           </button>
           <button
-            class="zm-btn !py-1 !px-2.5 text-[11px]"
+            class="zm-btn !py-1 !px-2.5 text-[0.8125rem]"
             :class="{ 'zm-btn-primary': status.default_policy === 'drop' }"
             :disabled="busy"
             @click="changePolicy('drop')"
@@ -286,12 +286,12 @@ onMounted(loadOverview)
             <tr v-if="rules.length === 0">
               <td colspan="7" class="py-10 text-center opacity-60">暂无自定义端口规则，可点击右上角添加</td>
             </tr>
-            <tr v-for="r in rules" :key="r.id" class="border-b hover:bg-white/5" style="border-color: var(--zm-border)">
+            <tr v-for="r in rules" :key="r.id" class="border-b zm-hover" style="border-color: var(--zm-border)">
               <td class="py-2.5 px-3 font-mono font-semibold">{{ r.port }}</td>
               <td class="py-2.5 px-2 uppercase font-mono">{{ r.protocol }}</td>
               <td class="py-2.5 px-2">
                 <span
-                  class="rounded px-2 py-0.5 text-[11px] font-semibold"
+                  class="rounded px-2 py-0.5 text-[0.8125rem] font-semibold"
                   :style="
                     r.action === 'allow'
                       ? { background: 'rgba(16,185,129,0.14)', color: '#10b981' }
@@ -305,7 +305,7 @@ onMounted(loadOverview)
               <td class="py-2.5 px-2">{{ r.remark || '-' }}</td>
               <td class="py-2.5 px-2 opacity-70">{{ formatTimestamp(r.created_at) }}</td>
               <td class="py-2.5 px-3 text-right">
-                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[11px]" @click="removeRule(r)">
+                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[0.8125rem]" @click="removeRule(r)">
                   <Trash2 class="h-3 w-3" /> 删除
                 </button>
               </td>
@@ -319,7 +319,7 @@ onMounted(loadOverview)
     <div v-if="status?.system_rules_preview" class="zm-card overflow-hidden text-xs">
       <button
         type="button"
-        class="w-full px-4 py-2.5 flex items-center justify-between font-medium hover:bg-white/5 transition cursor-pointer"
+        class="w-full px-4 py-2.5 flex items-center justify-between font-medium zm-hover transition cursor-pointer"
         @click="showKernelPreview = !showKernelPreview"
       >
         <span>内核当前生效规则预览 ({{ status.backend }})</span>
@@ -328,7 +328,7 @@ onMounted(loadOverview)
       </button>
       <pre
         v-if="showKernelPreview"
-        class="p-3.5 text-[11px] font-mono overflow-x-auto m-0 border-t"
+        class="p-3.5 text-[0.8125rem] font-mono overflow-x-auto m-0 border-t"
         style="background: var(--zm-term-bg); color: var(--zm-term-fg); border-color: var(--zm-border)"
       >{{ status.system_rules_preview }}</pre>
     </div>

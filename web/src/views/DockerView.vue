@@ -325,7 +325,7 @@ onMounted(loadAll)
           检测到当前服务器为「{{ status.env.virt_label }}」，不支持再嵌套运行 Docker（无法套娃）
         </div>
         <span
-          class="rounded px-2 py-0.5 text-[11px] font-mono"
+          class="rounded px-2 py-0.5 text-[0.8125rem] font-mono"
           style="background: rgba(239,68,68,0.12); color: var(--zm-danger)"
         >
           virt={{ status.env.virt_type }} · mode={{ status.env.docker_mode }}
@@ -383,7 +383,7 @@ onMounted(loadAll)
         <button class="opacity-60 hover:opacity-100 cursor-pointer" @click="outputLog = ''">清空</button>
       </div>
       <pre
-        class="p-2.5 rounded-lg text-[11px] font-mono overflow-auto max-h-48 m-0"
+        class="p-2.5 rounded-lg text-[0.8125rem] font-mono overflow-auto max-h-48 m-0"
         style="background: var(--zm-term-bg); color: var(--zm-term-fg)"
       >{{ outputLog }}</pre>
     </div>
@@ -397,14 +397,14 @@ onMounted(loadAll)
         <div class="flex items-start justify-between gap-2">
           <div class="min-w-0">
             <div class="font-semibold text-sm truncate">{{ p.name }}</div>
-            <div class="text-[11px] font-mono opacity-70 truncate">{{ p.work_dir }}</div>
+            <div class="text-[0.8125rem] font-mono opacity-70 truncate">{{ p.work_dir }}</div>
           </div>
-          <button class="zm-btn !py-1 !px-2 text-[11px] ml-auto" @click="editProject(p)">编辑项目</button>
-          <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[11px]" @click="deleteProject(p)">
+          <button class="zm-btn !py-1 !px-2 text-[0.8125rem] ml-auto" @click="editProject(p)">编辑项目</button>
+          <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[0.8125rem]" @click="deleteProject(p)">
             <Trash2 class="h-3 w-3" />
           </button>
         </div>
-        <div class="rounded-lg p-2 text-[11px] font-mono truncate" style="background: var(--zm-term-bg); color: var(--zm-term-fg)">
+        <div class="rounded-lg p-2 text-[0.8125rem] font-mono truncate" style="background: var(--zm-term-bg); color: var(--zm-term-fg)">
           $ {{ p.deploy_cmd }}
         </div>
         <div class="flex flex-wrap gap-1.5">
@@ -456,27 +456,27 @@ onMounted(loadAll)
             <tr v-if="containers.length === 0">
               <td colspan="6" class="py-10 text-center opacity-60">暂无容器</td>
             </tr>
-            <tr v-for="c in containers" :key="c.id" class="border-b hover:bg-white/5" style="border-color: var(--zm-border)">
+            <tr v-for="c in containers" :key="c.id" class="border-b zm-hover" style="border-color: var(--zm-border)">
               <td class="py-2 px-3">
                 <div class="font-semibold">{{ c.name }}</div>
-                <div class="font-mono text-[10px] opacity-60">{{ c.id }}</div>
+                <div class="font-mono text-[0.75rem] opacity-60">{{ c.id }}</div>
               </td>
               <td class="py-2 px-2 font-mono">{{ c.image }}</td>
               <td class="py-2 px-2">
-                <span :class="c.state === 'running' ? 'text-emerald-400' : 'text-amber-400'">
+                <span :style="{ color: c.state === 'running' ? 'var(--zm-badge-ok-fg)' : 'var(--zm-warning)' }">
                   {{ c.status }}
                 </span>
               </td>
               <td class="py-2 px-2 font-mono">{{ c.cpu_pct }} · {{ c.mem_usage }}</td>
               <td class="py-2 px-2 font-mono max-w-[200px] truncate" :title="c.ports">{{ c.ports || '-' }}</td>
               <td class="py-2 px-3 text-right space-x-1 whitespace-nowrap">
-                <button class="zm-btn !py-1 !px-2 text-[11px]" @click="viewContainerLogs(c)">
+                <button class="zm-btn !py-1 !px-2 text-[0.8125rem]" @click="viewContainerLogs(c)">
                   <ScrollText class="h-3 w-3" /> 日志
                 </button>
-                <button v-if="c.state !== 'running'" class="zm-btn !py-1 !px-2 text-[11px]" @click="containerAct(c, 'start')">启动</button>
-                <button v-else class="zm-btn !py-1 !px-2 text-[11px]" @click="containerAct(c, 'stop')">停止</button>
-                <button class="zm-btn !py-1 !px-2 text-[11px]" @click="containerAct(c, 'restart')">重启</button>
-                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[11px]" @click="containerAct(c, 'remove')">删除</button>
+                <button v-if="c.state !== 'running'" class="zm-btn !py-1 !px-2 text-[0.8125rem]" @click="containerAct(c, 'start')">启动</button>
+                <button v-else class="zm-btn !py-1 !px-2 text-[0.8125rem]" @click="containerAct(c, 'stop')">停止</button>
+                <button class="zm-btn !py-1 !px-2 text-[0.8125rem]" @click="containerAct(c, 'restart')">重启</button>
+                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[0.8125rem]" @click="containerAct(c, 'remove')">删除</button>
               </td>
             </tr>
           </tbody>
@@ -512,7 +512,7 @@ onMounted(loadAll)
               <td class="py-2 px-2 font-mono opacity-70">{{ img.id }}</td>
               <td class="py-2 px-2 font-mono">{{ img.size }}</td>
               <td class="py-2 px-3 text-right">
-                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[11px]" @click="removeImg(img)">删除</button>
+                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[0.8125rem]" @click="removeImg(img)">删除</button>
               </td>
             </tr>
           </tbody>

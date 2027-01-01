@@ -183,7 +183,7 @@ function mountTab(tab: TermTab) {
 
   const term = new Terminal({
     cursorBlink: true,
-    fontSize: 14,
+    fontSize: 15,
     fontFamily: '"JetBrains Mono", "Fira Code", Consolas, monospace',
     scrollback: 5000,
     rightClickSelectsWord: false,
@@ -569,7 +569,7 @@ onBeforeUnmount(() => {
       >
         <div class="flex items-center justify-between">
           <span class="text-xs font-semibold">常用命令收藏夹</span>
-          <button class="zm-btn zm-btn-primary !py-1 !px-2 text-[11px]" @click="addModal = true">
+          <button class="zm-btn zm-btn-primary !py-1 !px-2 text-[0.8125rem]" @click="addModal = true">
             <Plus class="h-3 w-3" /> 添加
           </button>
         </div>
@@ -582,24 +582,24 @@ onBeforeUnmount(() => {
           >
             <div class="flex items-center justify-between gap-1">
               <span class="text-xs font-semibold truncate">{{ s.name }}</span>
-              <span class="text-[10px] px-1.5 py-0.5 rounded opacity-80" style="background: var(--zm-surface)">
+              <span class="text-[0.75rem] px-1.5 py-0.5 rounded opacity-80" style="background: var(--zm-surface)">
                 {{ s.category }}
               </span>
             </div>
             <pre
-              class="text-[11px] font-mono p-1.5 rounded overflow-x-auto m-0"
+              class="text-[0.8125rem] font-mono p-1.5 rounded overflow-x-auto m-0"
               style="background: var(--zm-term-bg); color: var(--zm-term-fg)"
             >{{ s.command }}</pre>
             <div class="flex items-center justify-between pt-1">
               <button
-                class="zm-btn !py-0.5 !px-2 text-[11px]"
+                class="zm-btn !py-0.5 !px-2 text-[0.8125rem]"
                 @click="sendInputToActive(s.command, true)"
               >
                 填入命令
               </button>
               <div class="flex gap-1">
                 <button
-                  class="zm-btn zm-btn-primary !py-0.5 !px-2 text-[11px]"
+                  class="zm-btn zm-btn-primary !py-0.5 !px-2 text-[0.8125rem]"
                   @click="sendInputToActive(s.command + '\n')"
                 >
                   <Play class="h-3 w-3" /> 执行
@@ -624,54 +624,54 @@ onBeforeUnmount(() => {
     >
       <div
         v-if="ctxMenu.hint"
-        class="px-2.5 py-1.5 mb-1 rounded text-[11px] leading-snug"
-        style="background: rgba(245, 158, 11, 0.14); color: #fbbf24"
+        class="px-2.5 py-1.5 mb-1 rounded text-[0.8125rem] leading-snug"
+        style="background: var(--zm-badge-warn-bg); color: var(--zm-warning)"
       >
         {{ ctxMenu.hint }}
       </div>
       <button
         type="button"
-        class="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-white/10 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+        class="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 zm-hover-strong transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
         :disabled="!ctxMenu.hasSelection"
         @click="copySelectionFromActive"
       >
         <span class="flex items-center gap-2"><ClipboardCopy class="h-3.5 w-3.5" /> 复制</span>
-        <span class="text-[10px] opacity-60 font-mono">Ctrl+C</span>
+        <span class="text-[0.75rem] opacity-60 font-mono">Ctrl+C</span>
       </button>
       <button
         type="button"
-        class="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-white/10 transition cursor-pointer"
+        class="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 zm-hover-strong transition cursor-pointer"
         @click="pasteToActive()"
       >
         <span class="flex items-center gap-2"><ClipboardPaste class="h-3.5 w-3.5" /> 粘贴</span>
-        <span class="text-[10px] opacity-60 font-mono">Ctrl+V</span>
+        <span class="text-[0.75rem] opacity-60 font-mono">Ctrl+V</span>
       </button>
       <div class="my-1 border-t" style="border-color: var(--zm-border)" />
       <button
         type="button"
-        class="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-white/10 transition cursor-pointer"
+        class="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 zm-hover-strong transition cursor-pointer"
         @click="selectAllActive"
       >
         <span>全选终端内容</span>
       </button>
       <button
         type="button"
-        class="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-white/10 transition cursor-pointer"
+        class="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 zm-hover-strong transition cursor-pointer"
         @click="clearActiveScreen"
       >
         <span class="flex items-center gap-2"><Eraser class="h-3.5 w-3.5" /> 清屏</span>
-        <span class="text-[10px] opacity-60 font-mono">Ctrl+L</span>
+        <span class="text-[0.75rem] opacity-60 font-mono">Ctrl+L</span>
       </button>
       <button
         type="button"
-        class="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-white/10 transition cursor-pointer"
+        class="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 zm-hover-strong transition cursor-pointer"
         @click="closeContextMenu(); createTab()"
       >
         <span class="flex items-center gap-2"><Plus class="h-3.5 w-3.5" /> 新建终端标签</span>
       </button>
       <button
         type="button"
-        class="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 hover:bg-white/10 transition cursor-pointer"
+        class="w-full flex items-center justify-between rounded-lg px-2.5 py-1.5 zm-hover-strong transition cursor-pointer"
         @click="reconnectActiveTab"
       >
         <span class="flex items-center gap-2"><RefreshCw class="h-3.5 w-3.5" /> 重新连接</span>

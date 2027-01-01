@@ -144,13 +144,13 @@ onBeforeUnmount(() => {
           <div class="flex items-center justify-between gap-1">
             <span class="font-medium truncate">{{ s.name }}</span>
             <span
-              class="text-[10px] shrink-0"
+              class="text-[0.75rem] shrink-0"
               :style="{ color: s.exists ? 'var(--zm-accent)' : 'var(--zm-text-muted)' }"
             >
               {{ s.exists ? formatBytes(s.size_bytes) : '无文件' }}
             </span>
           </div>
-          <div class="font-mono text-[10px] opacity-65 truncate mt-0.5">{{ s.path }}</div>
+          <div class="font-mono text-[0.75rem] opacity-65 truncate mt-0.5">{{ s.path }}</div>
         </button>
       </div>
 
@@ -188,7 +188,7 @@ onBeforeUnmount(() => {
           style="background: var(--zm-term-bg); color: var(--zm-term-fg)"
         >{{ content || '（日志内容为空或文件尚未生成）' }}</pre>
 
-        <div class="flex items-center justify-between text-[11px]" style="color: var(--zm-text-muted)">
+        <div class="flex items-center justify-between text-[0.8125rem]" style="color: var(--zm-text-muted)">
           <span class="font-mono truncate">{{ activePath }}</span>
           <span>文件大小 {{ formatBytes(fileSize) }} · 命中 {{ matchedLines }} 行</span>
         </div>

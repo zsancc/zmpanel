@@ -490,7 +490,7 @@ onMounted(() => {
       </div>
       <div class="zm-card p-3.5">
         <div style="color: var(--zm-text-muted)">白名单保护 IP</div>
-        <div class="text-base font-bold mt-1 text-emerald-400">{{ whitelist.length }}</div>
+        <div class="text-base font-bold mt-1" style="color: var(--zm-badge-ok-fg)">{{ whitelist.length }}</div>
       </div>
     </div>
 
@@ -502,7 +502,7 @@ onMounted(() => {
         <ShieldAlert class="h-3.5 w-3.5" /> 漏洞扫描与修复
         <span
           v-if="vulnReport && (vulnReport.critical_count + vulnReport.high_count) > 0"
-          class="ml-1 rounded-full px-1.5 py-0.2 text-[10px] font-bold"
+          class="ml-1 rounded-full px-1.5 py-0.2 text-[0.75rem] font-bold"
           style="background: rgba(244,63,94,0.2); color: #f43f5e"
         >
           {{ vulnReport.critical_count + vulnReport.high_count }}
@@ -565,14 +565,14 @@ onMounted(() => {
             <tr v-if="bans.length === 0">
               <td colspan="6" class="py-10 text-center opacity-60">当前没有被封禁的 IP</td>
             </tr>
-            <tr v-for="b in bans" :key="b.ip" class="border-b hover:bg-white/5" style="border-color: var(--zm-border)">
+            <tr v-for="b in bans" :key="b.ip" class="border-b zm-hover" style="border-color: var(--zm-border)">
               <td class="py-2.5 px-3 font-mono font-semibold text-rose-400">{{ b.ip }}</td>
               <td class="py-2.5 px-2">{{ CATEGORY_MAP[b.category] || b.category }}</td>
               <td class="py-2.5 px-2 font-mono">{{ b.hits }}</td>
               <td class="py-2.5 px-2">{{ b.reason }}</td>
               <td class="py-2.5 px-2 opacity-75">{{ b.expires_at === 0 ? '永久' : formatTimestamp(b.expires_at) }}</td>
               <td class="py-2.5 px-3 text-right">
-                <button class="zm-btn !py-1 !px-2 text-[11px]" @click="unban(b.ip)">
+                <button class="zm-btn !py-1 !px-2 text-[0.8125rem]" @click="unban(b.ip)">
                   <Unlock class="h-3 w-3" /> 解封
                 </button>
               </td>
@@ -638,7 +638,7 @@ onMounted(() => {
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
             <div class="font-semibold">定时 CVE 自动巡检与高危告警（默认仅严重/高危告警，中危/低危静音）</div>
-            <div class="text-[11px] opacity-70 mt-0.5">
+            <div class="text-[0.8125rem] opacity-70 mt-0.5">
               自动刷新官方安全索引检测新 CVE，同版本去重仅告警一次；需在
               <button class="underline cursor-pointer" style="color: var(--zm-accent)" @click="router.push('/settings')">
                 系统设置 → 告警通知
@@ -677,7 +677,7 @@ onMounted(() => {
             <span>自动静默修复非内核高危安全包</span>
           </label>
         </div>
-        <div v-if="vulnWatch.last_scan_at > 0" class="text-[11px] opacity-65 flex flex-wrap gap-4">
+        <div v-if="vulnWatch.last_scan_at > 0" class="text-[0.8125rem] opacity-65 flex flex-wrap gap-4">
           <span>上次自动巡检: {{ formatTimestamp(vulnWatch.last_scan_at) }}</span>
           <span v-if="vulnWatch.last_alert_at > 0">上次高危告警: {{ formatTimestamp(vulnWatch.last_alert_at) }}</span>
         </div>
@@ -689,7 +689,7 @@ onMounted(() => {
           <button class="opacity-60 hover:opacity-100 cursor-pointer" @click="fixOutput = ''">清空</button>
         </div>
         <pre
-          class="p-2.5 rounded-lg text-[11px] font-mono overflow-auto max-h-56 m-0"
+          class="p-2.5 rounded-lg text-[0.8125rem] font-mono overflow-auto max-h-56 m-0"
           style="background: var(--zm-term-bg); color: var(--zm-term-fg)"
         >{{ fixOutput }}</pre>
       </div>
@@ -728,7 +728,7 @@ onMounted(() => {
                   当前未发现待升级的发行版软件包（可点击上方「刷新官方源并全面扫描」拉取最新安全索引）
                 </td>
               </tr>
-              <tr v-for="p in vulnReport.packages" :key="p.package" class="border-b hover:bg-white/5" style="border-color: var(--zm-border)">
+              <tr v-for="p in vulnReport.packages" :key="p.package" class="border-b zm-hover" style="border-color: var(--zm-border)">
                 <td class="py-2 px-3">
                   <input type="checkbox" :checked="selectedPkgs.includes(p.package)" @change="togglePkg(p.package)" />
                 </td>
@@ -736,7 +736,7 @@ onMounted(() => {
                   {{ p.package }}
                   <span
                     v-if="p.is_security_repo"
-                    class="ml-1 rounded px-1 py-0.2 text-[10px]"
+                    class="ml-1 rounded px-1 py-0.2 text-[0.75rem]"
                     style="background: rgba(244,63,94,0.12); color: #f43f5e"
                   >
                     security
@@ -744,14 +744,14 @@ onMounted(() => {
                 </td>
                 <td class="py-2 px-2">
                   <span
-                    class="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                    class="rounded px-1.5 py-0.5 text-[0.75rem] font-semibold"
                     :style="{ color: SEV_MAP[p.severity]?.color, background: SEV_MAP[p.severity]?.bg }"
                   >
                     {{ SEV_MAP[p.severity]?.label || p.severity }}
                   </span>
                 </td>
                 <td class="py-2 px-2 whitespace-nowrap">{{ VULN_CAT_MAP[p.category] || p.category }}</td>
-                <td class="py-2 px-2 font-mono text-[11px]">
+                <td class="py-2 px-2 font-mono text-[0.8125rem]">
                   <span class="opacity-65">{{ p.current_version || '-' }}</span>
                   <span class="mx-1">→</span>
                   <span style="color: var(--zm-accent)">{{ p.candidate_version }}</span>
@@ -765,7 +765,7 @@ onMounted(() => {
                       :href="cveUrl(cve)"
                       target="_blank"
                       rel="noopener noreferrer"
-                      class="rounded px-1.5 py-0.5 text-[10px] font-mono font-semibold hover:underline"
+                      class="rounded px-1.5 py-0.5 text-[0.75rem] font-mono font-semibold hover:underline"
                       style="background: rgba(244,63,94,0.14); color: #f43f5e"
                     >
                       {{ cve }}
@@ -774,7 +774,7 @@ onMounted(() => {
                 </td>
                 <td class="py-2 px-3 text-right whitespace-nowrap">
                   <button
-                    class="zm-btn !py-1 !px-2 text-[11px]"
+                    class="zm-btn !py-1 !px-2 text-[0.8125rem]"
                     :disabled="vulnFixing"
                     @click="fixPackages([p.package], false)"
                   >
@@ -800,7 +800,7 @@ onMounted(() => {
             <div class="flex items-center justify-between gap-2">
               <span class="font-semibold">{{ b.title }}</span>
               <span
-                class="rounded px-1.5 py-0.5 text-[10px] font-semibold shrink-0"
+                class="rounded px-1.5 py-0.5 text-[0.75rem] font-semibold shrink-0"
                 :style="{ color: SEV_MAP[b.severity]?.color, background: SEV_MAP[b.severity]?.bg }"
               >
                 {{ SEV_MAP[b.severity]?.label || b.severity }}
@@ -814,13 +814,13 @@ onMounted(() => {
                 :href="cveUrl(cve)"
                 target="_blank"
                 rel="noopener noreferrer"
-                class="rounded px-1.5 py-0.5 text-[10px] font-mono font-semibold hover:underline"
+                class="rounded px-1.5 py-0.5 text-[0.75rem] font-mono font-semibold hover:underline"
                 style="background: rgba(244,63,94,0.14); color: #f43f5e"
               >
                 {{ cve }}
               </a>
             </div>
-            <div class="text-[11px] opacity-65">建议：{{ b.remediation }}</div>
+            <div class="text-[0.8125rem] opacity-65">建议：{{ b.remediation }}</div>
           </div>
         </div>
       </div>

@@ -421,10 +421,10 @@ onMounted(loadAll)
           <div class="flex items-start justify-between gap-2">
             <div>
               <div class="font-semibold text-sm">{{ app.name }}</div>
-              <div class="text-[11px] opacity-60">{{ app.category }} · 最低建议 {{ app.min_mem_mb }}MB 内存</div>
+              <div class="text-[0.8125rem] opacity-60">{{ app.category }} · 最低建议 {{ app.min_mem_mb }}MB 内存</div>
             </div>
             <span
-              class="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+              class="rounded-full px-2 py-0.5 text-[0.75rem] font-semibold"
               :style="
                 app.installed
                   ? { background: 'var(--zm-accent-soft)', color: 'var(--zm-accent)' }
@@ -443,10 +443,10 @@ onMounted(loadAll)
             </span>
           </div>
           <p class="text-xs opacity-80 leading-relaxed">{{ app.description }}</p>
-          <div v-if="app.version" class="text-[11px] font-mono opacity-75 truncate">{{ app.version }}</div>
+          <div v-if="app.version" class="text-[0.8125rem] font-mono opacity-75 truncate">{{ app.version }}</div>
           <div
             v-if="app.compat_warning"
-            class="flex items-start gap-1.5 rounded-lg p-2 text-[11px]"
+            class="flex items-start gap-1.5 rounded-lg p-2 text-[0.8125rem]"
             style="background: rgba(245, 158, 11, 0.12); color: var(--zm-warning)"
           >
             <AlertTriangle class="h-3.5 w-3.5 shrink-0 mt-0.5" />
@@ -454,7 +454,7 @@ onMounted(loadAll)
           </div>
         </div>
         <div class="flex items-center justify-between pt-2 border-t" style="border-color: var(--zm-border)">
-          <span class="text-[11px] opacity-60">模式: {{ app.install_modes.join(' / ') }}</span>
+          <span class="text-[0.8125rem] opacity-60">模式: {{ app.install_modes.join(' / ') }}</span>
           <div class="flex gap-1.5">
             <!-- Only show management/config actions AFTER the software is actually installed -->
             <button
@@ -512,8 +512,8 @@ onMounted(loadAll)
         <div class="flex items-center justify-between">
           <div class="font-semibold text-sm">Nginx 轻量安全防护（替代复杂 WAF）</div>
           <div class="flex gap-1.5">
-            <button class="zm-btn !py-1 !px-2 text-[11px]" @click="nginxCtrl('test')">测试配置 (-t)</button>
-            <button class="zm-btn !py-1 !px-2 text-[11px]" @click="nginxCtrl('reload')">热重载</button>
+            <button class="zm-btn !py-1 !px-2 text-[0.8125rem]" @click="nginxCtrl('test')">测试配置 (-t)</button>
+            <button class="zm-btn !py-1 !px-2 text-[0.8125rem]" @click="nginxCtrl('reload')">热重载</button>
           </div>
         </div>
 
@@ -569,7 +569,7 @@ onMounted(loadAll)
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="text-xs font-semibold">生成的安全配置预览</div>
           <span
-            class="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+            class="rounded-full px-2.5 py-0.5 text-[0.8125rem] font-medium"
             :style="
               nginxBridgeMounted
                 ? { background: 'var(--zm-accent-soft)', color: 'var(--zm-accent)' }
@@ -579,8 +579,8 @@ onMounted(loadAll)
             {{ nginxBridgeMounted ? '● 已挂载生效' : '⚠ 待挂载同步' }}
           </span>
         </div>
-        <div class="text-[11px] font-mono opacity-70 truncate">配置文件: {{ nginxConfPath }}</div>
-        <div v-if="nginxBridgePath" class="text-[11px] font-mono opacity-70 truncate">
+        <div class="text-[0.8125rem] font-mono opacity-70 truncate">配置文件: {{ nginxConfPath }}</div>
+        <div v-if="nginxBridgePath" class="text-[0.8125rem] font-mono opacity-70 truncate">
           系统桥接: {{ nginxBridgePath }} ({{ nginxConfExists && nginxBridgeMounted ? '已接入 http 全局层' : '点击左侧保存立即挂载' }})
         </div>
         <pre
@@ -637,11 +637,11 @@ onMounted(loadAll)
             >
               <div class="min-w-0">
                 <div class="font-semibold">{{ v.name }} (Python {{ v.python_version }})</div>
-                <div class="font-mono text-[11px] opacity-70 truncate">{{ v.path }}</div>
+                <div class="font-mono text-[0.8125rem] opacity-70 truncate">{{ v.path }}</div>
               </div>
               <div class="flex gap-1">
-                <button class="zm-btn !py-1 !px-2 text-[11px]" @click="pipForm.venv_path = v.path">装包</button>
-                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[11px]" @click="deleteVenv(v.id)">
+                <button class="zm-btn !py-1 !px-2 text-[0.8125rem]" @click="pipForm.venv_path = v.path">装包</button>
+                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[0.8125rem]" @click="deleteVenv(v.id)">
                   <Trash2 class="h-3 w-3" />
                 </button>
               </div>
@@ -662,7 +662,7 @@ onMounted(loadAll)
           <div v-if="uvPythons" class="pt-2 space-y-1.5">
             <div class="font-semibold">本机已安装 Python 列表</div>
             <pre
-              class="p-2.5 rounded-lg font-mono text-[11px] overflow-auto max-h-44 m-0"
+              class="p-2.5 rounded-lg font-mono text-[0.8125rem] overflow-auto max-h-44 m-0"
               style="background: var(--zm-term-bg); color: var(--zm-term-fg)"
             >{{ uvPythons }}</pre>
           </div>
@@ -682,15 +682,15 @@ onMounted(loadAll)
       <div class="flex gap-2">
         <button class="zm-btn !py-1.5 text-xs" :class="{ 'zm-btn-primary': activeDbSub === 'redis' }" @click="activeDbSub = 'redis'">
           Redis
-          <span class="rounded px-1 text-[10px] opacity-80">{{ isAppInstalled('redis') ? '已装原生' : 'Docker 模板' }}</span>
+          <span class="rounded px-1 text-[0.75rem] opacity-80">{{ isAppInstalled('redis') ? '已装原生' : 'Docker 模板' }}</span>
         </button>
         <button class="zm-btn !py-1.5 text-xs" :class="{ 'zm-btn-primary': activeDbSub === 'postgresql' }" @click="activeDbSub = 'postgresql'">
           PostgreSQL
-          <span class="rounded px-1 text-[10px] opacity-80">{{ isAppInstalled('postgresql') ? '已装原生' : 'Docker 模板' }}</span>
+          <span class="rounded px-1 text-[0.75rem] opacity-80">{{ isAppInstalled('postgresql') ? '已装原生' : 'Docker 模板' }}</span>
         </button>
         <button class="zm-btn !py-1.5 text-xs" :class="{ 'zm-btn-primary': activeDbSub === 'mongodb' }" @click="activeDbSub = 'mongodb'">
           MongoDB
-          <span class="rounded px-1 text-[10px] opacity-80">{{ isAppInstalled('mongodb') ? '已装原生' : 'Docker 模板' }}</span>
+          <span class="rounded px-1 text-[0.75rem] opacity-80">{{ isAppInstalled('mongodb') ? '已装原生' : 'Docker 模板' }}</span>
         </button>
       </div>
 
@@ -770,7 +770,7 @@ onMounted(loadAll)
           </div>
           <div class="zm-card p-5 flex flex-col gap-2">
             <div class="font-semibold">生成的 Redis Compose 模板</div>
-            <pre class="flex-1 overflow-auto rounded-lg p-3 font-mono text-[11px] m-0" style="background: var(--zm-term-bg); color: var(--zm-term-fg)">{{ redisCompose }}</pre>
+            <pre class="flex-1 overflow-auto rounded-lg p-3 font-mono text-[0.8125rem] m-0" style="background: var(--zm-term-bg); color: var(--zm-term-fg)">{{ redisCompose }}</pre>
           </div>
         </div>
       </div>
@@ -822,7 +822,7 @@ onMounted(loadAll)
           </div>
           <div class="zm-card p-5 flex flex-col gap-2">
             <div class="font-semibold">生成的 PostgreSQL Compose 模板</div>
-            <pre class="flex-1 overflow-auto rounded-lg p-3 font-mono text-[11px] m-0" style="background: var(--zm-term-bg); color: var(--zm-term-fg)">{{ pgCompose }}</pre>
+            <pre class="flex-1 overflow-auto rounded-lg p-3 font-mono text-[0.8125rem] m-0" style="background: var(--zm-term-bg); color: var(--zm-term-fg)">{{ pgCompose }}</pre>
           </div>
         </div>
       </div>
@@ -879,7 +879,7 @@ onMounted(loadAll)
           </div>
           <div class="zm-card p-5 flex flex-col gap-2">
             <div class="font-semibold">生成的 MongoDB Compose 模板</div>
-            <pre class="flex-1 overflow-auto rounded-lg p-3 font-mono text-[11px] m-0" style="background: var(--zm-term-bg); color: var(--zm-term-fg)">{{ mongoCompose }}</pre>
+            <pre class="flex-1 overflow-auto rounded-lg p-3 font-mono text-[0.8125rem] m-0" style="background: var(--zm-term-bg); color: var(--zm-term-fg)">{{ mongoCompose }}</pre>
           </div>
         </div>
       </div>

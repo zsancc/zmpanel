@@ -78,7 +78,7 @@ function createEditor() {
       }
     }),
     EditorView.theme({
-      '&': { height: '100%', fontSize: '13px' },
+      '&': { height: '100%', fontSize: '14px' },
       '.cm-scroller': {
         overflow: 'auto',
         fontFamily: '"JetBrains Mono", "Fira Code", Consolas, monospace',

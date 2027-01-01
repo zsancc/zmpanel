@@ -211,7 +211,7 @@ onMounted(loadAll)
           <select v-model="targetRepo" class="zm-input">
             <option value="local">本机备份仓库（可随时下载/还原）</option>
           </select>
-          <div class="text-[11px] opacity-65 mt-1">
+          <div class="text-[0.8125rem] opacity-65 mt-1">
             多台 NAT 小鸡统一备份至主控仓库与跨机恢复，请前往「节点集群 → 主控中央备份仓库」。
           </div>
         </div>
@@ -244,22 +244,22 @@ onMounted(loadAll)
             <tr v-if="backups.length === 0">
               <td colspan="5" class="py-10 text-center opacity-60">暂无备份记录</td>
             </tr>
-            <tr v-for="b in backups" :key="b.id" class="border-b hover:bg-white/5" style="border-color: var(--zm-border)">
+            <tr v-for="b in backups" :key="b.id" class="border-b zm-hover" style="border-color: var(--zm-border)">
               <td class="py-2.5 px-3 font-semibold">{{ b.name }}</td>
               <td class="py-2.5 px-2">{{ b.summary }}</td>
               <td class="py-2.5 px-2 font-mono">
                 <div>{{ formatBytes(b.size_bytes) }}</div>
-                <div class="text-[10px] opacity-60">{{ b.sha256.slice(0, 16) }}...</div>
+                <div class="text-[0.75rem] opacity-60">{{ b.sha256.slice(0, 16) }}...</div>
               </td>
               <td class="py-2.5 px-2 opacity-75">{{ formatTimestamp(b.created_at) }}</td>
               <td class="py-2.5 px-3 text-right space-x-1 whitespace-nowrap">
-                <button class="zm-btn !py-1 !px-2 text-[11px]" @click="downloadBackup(b)">
+                <button class="zm-btn !py-1 !px-2 text-[0.8125rem]" @click="downloadBackup(b)">
                   <Download class="h-3 w-3" /> 下载
                 </button>
-                <button class="zm-btn !py-1 !px-2 text-[11px]" :disabled="busy" @click="restoreBackup(b)">
+                <button class="zm-btn !py-1 !px-2 text-[0.8125rem]" :disabled="busy" @click="restoreBackup(b)">
                   <RotateCcw class="h-3 w-3" /> 恢复
                 </button>
-                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[11px]" @click="deleteBackup(b)">
+                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[0.8125rem]" @click="deleteBackup(b)">
                   <Trash2 class="h-3 w-3" />
                 </button>
               </td>

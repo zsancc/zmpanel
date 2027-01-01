@@ -648,7 +648,7 @@ onMounted(loadAll)
       <div v-if="nodes.length > 0" class="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div class="flex flex-wrap items-center gap-1.5">
           <button
-            class="zm-btn !py-1 !px-2.5 text-[11px]"
+            class="zm-btn !py-1 !px-2.5 text-[0.8125rem]"
             :class="{ 'zm-btn-primary': activeGroup === 'ALL' }"
             @click="activeGroup = 'ALL'"
           >
@@ -657,7 +657,7 @@ onMounted(loadAll)
           <button
             v-for="g in allGroups"
             :key="g"
-            class="zm-btn !py-1 !px-2.5 text-[11px]"
+            class="zm-btn !py-1 !px-2.5 text-[0.8125rem]"
             :class="{ 'zm-btn-primary': activeGroup === g }"
             @click="activeGroup = g"
           >
@@ -701,7 +701,7 @@ onMounted(loadAll)
                   {{ nodes.length === 0 ? '尚未接入远程节点，点击右上角「接入新节点」一键接入完整面板或 NAT 小鸡' : '当前筛选条件下无匹配节点' }}
                 </td>
               </tr>
-              <tr v-for="n in filteredNodes" :key="n.id" class="border-b hover:bg-white/5" style="border-color: var(--zm-border)">
+              <tr v-for="n in filteredNodes" :key="n.id" class="border-b zm-hover" style="border-color: var(--zm-border)">
                 <td class="py-2.5 px-3">
                   <input v-model="selectedIds" type="checkbox" :value="n.id" />
                 </td>
@@ -710,43 +710,44 @@ onMounted(loadAll)
                     <span class="font-semibold">{{ n.name }}</span>
                     <span
                       v-if="n.panel_url"
-                      class="rounded px-1.5 py-0.5 text-[10px] bg-sky-500/15 text-sky-300"
+                      class="rounded px-1.5 py-0.5 text-[0.75rem] zm-badge-info"
                     >
                       独立面板
                     </span>
                     <span
                       v-else
-                      class="rounded px-1.5 py-0.5 text-[10px] bg-white/10 opacity-75"
+                      class="rounded px-1.5 py-0.5 text-[0.75rem]"
+                      style="background: var(--zm-hover-strong); color: var(--zm-text-muted)"
                     >
                       纯 Agent
                     </span>
                     <span
                       v-if="n.access_scope === 'monitor_only'"
-                      class="rounded px-1.5 py-0.5 text-[10px] bg-amber-500/15 text-amber-300"
+                      class="rounded px-1.5 py-0.5 text-[0.75rem] zm-badge-warn"
                     >
                       仅监控
                     </span>
                   </div>
-                  <div class="text-[10px] opacity-65 font-mono mt-0.5">
+                  <div class="text-[0.75rem] opacity-65 font-mono mt-0.5">
                     {{ n.group_name }} · {{ n.hostname || n.id }}
                   </div>
                 </td>
                 <td class="py-2.5 px-2">
-                  <span v-if="n.status === 'online'" class="text-emerald-400 font-semibold">● 在线</span>
+                  <span v-if="n.status === 'online'" class="font-semibold" style="color: var(--zm-badge-ok-fg)">● 在线</span>
                   <span v-else class="opacity-50">○ 离线</span>
                 </td>
                 <td class="py-2.5 px-2">
                   <div>{{ n.os_name || '等待接入' }}</div>
-                  <div class="text-[10px] font-mono opacity-65">{{ n.arch || '-' }}</div>
+                  <div class="text-[0.75rem] font-mono opacity-65">{{ n.arch || '-' }}</div>
                 </td>
                 <td class="py-2.5 px-2 font-mono">
                   <div>CPU {{ n.cpu_usage.toFixed(1) }}% · RAM {{ n.mem_used_pct.toFixed(1) }}%</div>
-                  <div class="text-[10px] opacity-70">内存占用 {{ formatBytes(n.agent_rss_bytes) }}</div>
+                  <div class="text-[0.75rem] opacity-70">内存占用 {{ formatBytes(n.agent_rss_bytes) }}</div>
                 </td>
                 <td class="py-2.5 px-2 font-mono">v{{ n.agent_version || '-' }}</td>
                 <td class="py-2.5 px-3 text-right space-x-1 whitespace-nowrap">
                   <button
-                    class="zm-btn zm-btn-primary !py-1 !px-2 text-[11px]"
+                    class="zm-btn zm-btn-primary !py-1 !px-2 text-[0.8125rem]"
                     :disabled="n.status !== 'online'"
                     title="通过加密反向隧道直接管理该节点的概览/网站/Docker/文件/终端"
                     @click="enterRemoteNode(n)"
@@ -758,13 +759,13 @@ onMounted(loadAll)
                     :href="n.panel_url"
                     target="_blank"
                     rel="noopener noreferrer"
-                    class="zm-btn !py-1 !px-2 text-[11px] inline-flex items-center gap-1"
+                    class="zm-btn !py-1 !px-2 text-[0.8125rem] inline-flex items-center gap-1"
                     title="在新标签页打开该节点的独立面板（适合大文件直传）"
                   >
                     <ExternalLink class="h-3 w-3" /> 直连
                   </a>
                   <button
-                    class="zm-btn !py-1 !px-2 text-[11px]"
+                    class="zm-btn !py-1 !px-2 text-[0.8125rem]"
                     :disabled="busy || n.status !== 'online'"
                     title="打包并拉取备份到主控中央仓库"
                     @click="pullNodeBackup(n)"
@@ -772,13 +773,13 @@ onMounted(loadAll)
                     <HardDriveUpload class="h-3 w-3" /> 备份
                   </button>
                   <button
-                    class="zm-btn !py-1 !px-2 text-[11px]"
+                    class="zm-btn !py-1 !px-2 text-[0.8125rem]"
                     title="编辑节点名称、分组和直连面板地址"
                     @click="editNodeTarget = { id: n.id, name: n.name, group_name: n.group_name, panel_url: n.panel_url || '' }"
                   >
                     <PenLine class="h-3 w-3" />
                   </button>
-                  <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[11px]" @click="removeNode(n)">
+                  <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[0.8125rem]" @click="removeNode(n)">
                     <Trash2 class="h-3 w-3" />
                   </button>
                 </td>
@@ -808,28 +809,28 @@ onMounted(loadAll)
                 主控中央备份仓库为空，在「节点列表」点击任意在线节点的「备份」即可穿透 NAT 拉回备份
               </td>
             </tr>
-            <tr v-for="b in masterBackups" :key="b.id" class="border-b hover:bg-white/5" style="border-color: var(--zm-border)">
+            <tr v-for="b in masterBackups" :key="b.id" class="border-b zm-hover" style="border-color: var(--zm-border)">
               <td class="py-2.5 px-3 font-semibold">{{ b.node_name }}</td>
               <td class="py-2.5 px-2">
                 <div class="font-medium">{{ b.name }}</div>
-                <div class="text-[11px] opacity-70">{{ b.summary }}</div>
+                <div class="text-[0.8125rem] opacity-70">{{ b.summary }}</div>
               </td>
               <td class="py-2.5 px-2 font-mono">
                 <div>{{ formatBytes(b.size_bytes) }}</div>
-                <div class="text-[10px] opacity-60">{{ b.sha256.slice(0, 16) }}...</div>
+                <div class="text-[0.75rem] opacity-60">{{ b.sha256.slice(0, 16) }}...</div>
               </td>
               <td class="py-2.5 px-2 opacity-75">{{ formatTimestamp(b.created_at) }}</td>
               <td class="py-2.5 px-3 text-right space-x-1 whitespace-nowrap">
                 <button
-                  class="zm-btn zm-btn-primary !py-1 !px-2 text-[11px]"
+                  class="zm-btn zm-btn-primary !py-1 !px-2 text-[0.8125rem]"
                   @click="restoreTarget = { backup: b, targetNodeId: onlineNodes[0]?.id || '', restoreDir: '' }"
                 >
                   <RotateCcw class="h-3 w-3" /> 推送恢复到新机器
                 </button>
-                <button class="zm-btn !py-1 !px-2 text-[11px]" @click="downloadMasterBk(b)">
+                <button class="zm-btn !py-1 !px-2 text-[0.8125rem]" @click="downloadMasterBk(b)">
                   <Download class="h-3 w-3" />
                 </button>
-                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[11px]" @click="deleteMasterBk(b)">
+                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[0.8125rem]" @click="deleteMasterBk(b)">
                   <Trash2 class="h-3 w-3" />
                 </button>
               </td>
@@ -856,12 +857,12 @@ onMounted(loadAll)
           >
             <div class="flex items-center justify-between">
               <span class="font-semibold">{{ r.node_name }}</span>
-              <span :class="r.success ? 'text-emerald-400' : 'text-rose-400'">
+              <span :style="{ color: r.success ? 'var(--zm-badge-ok-fg)' : 'var(--zm-danger)' }">
                 {{ r.success ? '成功' : '失败' }} ({{ r.duration_ms }}ms)
               </span>
             </div>
             <pre
-              class="p-2 rounded text-[11px] font-mono overflow-auto max-h-36 m-0"
+              class="p-2 rounded text-[0.8125rem] font-mono overflow-auto max-h-36 m-0"
               style="background: var(--zm-term-bg); color: var(--zm-term-fg)"
             >{{ r.output }}</pre>
           </div>
@@ -877,7 +878,7 @@ onMounted(loadAll)
           将本机完整面板挂入上级主控（双角色模式 · 保留本机独立面板）
         </div>
         <span
-          class="rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
+          class="rounded-full px-2.5 py-0.5 text-[0.8125rem] font-semibold"
           :style="
             linkStatus?.connected
               ? { background: 'rgba(16, 185, 129, 0.16)', color: '#10b981' }
@@ -902,15 +903,15 @@ onMounted(loadAll)
 
       <div
         v-if="linkStatus?.connected"
-        class="rounded-lg p-3 text-emerald-400"
-        style="background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.35)"
+        class="rounded-lg p-3"
+        style="background: var(--zm-badge-ok-bg); color: var(--zm-badge-ok-fg); border: 1px solid rgba(16, 185, 129, 0.35)"
       >
         当前已实时在线连接至主控：<span class="font-mono">{{ linkStatus.active_master_url }}</span>
       </div>
       <div
         v-else-if="linkStatus?.last_error && linkForm.enabled"
-        class="rounded-lg p-3 text-amber-300"
-        style="background: rgba(245, 158, 11, 0.1); border: 1px solid rgba(245, 158, 11, 0.35)"
+        class="rounded-lg p-3"
+        style="background: var(--zm-badge-warn-bg); color: var(--zm-warning); border: 1px solid rgba(245, 158, 11, 0.35)"
       >
         最近连接提示：{{ linkStatus.last_error }}
       </div>
@@ -1025,7 +1026,7 @@ onMounted(loadAll)
           </div>
         </template>
         <template v-else>
-          <div class="flex items-center gap-2 text-emerald-400 font-semibold">
+          <div class="flex items-center gap-2 font-semibold" style="color: var(--zm-badge-ok-fg)">
             <CheckCircle2 class="h-4 w-4" /> 节点凭证已生成（Token 仅显示一次，请立即复制下面任一接入方式）
           </div>
 
@@ -1041,7 +1042,7 @@ onMounted(loadAll)
               打开目标服务器面板 →「节点集群」→「接入上级主控」→ 粘贴下方接入码点保存，3 秒即可上线：
             </div>
             <pre
-              class="p-2.5 rounded-lg font-mono text-[11px] overflow-x-auto select-all m-0 break-all whitespace-pre-wrap"
+              class="p-2.5 rounded-lg font-mono text-[0.8125rem] overflow-x-auto select-all m-0 break-all whitespace-pre-wrap"
               style="background: var(--zm-term-bg); color: var(--zm-term-fg)"
             >{{ createdCred.join_code }}</pre>
             <div class="flex justify-end">
@@ -1060,7 +1061,7 @@ onMounted(loadAll)
               方式二（推荐 256MB NAT 小鸡）：安装极简无前端 Agent（~10MB 内存，0 端口暴露）
             </div>
             <pre
-              class="p-2.5 rounded-lg font-mono text-[11px] overflow-x-auto select-all m-0"
+              class="p-2.5 rounded-lg font-mono text-[0.8125rem] overflow-x-auto select-all m-0"
               style="background: var(--zm-term-bg); color: var(--zm-term-fg)"
             >{{ createdCred.cmd }}</pre>
             <p>执行安装命令后，在终端提示时粘贴节点令牌（输入不回显）。</p>
@@ -1130,7 +1131,7 @@ onMounted(loadAll)
                 : '高级自定义镜像包模式（仅监控权限节点会强制拦截非官方来源）：'
             }}
           </span>
-          <button class="zm-btn !py-1 !px-2.5 text-[11px] shrink-0" :disabled="fetchingAgentManifest" @click="fillLatestAgentManifest">
+          <button class="zm-btn !py-1 !px-2.5 text-[0.8125rem] shrink-0" :disabled="fetchingAgentManifest" @click="fillLatestAgentManifest">
             {{ fetchingAgentManifest ? '拉取中...' : '检测最新版' }}
           </button>
         </div>

@@ -337,7 +337,7 @@ onMounted(loadOverview)
           <span class="font-semibold text-sm">原生 MongoDB 文档数据库管理</span>
           <span
             v-if="overview"
-            class="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+            class="rounded-full px-2 py-0.5 text-[0.75rem] font-semibold"
             :style="
               overview.running
                 ? { background: 'var(--zm-accent-soft)', color: 'var(--zm-accent)' }
@@ -351,7 +351,7 @@ onMounted(loadOverview)
           </span>
           <span
             v-if="overview"
-            class="rounded px-1.5 py-0.5 text-[10px]"
+            class="rounded px-1.5 py-0.5 text-[0.75rem]"
             :style="
               overview.auth_enabled
                 ? { background: 'var(--zm-accent-soft)', color: 'var(--zm-accent)' }
@@ -361,7 +361,7 @@ onMounted(loadOverview)
             {{ overview.auth_enabled ? '已开鉴权' : '免鉴权模式' }}
           </span>
         </div>
-        <div v-if="overview?.version" class="text-[11px] font-mono opacity-70 truncate max-w-2xl">
+        <div v-if="overview?.version" class="text-[0.8125rem] font-mono opacity-70 truncate max-w-2xl">
           {{ overview.version }}
           <span v-if="overview.config_path"> · {{ overview.config_path }}</span>
         </div>
@@ -400,7 +400,7 @@ onMounted(loadOverview)
       <div>{{ notice }}</div>
       <div
         v-if="lastUri"
-        class="mt-2 flex items-center gap-2 rounded-lg p-2 font-mono text-[11px]"
+        class="mt-2 flex items-center gap-2 rounded-lg p-2 font-mono text-[0.8125rem]"
         style="background: var(--zm-surface-elevated); color: var(--zm-text)"
       >
         <span class="truncate flex-1">{{ lastUri }}</span>
@@ -424,7 +424,7 @@ onMounted(loadOverview)
           <ShieldCheck class="h-4 w-4" style="color: var(--zm-accent)" />
           管理员连接凭据（开启鉴权后用于本机管理）
         </div>
-        <span class="text-[11px] opacity-70">
+        <span class="text-[0.8125rem] opacity-70">
           {{
             overview.auth_configured
               ? `已配置：${overview.auth_username}@${overview.auth_source}`
@@ -569,7 +569,7 @@ onMounted(loadOverview)
               <span
                 v-for="role in u.roles"
                 :key="role"
-                class="rounded px-1.5 py-0.5 text-[10px]"
+                class="rounded px-1.5 py-0.5 text-[0.75rem]"
                 style="background: var(--zm-accent-soft); color: var(--zm-accent)"
               >
                 {{ role }}
@@ -671,7 +671,7 @@ onMounted(loadOverview)
         >
           <div class="min-w-0">
             <div class="font-mono truncate">{{ b.filename }}</div>
-            <div class="text-[10px] opacity-60">{{ formatBytes(b.size_bytes) }} · {{ formatTimestamp(b.created_at) }}</div>
+            <div class="text-[0.75rem] opacity-60">{{ formatBytes(b.size_bytes) }} · {{ formatTimestamp(b.created_at) }}</div>
           </div>
           <div class="flex gap-1.5 shrink-0">
             <button class="zm-btn !py-0.5 !px-2" @click="downloadBackup(b.filename)">

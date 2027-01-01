@@ -5,7 +5,7 @@ import { Bell, Download, Globe, KeyRound, Lock, Palette, Power, RotateCw, Scroll
 import { apiRequest, formatTimestamp } from '@/api/client'
 import { useAuthStore } from '@/stores/auth'
 import { useNodeStore } from '@/stores/node'
-import { ACCENT_PRESETS, THEME_PRESETS, useThemeStore } from '@/stores/theme'
+import { ACCENT_PRESETS, FONT_SIZE_PRESETS, THEME_PRESETS, useThemeStore } from '@/stores/theme'
 
 interface AuditLogItem {
   id: number
@@ -512,7 +512,7 @@ onMounted(() => {
     <div
       v-if="nodeStore.isRemote"
       class="zm-card p-3 text-xs"
-      style="border-color: rgba(245, 158, 11, 0.5); color: #fbbf24"
+      style="border-color: rgba(245, 158, 11, 0.45); color: var(--zm-warning)"
     >
       提示：当前处于远程节点视图。安全入口、修改密码、2FA 与「面板原生 HTTPS」始终只作用于当前登录的主控面板；下方的「GitHub 代理加速」「告警通知」「操作审计日志」将直接作用于所选远程节点。
     </div>
@@ -542,10 +542,13 @@ onMounted(() => {
           @click="theme.setTheme(t.id)"
         >
           <div
-            class="h-11 w-14 shrink-0 rounded-lg overflow-hidden border border-white/15 flex"
-            :style="{ background: t.previewBg }"
+            class="h-11 w-14 shrink-0 rounded-lg overflow-hidden border flex"
+            :style="{ background: t.previewBg, borderColor: 'rgba(128,128,128,0.28)' }"
           >
-            <div class="w-4 h-full" :style="{ background: t.previewSidebar }" />
+            <div
+              class="w-4 h-full"
+              :style="{ background: t.previewSidebar, borderRight: '1px solid rgba(128,128,128,0.24)' }"
+            />
             <div class="flex-1 p-1.5 flex flex-col gap-1">
               <div class="h-2 rounded-sm" :style="{ background: t.previewSurface }" />
               <div class="flex-1 rounded-sm" :style="{ background: t.previewSurface }" />
@@ -553,11 +556,32 @@ onMounted(() => {
           </div>
           <div class="min-w-0">
             <div class="text-xs font-semibold">{{ t.name }}</div>
-            <div class="text-[11px] truncate mt-0.5" style="color: var(--zm-text-muted)">
+            <div class="text-[0.8125rem] truncate mt-0.5" style="color: var(--zm-text-muted)">
               {{ t.desc }}
             </div>
           </div>
         </button>
+      </div>
+
+      <div class="pt-1">
+        <div class="text-xs font-medium mb-2" style="color: var(--zm-text-muted)">字体大小</div>
+        <div class="flex flex-wrap gap-2.5">
+          <button
+            v-for="f in FONT_SIZE_PRESETS"
+            :key="f.id"
+            type="button"
+            class="flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs border cursor-pointer transition"
+            :style="{
+              borderColor: theme.fontSizeId === f.id ? 'var(--zm-accent)' : 'var(--zm-border)',
+              background: theme.fontSizeId === f.id ? 'var(--zm-accent-soft)' : 'var(--zm-surface-elevated)',
+              color: theme.fontSizeId === f.id ? 'var(--zm-accent)' : 'var(--zm-text)',
+            }"
+            @click="theme.setFontSize(f.id)"
+          >
+            <span class="font-semibold">{{ f.name }}</span>
+            <span class="opacity-75">{{ f.desc }}</span>
+          </button>
+        </div>
       </div>
 
       <div class="pt-1">
@@ -642,7 +666,7 @@ onMounted(() => {
         <div class="font-mono text-sm font-bold tracking-wider select-all" style="color: var(--zm-accent)">
           {{ totpSetupData.secret }}
         </div>
-        <div class="text-[11px] font-mono break-all opacity-70">
+        <div class="text-[0.8125rem] font-mono break-all opacity-70">
           {{ totpSetupData.otpauth_url }}
         </div>
         <div class="flex items-center gap-2 pt-1">
@@ -660,12 +684,12 @@ onMounted(() => {
     <div class="zm-card p-5 space-y-4 text-xs">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2 font-semibold text-sm">
-          <ShieldCheck v-if="tlsStatus?.active" class="h-4 w-4 text-emerald-400" />
-          <ShieldAlert v-else class="h-4 w-4 text-amber-400" />
+          <ShieldCheck v-if="tlsStatus?.active" class="h-4 w-4" style="color: var(--zm-badge-ok-fg)" />
+          <ShieldAlert v-else class="h-4 w-4" style="color: var(--zm-warning)" />
           面板原生 HTTPS（TLS 加密访问 · 不依赖 Nginx）
         </div>
         <span
-          class="rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
+          class="rounded-full px-2.5 py-0.5 text-[0.8125rem] font-semibold"
           :style="
             tlsStatus?.active
               ? { background: 'rgba(16, 185, 129, 0.16)', color: '#10b981' }
@@ -687,14 +711,14 @@ onMounted(() => {
       >
         <div class="flex flex-wrap items-center justify-between gap-2">
           <span class="font-semibold">当前生效证书：{{ tlsStatus.issuer || '-' }}</span>
-          <span class="font-mono text-[11px]" :class="tlsDaysLeft < 15 ? 'text-amber-400' : 'text-emerald-400'">
+          <span class="font-mono text-[0.8125rem]" :style="{ color: tlsDaysLeft < 15 ? 'var(--zm-warning)' : 'var(--zm-badge-ok-fg)' }">
             剩余 {{ tlsDaysLeft }} 天（到期 {{ formatTimestamp(tlsStatus.not_after) }}）
           </span>
         </div>
-        <div class="font-mono text-[11px] opacity-80 break-all">
+        <div class="font-mono text-[0.8125rem] opacity-80 break-all">
           涵盖域名 / IP：{{ tlsStatus.subject_names?.join(', ') || '-' }}
         </div>
-        <div v-if="tlsStatus.config.bind_domain" class="text-[11px] text-emerald-400">
+        <div v-if="tlsStatus.config.bind_domain" class="text-[0.8125rem]" style="color: var(--zm-badge-ok-fg)">
           已锁定访问域名：{{ tlsStatus.config.bind_domain }}（直接扫 IP 访问将返回伪装 404）
         </div>
       </div>
@@ -741,7 +765,7 @@ onMounted(() => {
         >
           <div class="flex flex-wrap items-center justify-between gap-2">
             <label class="font-medium">选择已签发的 SSL 证书（支持单域名与 *.domain 泛域名）：</label>
-            <button type="button" class="zm-btn !py-1 !px-2 text-[11px]" @click="router.push('/ssl')">
+            <button type="button" class="zm-btn !py-1 !px-2 text-[0.8125rem]" @click="router.push('/ssl')">
               前往 SSL 证书中心申请 →
             </button>
           </div>
@@ -751,10 +775,10 @@ onMounted(() => {
               {{ c.name }} [{{ c.domains.join(', ') }}] ({{ c.issuer }})
             </option>
           </select>
-          <div v-if="usableSslCerts.length === 0" class="text-[11px] text-amber-400">
+          <div v-if="usableSslCerts.length === 0" class="text-[0.8125rem]" style="color: var(--zm-warning)">
             当前暂无已签发落盘的域名证书：可先去「SSL 证书中心」用 DNS-01 申请一张泛域名证书（如 <code>*.example.com</code>），或先切换为「纯 IP 一键自签名」立即加密。
           </div>
-          <div v-else class="text-[11px] opacity-75">
+          <div v-else class="text-[0.8125rem] opacity-75">
             绑定后，SSL 证书中心 ACME 自动续期成功时会自动热刷新面板 TLS 证书，全程免重启；在用证书也受防误删保护。
           </div>
         </div>
@@ -773,7 +797,7 @@ onMounted(() => {
               placeholder="例如 203.0.113.10, 127.0.0.1"
             />
           </div>
-          <div class="text-[11px] opacity-75">
+          <div class="text-[0.8125rem] opacity-75">
             自签名证书使用完整 TLS 1.3 加密（密码、Cookie 与终端按键均不可被窃听），因非公共 CA 签发，浏览器首次打开时点击一次「高级 → 继续前往」即可。
           </div>
         </div>
@@ -789,7 +813,7 @@ onMounted(() => {
             <textarea
               v-model="tlsManualCertPem"
               rows="5"
-              class="zm-input font-mono text-[11px]"
+              class="zm-input font-mono text-[0.8125rem]"
               placeholder="-----BEGIN CERTIFICATE-----&#10;...（若已导入过，留空则沿用现有证书）"
             />
           </div>
@@ -798,7 +822,7 @@ onMounted(() => {
             <textarea
               v-model="tlsManualKeyPem"
               rows="5"
-              class="zm-input font-mono text-[11px]"
+              class="zm-input font-mono text-[0.8125rem]"
               placeholder="-----BEGIN PRIVATE KEY-----&#10;...（启用前自动严格校验与证书匹配）"
             />
           </div>
@@ -835,7 +859,7 @@ onMounted(() => {
       </div>
 
       <div class="flex flex-wrap items-center justify-between gap-3 pt-1">
-        <div class="text-[11px] opacity-70">
+        <div class="text-[0.8125rem] opacity-70">
           防自锁应急恢复：若因证书/域名误配无法访问，SSH 终端运行 <code>zmpanel ssl off</code> 即可一键恢复 HTTP。
         </div>
         <div class="flex items-center gap-2">
@@ -876,7 +900,7 @@ onMounted(() => {
           GitHub 下载加速与代理前缀（支持开源 gh-proxy 及自建代理站）
         </div>
         <span
-          class="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+          class="rounded-full px-2.5 py-0.5 text-[0.8125rem] font-medium"
           :style="
             proxyCfg.github_proxy_prefix
               ? { background: 'var(--zm-accent-soft)', color: 'var(--zm-accent)' }
@@ -898,7 +922,7 @@ onMounted(() => {
             v-for="p in PROXY_PRESETS"
             :key="p.label"
             type="button"
-            class="zm-btn !py-1 !px-2.5 text-[11px]"
+            class="zm-btn !py-1 !px-2.5 text-[0.8125rem]"
             :class="{ 'zm-btn-primary': proxyCfg.github_proxy_prefix.replace(/\/+$/, '') === p.value.replace(/\/+$/, '') }"
             :title="p.note"
             @click="proxyCfg.github_proxy_prefix = p.value; proxyTestRes = null"
@@ -930,7 +954,7 @@ onMounted(() => {
       </div>
 
       <div
-        class="rounded-lg px-3 py-2 font-mono text-[11px] break-all"
+        class="rounded-lg px-3 py-2 font-mono text-[0.8125rem] break-all"
         style="background: var(--zm-surface-elevated); border: 1px solid var(--zm-border)"
       >
         <span class="opacity-65">下载 URL 拼接预览：</span>{{ previewRewrittenUrl }}
@@ -962,7 +986,7 @@ onMounted(() => {
         "
       >
         <div class="font-semibold">{{ proxyTestRes.reachable ? '✓ ' : '✗ ' }}{{ proxyTestRes.message }}</div>
-        <div class="font-mono text-[11px] opacity-80 break-all">实测地址: {{ proxyTestRes.tested_url }}</div>
+        <div class="font-mono text-[0.8125rem] opacity-80 break-all">实测地址: {{ proxyTestRes.tested_url }}</div>
       </div>
     </div>
 
@@ -986,8 +1010,8 @@ onMounted(() => {
         <div v-if="updateManifest" class="rounded-lg p-3 space-y-2" style="background: var(--zm-surface-elevated); border: 1px solid var(--zm-border)">
           <div class="font-semibold">发现版本：v{{ updateManifest.version }}</div>
           <div class="opacity-80 whitespace-pre-wrap">{{ updateManifest.changelog }}</div>
-          <div class="font-mono text-[10px] opacity-75 break-all">下载源: {{ updateManifest.download_url }}</div>
-          <div class="font-mono text-[10px] opacity-65 break-all">SHA256: {{ updateManifest.sha256 }}</div>
+          <div class="font-mono text-[0.75rem] opacity-75 break-all">下载源: {{ updateManifest.download_url }}</div>
+          <div class="font-mono text-[0.75rem] opacity-65 break-all">SHA256: {{ updateManifest.sha256 }}</div>
           <button class="zm-btn zm-btn-primary text-xs" :disabled="updating" @click="applySelfUpdate">
             {{ updating ? '校验替换中...' : '立即安全升级' }}
           </button>

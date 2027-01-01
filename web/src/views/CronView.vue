@@ -214,30 +214,30 @@ onMounted(loadAll)
             <tr v-if="jobs.length === 0">
               <td colspan="6" class="py-10 text-center opacity-60">暂无计划任务，推荐添加一个每日定时备份任务</td>
             </tr>
-            <tr v-for="j in jobs" :key="j.id" class="border-b hover:bg-white/5" style="border-color: var(--zm-border)">
+            <tr v-for="j in jobs" :key="j.id" class="border-b zm-hover" style="border-color: var(--zm-border)">
               <td class="py-2.5 px-3">
                 <div class="font-semibold">{{ j.name }}</div>
-                <div class="font-mono text-[10px] opacity-65 max-w-xs truncate">{{ j.target || '全部网站/Docker/SSL/面板库' }}</div>
+                <div class="font-mono text-[0.75rem] opacity-65 max-w-xs truncate">{{ j.target || '全部网站/Docker/SSL/面板库' }}</div>
               </td>
               <td class="py-2.5 px-2">{{ KIND_LABELS[j.kind] || j.kind }}</td>
               <td class="py-2.5 px-2 font-mono">{{ j.schedule }}</td>
               <td class="py-2.5 px-2">
-                <span :class="j.enabled ? 'text-emerald-400' : 'opacity-50'">
+                <span :class="{ 'opacity-50': !j.enabled }" :style="j.enabled ? { color: 'var(--zm-badge-ok-fg)' } : {}">
                   {{ j.enabled ? '● 启用' : '○ 暂停' }}
                 </span>
               </td>
               <td class="py-2.5 px-2">
                 <div>{{ j.last_run_at ? formatTimestamp(j.last_run_at) : '尚未执行' }}</div>
-                <div v-if="j.last_status" class="text-[10px]" :class="j.last_status === '成功' ? 'text-emerald-400' : 'text-rose-400'">
+                <div v-if="j.last_status" class="text-[0.75rem]" :style="{ color: j.last_status === '成功' ? 'var(--zm-badge-ok-fg)' : 'var(--zm-danger)' }">
                   {{ j.last_status }}
                 </div>
               </td>
               <td class="py-2.5 px-3 text-right space-x-1 whitespace-nowrap">
-                <button class="zm-btn zm-btn-primary !py-1 !px-2 text-[11px]" :disabled="busyId === j.id" @click="runNow(j)">
+                <button class="zm-btn zm-btn-primary !py-1 !px-2 text-[0.8125rem]" :disabled="busyId === j.id" @click="runNow(j)">
                   <Play class="h-3 w-3" /> {{ busyId === j.id ? '执行中' : '立即执行' }}
                 </button>
-                <button class="zm-btn !py-1 !px-2 text-[11px]" @click="openEdit(j)">编辑</button>
-                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[11px]" @click="deleteJob(j)">
+                <button class="zm-btn !py-1 !px-2 text-[0.8125rem]" @click="openEdit(j)">编辑</button>
+                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[0.8125rem]" @click="deleteJob(j)">
                   <Trash2 class="h-3 w-3" />
                 </button>
               </td>
@@ -262,7 +262,7 @@ onMounted(loadAll)
             <div class="flex items-center gap-2">
               <span class="font-semibold">{{ r.job_name }}</span>
               <span
-                class="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                class="rounded px-1.5 py-0.5 text-[0.75rem] font-semibold"
                 :style="
                   r.success
                     ? { background: 'rgba(16,185,129,0.14)', color: '#10b981' }
@@ -272,12 +272,12 @@ onMounted(loadAll)
                 {{ r.success ? '成功' : '失败' }}
               </span>
             </div>
-            <span class="text-[11px] opacity-65">
+            <span class="text-[0.8125rem] opacity-65">
               {{ formatTimestamp(r.started_at) }} · 耗时 {{ r.duration_ms }}ms
             </span>
           </div>
           <pre
-            class="p-2 rounded text-[11px] font-mono overflow-auto max-h-32 m-0"
+            class="p-2 rounded text-[0.8125rem] font-mono overflow-auto max-h-32 m-0"
             style="background: var(--zm-term-bg); color: var(--zm-term-fg)"
           >{{ r.output }}</pre>
         </div>
@@ -319,7 +319,7 @@ onMounted(loadAll)
               v-for="p in SCHEDULE_PRESETS"
               :key="p.expr"
               type="button"
-              class="zm-btn !py-0.5 !px-2 text-[11px]"
+              class="zm-btn !py-0.5 !px-2 text-[0.8125rem]"
               @click="form.schedule = p.expr"
             >
               {{ p.label }}

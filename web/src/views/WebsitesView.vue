@@ -499,7 +499,7 @@ onBeforeUnmount(() => {
             <tr
               v-for="s in filteredSites"
               :key="s.id"
-              class="border-b hover:bg-white/5"
+              class="border-b zm-hover"
               style="border-color: var(--zm-border)"
             >
               <td class="py-2.5 px-3">
@@ -507,30 +507,31 @@ onBeforeUnmount(() => {
                   <span>{{ s.name }}</span>
                   <span
                     v-if="s.client_max_body_mb"
-                    class="rounded px-1.5 py-0.2 text-[10px] font-mono opacity-80"
+                    class="rounded px-1.5 py-0.2 text-[0.75rem] font-mono opacity-80"
                     style="background: var(--zm-surface-elevated); border: 1px solid var(--zm-border)"
                   >
                     上传≤{{ s.client_max_body_mb }}M
                   </span>
                   <span
                     v-if="s.custom_nginx && s.custom_nginx.trim()"
-                    class="rounded px-1.5 py-0.2 text-[10px]"
+                    class="rounded px-1.5 py-0.2 text-[0.75rem]"
                     style="background: rgba(245, 158, 11, 0.14); color: var(--zm-warning)"
                   >
                     自定义Nginx
                   </span>
                 </div>
-                <div class="font-mono text-[11px] opacity-75">{{ s.domains.join(', ') }}</div>
+                <div class="font-mono text-[0.8125rem] opacity-75">{{ s.domains.join(', ') }}</div>
               </td>
               <td class="py-2.5 px-2">
-                <span class="rounded px-2 py-0.5 text-[11px] font-medium" style="background: var(--zm-accent-soft); color: var(--zm-accent)">
+                <span class="rounded px-2 py-0.5 text-[0.8125rem] font-medium" style="background: var(--zm-accent-soft); color: var(--zm-accent)">
                   {{ KIND_LABELS[s.kind] }}
                 </span>
               </td>
               <td class="py-2.5 px-2">
                 <span
                   v-if="s.runtime_status === 'running'"
-                  class="inline-flex items-center gap-1 text-emerald-400 font-medium"
+                  class="inline-flex items-center gap-1 font-medium"
+                  style="color: var(--zm-badge-ok-fg)"
                 >
                   ● 运行中 (PID {{ s.pid }})
                 </span>
@@ -540,14 +541,14 @@ onBeforeUnmount(() => {
                 >
                   ● Nginx 托管
                 </span>
-                <span v-else class="text-amber-400">○ 已停止</span>
+                <span v-else style="color: var(--zm-warning)">○ 已停止</span>
               </td>
               <td class="py-2.5 px-2 max-w-xs truncate font-mono opacity-80" :title="s.root_dir">
                 <div>{{ s.root_dir }}</div>
-                <div v-if="s.kind === 'proxy'" class="text-[11px]" style="color: var(--zm-info)">
+                <div v-if="s.kind === 'proxy'" class="text-[0.8125rem]" style="color: var(--zm-info)">
                   → {{ s.proxy_target }}
                 </div>
-                <div v-else-if="s.kind !== 'static'" class="text-[11px] opacity-70">
+                <div v-else-if="s.kind !== 'static'" class="text-[0.8125rem] opacity-70">
                   端口 :{{ s.listen_port }}
                 </div>
               </td>
@@ -555,8 +556,8 @@ onBeforeUnmount(() => {
                 <span v-if="s.ssl_issuing" class="inline-flex items-center gap-1" style="color: var(--zm-accent)">
                   <RefreshCw class="h-3 w-3 animate-spin" /> 证书签发中
                 </span>
-                <span v-else-if="s.ssl_cert_id" class="text-emerald-400">
-                  已绑定 SSL<span v-if="s.force_https" class="opacity-70"> · 强制 HTTPS</span>
+                <span v-else-if="s.ssl_cert_id" class="font-medium" style="color: var(--zm-badge-ok-fg)">
+                  已绑定 SSL<span v-if="s.force_https" class="opacity-80"> · 强制 HTTPS</span>
                 </span>
                 <span v-else class="opacity-50">仅 HTTP</span>
               </td>
@@ -564,39 +565,39 @@ onBeforeUnmount(() => {
                 <template v-if="s.kind === 'rust' || s.kind === 'go' || s.kind === 'python'">
                   <button
                     v-if="s.runtime_status !== 'running'"
-                    class="zm-btn !py-1 !px-2 text-[11px]"
+                    class="zm-btn !py-1 !px-2 text-[0.8125rem]"
                     title="启动进程"
                     @click="runAction(s, 'start')"
                   >
-                    <Play class="h-3 w-3 text-emerald-400" />
+                    <Play class="h-3.5 w-3.5" style="color: var(--zm-badge-ok-fg)" />
                   </button>
                   <button
                     v-else
-                    class="zm-btn !py-1 !px-2 text-[11px]"
+                    class="zm-btn !py-1 !px-2 text-[0.8125rem]"
                     title="停止进程"
                     @click="runAction(s, 'stop')"
                   >
                     <Square class="h-3 w-3 text-rose-400" />
                   </button>
-                  <button class="zm-btn !py-1 !px-2 text-[11px]" title="重启" @click="runAction(s, 'restart')">
+                  <button class="zm-btn !py-1 !px-2 text-[0.8125rem]" title="重启" @click="runAction(s, 'restart')">
                     <RotateCw class="h-3 w-3" />
                   </button>
                 </template>
-                <button class="zm-btn !py-1 !px-2 text-[11px]" title="运行与 Nginx 访问/错误日志" @click="openLogs(s)">
+                <button class="zm-btn !py-1 !px-2 text-[0.8125rem]" title="运行与 Nginx 访问/错误日志" @click="openLogs(s)">
                   <ScrollText class="h-3 w-3" />
                 </button>
-                <button class="zm-btn !py-1 !px-2 text-[11px]" title="Nginx 配置" @click="openNginxEditor(s)">
+                <button class="zm-btn !py-1 !px-2 text-[0.8125rem]" title="Nginx 配置" @click="openNginxEditor(s)">
                   <FileCode2 class="h-3 w-3" /> 配置
                 </button>
                 <button
-                  class="zm-btn !py-1 !px-2 text-[11px]"
+                  class="zm-btn !py-1 !px-2 text-[0.8125rem]"
                   title="打开目录终端"
                   @click="router.push({ path: '/terminal', query: { cwd: s.root_dir } })"
                 >
                   <Terminal class="h-3 w-3" />
                 </button>
-                <button class="zm-btn !py-1 !px-2 text-[11px]" @click="openEdit(s)">设置</button>
-                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[11px]" @click="deleteSite(s)">
+                <button class="zm-btn !py-1 !px-2 text-[0.8125rem]" @click="openEdit(s)">设置</button>
+                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[0.8125rem]" @click="deleteSite(s)">
                   <Trash2 class="h-3 w-3" />
                 </button>
               </td>

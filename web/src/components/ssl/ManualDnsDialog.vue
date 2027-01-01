@@ -118,8 +118,8 @@ onMounted(() => {
           <div class="flex items-center justify-between gap-2">
             <span class="font-medium">{{ r.domain }}</span>
             <span v-if="checks[r.fqdn + r.value]" class="flex items-center gap-1">
-              <CheckCircle2 v-if="checks[r.fqdn + r.value].visible" class="h-3.5 w-3.5 text-emerald-400" />
-              <XCircle v-else class="h-3.5 w-3.5 text-amber-400" />
+              <CheckCircle2 v-if="checks[r.fqdn + r.value].visible" class="h-3.5 w-3.5" style="color: var(--zm-badge-ok-fg)" />
+              <XCircle v-else class="h-3.5 w-3.5" style="color: var(--zm-warning)" />
               <span class="opacity-75">{{ checks[r.fqdn + r.value].detail }}</span>
             </span>
           </div>

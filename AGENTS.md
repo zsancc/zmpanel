@@ -94,7 +94,8 @@ $env:NO_PROXY="*"
 - 2026-12-20 已按授权清理历史文档并移除旧发布及标签，当前仅保留 v0.2.3，文件树不变。后续改写历史需另获授权。推送时明确指定新版本标签，避免从旧克隆批量推回历史标签。旧链接和平台缓存的处理进度仅记在本地 docs/worklog.md。
 - v0.2.4（已发布并上线核验）：`firewall.rs` 在严格模式及接管 UFW 时保留受保护端口（如 SSH）已有的源 IP/CIDR 白名单，不再无条件追加全网放行（删空时自动保底防自锁）；安全中心新增通用端口/转发原生 `nftables` 动态限速防爆破（`PortRateRule`，白名单 IP 自动豁免，触发事件记为 `rate_limit`）。
 - v0.2.5（已发布并上线核验）：`operations.rs` 升级为宝塔式「后台任务与实时日志」中心（`GET /operations` 与 `/detail`、双管道流式 stdout/stderr、192 KB 环形缓冲、顶栏常驻「任务」按钮与 `TaskDrawer.vue`）；`store.rs` 补齐 Debian/Ubuntu `/usr/lib/postgresql/*/bin/postgres` 多版本探测与 `systemctl`/`rc-service` 真实运行状态探测，前端明确区分「已装原生」与「Docker 模板」；`websites.rs` 在挂载桥接前自动去重 `http_security.conf` 中与后装 `/etc/nginx/nginx.conf` 冲突的顶层指令（如 `gzip on;`）。
-- v0.2.6：新增软件商店原生数据库管理——抽取公共模块 `db_common.rs` 与 `web/src/utils/dbAdmin.ts`，补齐 PostgreSQL（`pg_admin.rs` / `routes/pg.rs` / `PgManager.vue`：peer 认证、stdin SQL、建库/角色/授权/调优/`pg_dump` 备份）、Redis（`redis_admin.rs` / `routes/redis.rs` / `RedisManager.vue`：纯 Rust 本机 RESP2 TCP 直连零密码泄露、`SCAN` 键浏览/增删/清空、原子更新 `redis.conf`、`BGSAVE`/RDB 备份）、MongoDB（`mongo_admin.rs` / `routes/mongo.rs` / `MongoManager.vue`：`0600` 凭据与临时 JS/YAML 脚本、缩进感知 `mongod.conf` 更新、建库/用户/`mongodump` 归档备份），并在 `StoreView.vue` 为三者提供「原生管理 / Docker Compose 模板」切换。
+- v0.2.6（已发布并上线核验）：新增软件商店原生数据库管理——抽取公共模块 `db_common.rs` 与 `web/src/utils/dbAdmin.ts`，补齐 PostgreSQL（`pg_admin.rs` / `routes/pg.rs` / `PgManager.vue`：peer 认证、stdin SQL、建库/角色/授权/调优/`pg_dump` 备份）、Redis（`redis_admin.rs` / `routes/redis.rs` / `RedisManager.vue`：纯 Rust 本机 RESP2 TCP 直连零密码泄露、`SCAN` 键浏览/增删/清空、原子更新 `redis.conf`、`BGSAVE`/RDB 备份）、MongoDB（`mongo_admin.rs` / `routes/mongo.rs` / `MongoManager.vue`：`0600` 凭据与临时 JS/YAML 脚本、缩进感知 `mongod.conf` 更新、建库/用户/`mongodump` 归档备份），并在 `StoreView.vue` 为三者提供「原生管理 / Docker Compose 模板」切换。
+- v0.2.7：界面字号与主题系统重塑——`style.css` 统一抬升 Tailwind v4 `@theme` 字号阶梯（`text-xs` 13px / `text-sm` 15px），全站移除硬编码 `text-[9px]`/`[10px]`/`[11px]` 改为 `rem` 并新增三档字号切换（`theme.ts`：`compact` 15px / `comfortable` 16px 默认 / `large` 17.5px）；重写 6 套主题配色使浅色/暖纸侧边栏与右侧完全统一协调、暗色系层次柔和，补齐 `color-scheme` 与语义化悬停/徽章变量并清理全站 `hover:bg-white/*`、`text-amber-300/400`、`text-emerald-400` 等硬编码深色类；侧栏激活态改为柔和底色加左边缘 3px 指示条。
 
 ## 7. 踩过的坑与注意事项
 - 本地 Windows 走 Vite 的 emptyOutDir 时，Node 的递归删除可能返回成功但留下旧文件。web/vite.config.ts 在写入后核对本次清单，仅清理默认输出目录内残留的带哈希 JS/CSS，其他陌生文件会阻止构建。发布前先构建前端，再构建 Rust，防止 rust-embed 把旧页面一起打包。
@@ -102,3 +103,4 @@ $env:NO_PROXY="*"
 - Windows 沙箱下 `wsl` 会返回 `Wsl/E_ACCESSDENIED`；Rust 工具链位于 `D:\Rust\rustup` 与 `D:\Rust\cargo\bin`（只读），`CARGO_HOME` 必须指向可写目录 `E:\multi-cli-data\home\cargo`；Cargo 拉取 crates.io 需设 `NO_PROXY="*"` 绕过失效的本地 `127.0.0.1` 代理；前端构建可用 `npm --prefix web run build`。
 - `web/.npmrc` 配置了 `node-linker=hoisted`，避免 Windows 沙箱下 pnpm 符号链接导致 Vite 找不到嵌套依赖（如 `picomatch`）。
 - 前端路由使用 `createWebHashHistory()`，与后端动态修改安全入口完全兼容，无需重启服务。
+- 服务器安装布局中 `/usr/local/bin/zmpanel` 是 CLI 管理脚本（`zmpanel-cli.sh`），systemd 实际运行的守护进程二进制是 `/opt/zmpanel/bin/zmpaneld`；手动升级前务必先查 `systemctl cat zmpanel` 的 `ExecStart`。

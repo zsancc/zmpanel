@@ -343,7 +343,7 @@ onMounted(loadOverview)
           <span class="font-semibold text-sm">原生 PostgreSQL 数据库管理</span>
           <span
             v-if="overview"
-            class="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+            class="rounded-full px-2 py-0.5 text-[0.75rem] font-semibold"
             :style="
               overview.running
                 ? { background: 'var(--zm-accent-soft)', color: 'var(--zm-accent)' }
@@ -356,7 +356,7 @@ onMounted(loadOverview)
             {{ overview.listen_addresses || 'localhost' }}:{{ overview.port }}
           </span>
         </div>
-        <div v-if="overview?.version" class="text-[11px] font-mono opacity-70 truncate max-w-2xl">
+        <div v-if="overview?.version" class="text-[0.8125rem] font-mono opacity-70 truncate max-w-2xl">
           {{ overview.version }}
         </div>
       </div>
@@ -393,7 +393,7 @@ onMounted(loadOverview)
       <div class="flex items-start justify-between gap-2">
         <span>{{ notice }}</span>
       </div>
-      <div v-if="lastDsn" class="mt-2 flex items-center gap-2 rounded-lg p-2 font-mono text-[11px]" style="background: var(--zm-surface-elevated); color: var(--zm-text)">
+      <div v-if="lastDsn" class="mt-2 flex items-center gap-2 rounded-lg p-2 font-mono text-[0.8125rem]" style="background: var(--zm-surface-elevated); color: var(--zm-text)">
         <span class="truncate flex-1">{{ lastDsn }}</span>
         <button type="button" class="zm-btn !py-0.5 !px-2 shrink-0" @click="copyText(lastDsn)">
           <Copy class="h-3 w-3" /> 复制连接串
@@ -513,10 +513,10 @@ onMounted(loadOverview)
             >
               <div class="flex items-center gap-2">
                 <span class="font-mono font-semibold">{{ r.name }}</span>
-                <span v-if="r.is_superuser" class="rounded px-1.5 py-0.5 text-[10px]" style="background: var(--zm-accent-soft); color: var(--zm-accent)">
+                <span v-if="r.is_superuser" class="rounded px-1.5 py-0.5 text-[0.75rem]" style="background: var(--zm-accent-soft); color: var(--zm-accent)">
                   超级用户
                 </span>
-                <span v-if="!r.can_login" class="rounded px-1.5 py-0.5 text-[10px] opacity-65">禁登录</span>
+                <span v-if="!r.can_login" class="rounded px-1.5 py-0.5 text-[0.75rem] opacity-65">禁登录</span>
               </div>
               <div class="flex gap-1.5">
                 <button class="zm-btn !py-0.5 !px-2" :disabled="busy" @click="resetPassword(r.name)">
@@ -606,7 +606,7 @@ onMounted(loadOverview)
             >
               <div class="min-w-0">
                 <div class="font-mono truncate">{{ b.filename }}</div>
-                <div class="text-[10px] opacity-60">{{ formatBytes(b.size_bytes) }} · {{ formatTimestamp(b.created_at) }}</div>
+                <div class="text-[0.75rem] opacity-60">{{ formatBytes(b.size_bytes) }} · {{ formatTimestamp(b.created_at) }}</div>
               </div>
               <div class="flex gap-1.5 shrink-0">
                 <button class="zm-btn !py-0.5 !px-2" @click="downloadBackup(b.filename)">

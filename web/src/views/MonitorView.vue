@@ -279,7 +279,7 @@ onBeforeUnmount(() => {
             <tr
               v-for="p in processes"
               :key="p.pid"
-              class="border-b hover:bg-white/5"
+              class="border-b zm-hover"
               style="border-color: var(--zm-border)"
             >
               <td class="py-2 px-2 font-mono">{{ p.pid }}</td>
@@ -291,7 +291,7 @@ onBeforeUnmount(() => {
                 {{ p.cmd || '-' }}
               </td>
               <td class="py-2 px-2 text-right">
-                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[11px]" @click="killByPid(p.pid, p.name)">
+                <button class="zm-btn zm-btn-danger !py-1 !px-2 text-[0.8125rem]" @click="killByPid(p.pid, p.name)">
                   <Skull class="h-3 w-3" /> 结束
                 </button>
               </td>
@@ -320,7 +320,7 @@ onBeforeUnmount(() => {
             <tr
               v-for="(item, idx) in ports"
               :key="`${item.protocol}-${item.local_addr}-${item.port}-${idx}`"
-              class="border-b hover:bg-white/5"
+              class="border-b zm-hover"
               style="border-color: var(--zm-border)"
             >
               <td class="py-2 px-2 font-mono font-semibold" style="color: var(--zm-accent)">
@@ -328,7 +328,7 @@ onBeforeUnmount(() => {
               </td>
               <td class="py-2 px-2 uppercase font-mono">{{ item.protocol }}</td>
               <td class="py-2 px-2 font-mono">
-                <span :class="{ 'text-amber-400': item.local_addr === '0.0.0.0' || item.local_addr === '::' }">
+                <span :style="item.local_addr === '0.0.0.0' || item.local_addr === '::' ? { color: 'var(--zm-warning)' } : {}">
                   {{ item.local_addr }}
                 </span>
               </td>
@@ -337,7 +337,7 @@ onBeforeUnmount(() => {
               <td class="py-2 px-2 text-right">
                 <button
                   v-if="item.pid"
-                  class="zm-btn zm-btn-danger !py-1 !px-2 text-[11px]"
+                  class="zm-btn zm-btn-danger !py-1 !px-2 text-[0.8125rem]"
                   @click="killByPid(item.pid, item.process_name)"
                 >
                   <Skull class="h-3 w-3" /> 结束进程

@@ -325,7 +325,7 @@ onMounted(loadOverview)
           <span class="font-semibold text-sm">原生 Redis 缓存管理</span>
           <span
             v-if="overview"
-            class="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+            class="rounded-full px-2 py-0.5 text-[0.75rem] font-semibold"
             :style="
               overview.running
                 ? { background: 'var(--zm-accent-soft)', color: 'var(--zm-accent)' }
@@ -339,7 +339,7 @@ onMounted(loadOverview)
           </span>
           <span
             v-if="overview"
-            class="rounded px-1.5 py-0.5 text-[10px]"
+            class="rounded px-1.5 py-0.5 text-[0.75rem]"
             :style="
               overview.has_password
                 ? { background: 'var(--zm-accent-soft)', color: 'var(--zm-accent)' }
@@ -349,7 +349,7 @@ onMounted(loadOverview)
             {{ overview.has_password ? '已设密码' : '无密码' }}
           </span>
         </div>
-        <div v-if="overview?.version" class="text-[11px] font-mono opacity-70 truncate max-w-2xl">
+        <div v-if="overview?.version" class="text-[0.8125rem] font-mono opacity-70 truncate max-w-2xl">
           {{ overview.version }}
           <span v-if="overview.config_path"> · {{ overview.config_path }}</span>
         </div>
@@ -414,24 +414,24 @@ onMounted(loadOverview)
     <!-- Stats cards -->
     <div v-if="overview?.can_manage" class="grid grid-cols-2 lg:grid-cols-4 gap-3">
       <div class="zm-card p-3.5">
-        <div class="opacity-65 text-[11px]">内存占用 / 上限</div>
+        <div class="opacity-65 text-[0.8125rem]">内存占用 / 上限</div>
         <div class="text-sm font-semibold font-mono mt-1">
           {{ overview.used_memory_human || '—' }} / {{ overview.maxmemory_human }}
         </div>
       </div>
       <div class="zm-card p-3.5">
-        <div class="opacity-65 text-[11px]">活跃客户端连接</div>
+        <div class="opacity-65 text-[0.8125rem]">活跃客户端连接</div>
         <div class="text-sm font-semibold font-mono mt-1">{{ overview.connected_clients }}</div>
       </div>
       <div class="zm-card p-3.5">
-        <div class="opacity-65 text-[11px]">运行时长</div>
+        <div class="opacity-65 text-[0.8125rem]">运行时长</div>
         <div class="text-sm font-semibold font-mono mt-1">{{ formatUptime(overview.uptime_seconds) }}</div>
       </div>
       <div class="zm-card p-3.5">
-        <div class="opacity-65 text-[11px]">有数据逻辑库</div>
+        <div class="opacity-65 text-[0.8125rem]">有数据逻辑库</div>
         <div class="text-sm font-semibold font-mono mt-1">
           {{ overview.keyspace.length }} 个
-          <span v-if="overview.keyspace.length" class="text-[11px] font-normal opacity-75">
+          <span v-if="overview.keyspace.length" class="text-[0.8125rem] font-normal opacity-75">
             ({{ overview.keyspace.map((k) => `db${k.db}:${k.keys}`).join(', ') }})
           </span>
         </div>
@@ -512,17 +512,17 @@ onMounted(loadOverview)
         <div class="rounded-lg border p-3 flex flex-col gap-2" style="border-color: var(--zm-border); background: var(--zm-surface-elevated)">
           <div class="font-medium flex items-center justify-between">
             <span>键内容预览</span>
-            <span v-if="activeKey" class="font-mono text-[11px] opacity-70">
+            <span v-if="activeKey" class="font-mono text-[0.8125rem] opacity-70">
               {{ activeKey.key_type }} · TTL {{ activeKey.ttl === -1 ? '永久' : `${activeKey.ttl}s` }}
             </span>
           </div>
           <template v-if="activeKey">
-            <div class="font-mono text-[11px] break-all font-semibold">{{ activeKey.key }}</div>
+            <div class="font-mono text-[0.8125rem] break-all font-semibold">{{ activeKey.key }}</div>
             <pre
-              class="flex-1 overflow-auto max-h-60 rounded p-2.5 font-mono text-[11px] m-0 whitespace-pre-wrap break-all"
+              class="flex-1 overflow-auto max-h-60 rounded p-2.5 font-mono text-[0.8125rem] m-0 whitespace-pre-wrap break-all"
               style="background: var(--zm-term-bg); color: var(--zm-term-fg)"
             >{{ activeKey.value }}</pre>
-            <div v-if="activeKey.truncated" class="text-[11px]" style="color: var(--zm-warning)">
+            <div v-if="activeKey.truncated" class="text-[0.8125rem]" style="color: var(--zm-warning)">
               内容超过 64 KB，已安全截断展示。
             </div>
           </template>
@@ -619,7 +619,7 @@ onMounted(loadOverview)
 
       <div class="zm-card p-4 space-y-2.5">
         <div class="font-semibold text-sm">RDB 快照备份 ({{ overview.backups.length }})</div>
-        <div v-if="overview.rdb_path" class="text-[11px] font-mono opacity-65 truncate">
+        <div v-if="overview.rdb_path" class="text-[0.8125rem] font-mono opacity-65 truncate">
           当前 RDB 路径：{{ overview.rdb_path }}
         </div>
         <div v-if="overview.backups.length === 0" class="opacity-60">
@@ -633,7 +633,7 @@ onMounted(loadOverview)
         >
           <div class="min-w-0">
             <div class="font-mono truncate">{{ b.filename }}</div>
-            <div class="text-[10px] opacity-60">{{ formatBytes(b.size_bytes) }} · {{ formatTimestamp(b.created_at) }}</div>
+            <div class="text-[0.75rem] opacity-60">{{ formatBytes(b.size_bytes) }} · {{ formatTimestamp(b.created_at) }}</div>
           </div>
           <div class="flex gap-1.5 shrink-0">
             <button class="zm-btn !py-0.5 !px-2" @click="downloadBackup(b.filename)">

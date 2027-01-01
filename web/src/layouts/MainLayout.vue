@@ -39,7 +39,7 @@ import {
 import TaskDrawer from '@/components/TaskDrawer.vue'
 import { useAuthStore } from '@/stores/auth'
 import { type NodeSummary, useNodeStore } from '@/stores/node'
-import { ACCENT_PRESETS, THEME_PRESETS, useThemeStore } from '@/stores/theme'
+import { ACCENT_PRESETS, FONT_SIZE_PRESETS, THEME_PRESETS, useThemeStore } from '@/stores/theme'
 
 const route = useRoute()
 const router = useRouter()
@@ -229,55 +229,63 @@ onBeforeUnmount(() => {
         collapsed ? 'w-16' : 'w-60',
         mobileOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0',
       ]"
-      style="background: var(--zm-sidebar); color: var(--zm-sidebar-text); border-right: 1px solid rgba(255,255,255,0.06)"
+      style="background: var(--zm-sidebar); color: var(--zm-sidebar-text); border-right: 1px solid var(--zm-sidebar-border)"
     >
       <!-- Brand -->
-      <div class="flex h-14 items-center justify-between px-4 border-b border-white/10">
+      <div
+        class="flex h-15 items-center justify-between px-4"
+        style="border-bottom: 1px solid var(--zm-sidebar-border)"
+      >
         <div class="flex items-center gap-2.5 overflow-hidden">
           <div
-            class="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg font-bold text-white shadow"
+            class="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl font-bold text-white shadow-sm"
             style="background: var(--zm-accent)"
           >
-            <FileCode2 class="h-4 w-4" />
+            <FileCode2 class="h-[18px] w-[18px]" />
           </div>
           <div v-if="!collapsed" class="truncate">
-            <div class="text-sm font-semibold tracking-wide text-white">zmpanel</div>
-            <div class="text-[11px] opacity-60">v{{ auth.profile?.version || '0.1.0' }} · 无外联</div>
+            <div class="text-base font-bold tracking-tight" style="color: var(--zm-sidebar-title)">
+              zmpanel
+            </div>
+            <div class="text-[0.75rem]" style="color: var(--zm-sidebar-muted)">
+              v{{ auth.profile?.version || '0.1.0' }} · 无外联
+            </div>
           </div>
         </div>
-        <button class="lg:hidden p-1 opacity-70 hover:opacity-100" @click="mobileOpen = false">
+        <button
+          class="lg:hidden p-1.5 rounded-lg zm-hover cursor-pointer"
+          style="color: var(--zm-sidebar-muted)"
+          @click="mobileOpen = false"
+        >
           <X class="h-4 w-4" />
         </button>
       </div>
 
       <!-- Nav -->
-      <nav class="flex-1 overflow-y-auto px-2.5 py-3 space-y-4">
+      <nav class="flex-1 overflow-y-auto px-2.5 py-3.5 space-y-4">
         <div v-for="group in navGroups" :key="group.label">
           <div
             v-if="!collapsed"
-            class="px-2.5 mb-1.5 text-[11px] font-medium uppercase tracking-wider"
+            class="px-2.5 mb-1.5 text-[0.75rem] font-semibold tracking-wider"
             style="color: var(--zm-sidebar-muted)"
           >
             {{ group.label }}
           </div>
-          <div class="space-y-0.5">
+          <div class="space-y-1">
             <router-link
               v-for="item in group.items"
               :key="item.to"
               :to="item.to"
-              class="flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm transition-colors"
-              :style="
-                isActive(item.to)
-                  ? { background: 'var(--zm-accent)', color: '#ffffff' }
-                  : { color: 'var(--zm-sidebar-text)' }
-              "
+              class="zm-sidebar-item flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm"
+              :class="{ 'zm-sidebar-item-active': isActive(item.to) }"
               @click="mobileOpen = false"
             >
-              <component :is="item.icon" class="h-4 w-4 shrink-0" />
+              <component :is="item.icon" class="h-[18px] w-[18px] shrink-0" />
               <span v-if="!collapsed" class="flex-1 truncate">{{ item.label }}</span>
               <span
                 v-if="!collapsed && !item.ready"
-                class="rounded px-1.5 py-0.5 text-[10px] font-medium bg-white/10 opacity-75"
+                class="rounded px-1.5 py-0.5 text-[0.75rem] font-medium"
+                style="background: var(--zm-hover-strong); color: var(--zm-sidebar-muted)"
               >
                 {{ item.stage }}
               </span>
@@ -287,12 +295,12 @@ onBeforeUnmount(() => {
       </nav>
 
       <!-- Footer -->
-      <div class="border-t border-white/10 p-2.5">
+      <div class="p-2.5" style="border-top: 1px solid var(--zm-sidebar-border)">
         <button
-          class="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm opacity-80 hover:opacity-100 hover:bg-white/10 transition"
+          class="zm-sidebar-item flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm cursor-pointer"
           @click="handleLogout"
         >
-          <LogOut class="h-4 w-4 shrink-0" />
+          <LogOut class="h-[18px] w-[18px] shrink-0" />
           <span v-if="!collapsed">退出登录</span>
         </button>
       </div>
@@ -302,7 +310,7 @@ onBeforeUnmount(() => {
     <div class="flex flex-1 flex-col min-w-0 overflow-hidden">
       <!-- Topbar -->
       <header
-        class="flex h-14 shrink-0 items-center justify-between px-4 gap-3"
+        class="flex h-15 shrink-0 items-center justify-between px-4 gap-3"
         style="background: var(--zm-surface); border-bottom: 1px solid var(--zm-border)"
       >
         <div class="flex items-center gap-3 min-w-0">
@@ -335,14 +343,14 @@ onBeforeUnmount(() => {
               </span>
               <span
                 v-if="nodeStore.isRemote"
-                class="rounded px-1 py-0.5 text-[10px] font-semibold shrink-0"
+                class="rounded px-1 py-0.5 text-[0.75rem] font-semibold shrink-0"
                 style="background: var(--zm-accent); color: #fff"
               >
                 远程
               </span>
               <span
                 v-else-if="nodeStore.remoteNodes.length > 0"
-                class="rounded px-1.5 py-0.5 text-[10px] opacity-75 shrink-0"
+                class="rounded px-1.5 py-0.5 text-[0.75rem] opacity-75 shrink-0"
                 style="background: var(--zm-surface-elevated)"
               >
                 +{{ nodeStore.onlineRemoteCount }}/{{ nodeStore.remoteNodes.length }}
@@ -353,7 +361,7 @@ onBeforeUnmount(() => {
             <button
               v-if="nodeStore.isRemote"
               type="button"
-              class="zm-btn !py-1 !px-2 text-[11px] shrink-0"
+              class="zm-btn !py-1 !px-2 text-[0.8125rem] shrink-0"
               @click="chooseNode('local')"
             >
               回本机
@@ -364,7 +372,7 @@ onBeforeUnmount(() => {
               :href="currentNode.panel_url"
               target="_blank"
               rel="noopener noreferrer"
-              class="zm-btn !py-1 !px-2 text-[11px] shrink-0"
+              class="zm-btn !py-1 !px-2 text-[0.8125rem] shrink-0"
               title="在新标签页直连该节点独立面板（适合大文件直传）"
             >
               <ExternalLink class="h-3 w-3" /> 直连
@@ -428,12 +436,12 @@ onBeforeUnmount(() => {
                     <span class="h-2 w-2 rounded-full bg-emerald-500 shrink-0" />
                     <div class="min-w-0">
                       <div class="font-semibold truncate">{{ localNode.name }}</div>
-                      <div class="text-[10px] opacity-65 truncate">
+                      <div class="text-[0.75rem] opacity-65 truncate">
                         {{ localNode.os_name }} · {{ localNode.arch }} · v{{ localNode.version }}
                       </div>
                     </div>
                   </div>
-                  <div class="text-right font-mono text-[10px] opacity-75 shrink-0">
+                  <div class="text-right font-mono text-[0.75rem] opacity-75 shrink-0">
                     <div>CPU {{ localNode.cpu_usage.toFixed(0) }}%</div>
                     <div>MEM {{ localNode.mem_used_pct.toFixed(0) }}%</div>
                   </div>
@@ -441,13 +449,13 @@ onBeforeUnmount(() => {
 
                 <!-- Grouped remote nodes -->
                 <div v-for="grp in filteredRemoteGroups" :key="grp.group" class="space-y-1">
-                  <div class="px-1.5 pt-1 text-[10px] font-semibold uppercase tracking-wider opacity-55">
+                  <div class="px-1.5 pt-1 text-[0.75rem] font-semibold uppercase tracking-wider opacity-55">
                     {{ grp.group }} ({{ grp.items.length }})
                   </div>
                   <div
                     v-for="n in grp.items"
                     :key="n.id"
-                    class="flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 transition cursor-pointer hover:bg-white/5"
+                    class="flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 transition cursor-pointer zm-hover"
                     :style="
                       nodeStore.activeNodeId === n.id
                         ? { background: 'var(--zm-accent-soft)', border: '1px solid var(--zm-accent)' }
@@ -465,34 +473,34 @@ onBeforeUnmount(() => {
                           <span class="font-medium truncate">{{ n.name }}</span>
                           <span
                             v-if="n.access_scope === 'monitor_only'"
-                            class="rounded px-1 py-0.2 text-[9px] bg-amber-500/20 text-amber-300 shrink-0"
+                            class="zm-badge-warn rounded px-1.5 py-0.5 text-[0.75rem] font-medium shrink-0"
                           >
                             仅监控
                           </span>
                           <span
                             v-if="n.mode === 'panel'"
-                            class="rounded px-1 py-0.2 text-[9px] bg-sky-500/20 text-sky-300 shrink-0"
+                            class="zm-badge-info rounded px-1.5 py-0.5 text-[0.75rem] font-medium shrink-0"
                           >
                             独立面板
                           </span>
                         </div>
-                        <div class="text-[10px] opacity-65 truncate">
+                        <div class="text-[0.75rem] opacity-65 truncate">
                           {{ n.os_name }} · {{ n.arch }}<span v-if="n.version"> · v{{ n.version }}</span>
                         </div>
                       </div>
                     </div>
                     <div class="flex items-center gap-1.5 shrink-0">
-                      <div v-if="n.status === 'online'" class="text-right font-mono text-[10px] opacity-75">
+                      <div v-if="n.status === 'online'" class="text-right font-mono text-[0.75rem] opacity-75">
                         <div>CPU {{ n.cpu_usage.toFixed(0) }}%</div>
                         <div>MEM {{ n.mem_used_pct.toFixed(0) }}%</div>
                       </div>
-                      <span v-else class="text-[10px] opacity-50">离线</span>
+                      <span v-else class="text-[0.75rem] opacity-50">离线</span>
                       <a
                         v-if="n.panel_url"
                         :href="n.panel_url"
                         target="_blank"
                         rel="noopener noreferrer"
-                        class="p-1 rounded hover:bg-white/10 opacity-75 hover:opacity-100"
+                        class="p-1 rounded zm-hover-strong opacity-75 hover:opacity-100"
                         title="独立窗口直连该节点面板"
                         @click.stop
                       >
@@ -504,20 +512,20 @@ onBeforeUnmount(() => {
 
                 <div
                   v-if="nodeStore.remoteNodes.length === 0"
-                  class="py-4 text-center text-[11px] opacity-60"
+                  class="py-4 text-center text-[0.8125rem] opacity-60"
                 >
                   暂无远程节点，前往「节点集群」一键接入完整面板或 NAT 小鸡
                 </div>
                 <div
                   v-else-if="filteredRemoteGroups.length === 0 && nodeSearch.trim()"
-                  class="py-4 text-center text-[11px] opacity-60"
+                  class="py-4 text-center text-[0.8125rem] opacity-60"
                 >
                   未找到匹配「{{ nodeSearch }}」的服务器
                 </div>
               </div>
 
               <div
-                class="p-2 border-t flex items-center justify-between text-[11px]"
+                class="p-2 border-t flex items-center justify-between text-[0.8125rem]"
                 style="border-color: var(--zm-border); background: var(--zm-surface-elevated)"
               >
                 <span class="opacity-65">
@@ -552,7 +560,7 @@ onBeforeUnmount(() => {
             <span class="hidden sm:inline">任务</span>
             <span
               v-if="pendingOperations.size > 0 || recentOperations.some((op) => op.status === 'running')"
-              class="rounded-full px-1.5 py-0.2 text-[10px] font-semibold"
+              class="rounded-full px-1.5 py-0.2 text-[0.75rem] font-semibold"
               style="background: var(--zm-accent-soft); color: var(--zm-accent)"
             >
               {{ Math.max(pendingOperations.size, recentOperations.filter((op) => op.status === 'running').length) }}
@@ -564,7 +572,7 @@ onBeforeUnmount(() => {
             title="重启面板或服务器"
             @click="powerMenuOpen = !powerMenuOpen; themePickerOpen = false"
           >
-            <Power class="h-4 w-4 text-amber-400" />
+            <Power class="h-4 w-4" style="color: var(--zm-warning)" />
             <span class="hidden sm:inline">重启</span>
           </button>
 
@@ -582,13 +590,13 @@ onBeforeUnmount(() => {
             class="absolute right-16 top-11 z-50 w-52 p-2 shadow-xl zm-card space-y-1 text-xs"
           >
             <button
-              class="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-white/10 transition cursor-pointer"
+              class="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-left zm-hover transition cursor-pointer"
               @click="triggerPower('panel')"
             >
               <RotateCw class="h-3.5 w-3.5" style="color: var(--zm-accent)" />
               <div>
                 <div class="font-medium">重启面板</div>
-                <div class="text-[10px] opacity-65">仅重启 zmpanel，2~3 秒恢复</div>
+                <div class="text-[0.75rem] opacity-65">仅重启 zmpanel，2~3 秒恢复</div>
               </div>
             </button>
             <button
@@ -599,7 +607,7 @@ onBeforeUnmount(() => {
               <Power class="h-3.5 w-3.5" />
               <div>
                 <div class="font-medium">重启服务器系统</div>
-                <div class="text-[10px] opacity-75">整机 reboot（内核补丁生效）</div>
+                <div class="text-[0.75rem] opacity-75">整机 reboot（内核补丁生效）</div>
               </div>
             </button>
           </div>
@@ -611,7 +619,7 @@ onBeforeUnmount(() => {
             <span class="font-medium">{{ auth.profile?.username || 'admin' }}</span>
             <span
               v-if="auth.profile?.totp_enabled"
-              class="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+              class="rounded px-1.5 py-0.5 text-[0.75rem] font-semibold"
               style="background: var(--zm-accent-soft); color: var(--zm-accent)"
             >
               2FA
@@ -621,11 +629,11 @@ onBeforeUnmount(() => {
           <!-- Quick theme dropdown -->
           <div
             v-if="themePickerOpen"
-            class="absolute right-0 top-11 z-50 w-72 p-3 shadow-xl zm-card"
+            class="absolute right-0 top-12 z-50 w-80 p-3.5 shadow-xl zm-card"
           >
-            <div class="flex items-center justify-between mb-2">
+            <div class="flex items-center justify-between mb-2.5">
               <span class="text-xs font-semibold">界面主题（6 套）</span>
-              <button class="text-xs opacity-60 hover:opacity-100" @click="themePickerOpen = false">
+              <button class="text-xs opacity-65 hover:opacity-100 cursor-pointer" @click="themePickerOpen = false">
                 关闭
               </button>
             </div>
@@ -641,16 +649,36 @@ onBeforeUnmount(() => {
                 @click="theme.setTheme(t.id)"
               >
                 <span
-                  class="flex h-5 w-5 shrink-0 overflow-hidden rounded border border-white/20"
-                  :style="{ background: t.previewBg }"
+                  class="flex h-5 w-6 shrink-0 overflow-hidden rounded border"
+                  :style="{ background: t.previewBg, borderColor: 'rgba(128,128,128,0.28)' }"
                 >
-                  <span class="w-2 h-full" :style="{ background: t.previewSidebar }" />
+                  <span
+                    class="w-2 h-full"
+                    :style="{ background: t.previewSidebar, borderRight: '1px solid rgba(128,128,128,0.24)' }"
+                  />
                 </span>
                 <span class="truncate font-medium">{{ t.name }}</span>
               </button>
             </div>
+            <div class="text-xs font-semibold mb-1.5">字体大小</div>
+            <div class="grid grid-cols-3 gap-1.5 mb-3">
+              <button
+                v-for="f in FONT_SIZE_PRESETS"
+                :key="f.id"
+                type="button"
+                class="rounded-lg px-2 py-1.5 text-xs font-medium border transition cursor-pointer"
+                :style="{
+                  borderColor: theme.fontSizeId === f.id ? 'var(--zm-accent)' : 'var(--zm-border)',
+                  background: theme.fontSizeId === f.id ? 'var(--zm-accent-soft)' : 'var(--zm-surface-elevated)',
+                  color: theme.fontSizeId === f.id ? 'var(--zm-accent)' : 'var(--zm-text)',
+                }"
+                @click="theme.setFontSize(f.id)"
+              >
+                {{ f.name }}
+              </button>
+            </div>
             <div class="text-xs font-semibold mb-1.5">强调色</div>
-            <div class="flex items-center gap-2">
+            <div class="flex items-center gap-2.5">
               <button
                 v-for="a in ACCENT_PRESETS"
                 :key="a.id"
@@ -692,7 +720,7 @@ onBeforeUnmount(() => {
             <span class="truncate">
               正在通过反向加密隧道远程管理：<strong>[{{ currentNode?.group_name }}] {{ currentNode?.name }}</strong>
               <span v-if="currentNode?.status !== 'online'" class="text-rose-400 ml-1">（当前离线）</span>
-              <span v-else-if="currentNode?.access_scope === 'monitor_only'" class="text-amber-300 ml-1">
+              <span v-else-if="currentNode?.access_scope === 'monitor_only'" class="ml-1 font-medium" style="color: var(--zm-warning)">
                 （该节点已设为仅监控权限，修改操作将被节点本地拦截）
               </span>
             </span>
@@ -703,11 +731,11 @@ onBeforeUnmount(() => {
               :href="currentNode.panel_url"
               target="_blank"
               rel="noopener noreferrer"
-              class="zm-btn !py-1 !px-2 text-[11px]"
+              class="zm-btn !py-1 !px-2 text-[0.8125rem]"
             >
               <ExternalLink class="h-3 w-3" /> 独立面板直连
             </a>
-            <button type="button" class="zm-btn !py-1 !px-2 text-[11px]" @click="chooseNode('local')">
+            <button type="button" class="zm-btn !py-1 !px-2 text-[0.8125rem]" @click="chooseNode('local')">
               切回本机
             </button>
           </div>
@@ -734,7 +762,7 @@ onBeforeUnmount(() => {
           </div>
           <button
             type="button"
-            class="zm-btn !py-1 !px-2.5 text-[11px] shrink-0"
+            class="zm-btn !py-1 !px-2.5 text-[0.8125rem] shrink-0"
             @click="openTaskDrawer([...pendingOperations.keys()][0])"
           >
             <ScrollText class="h-3 w-3" /> 查看实时日志

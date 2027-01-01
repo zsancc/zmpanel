@@ -160,7 +160,7 @@ onBeforeUnmount(() => {
             <span class="font-semibold text-sm truncate">后台任务与实时日志</span>
             <span
               v-if="runningCount > 0"
-              class="rounded-full px-2 py-0.5 text-[11px] font-medium"
+              class="rounded-full px-2 py-0.5 text-[0.8125rem] font-medium"
               style="background: var(--zm-accent-soft); color: var(--zm-accent)"
             >
               {{ runningCount }} 项运行中
@@ -220,7 +220,8 @@ onBeforeUnmount(() => {
                   />
                   <CheckCircle2
                     v-else-if="item.status === 'success'"
-                    class="h-3.5 w-3.5 shrink-0 text-emerald-400"
+                    class="h-3.5 w-3.5 shrink-0"
+                    style="color: var(--zm-badge-ok-fg)"
                   />
                   <TriangleAlert
                     v-else
@@ -228,12 +229,12 @@ onBeforeUnmount(() => {
                   />
                   <span class="truncate">{{ item.label }}</span>
                 </span>
-                <span class="text-[11px] opacity-65 shrink-0 tabular-nums">
+                <span class="text-[0.8125rem] opacity-65 shrink-0 tabular-nums">
                   {{ item.elapsed }}s
                 </span>
               </div>
-              <div class="text-[11px] opacity-70 truncate">{{ item.step }}</div>
-              <div class="text-[10px] opacity-50 mt-0.5">
+              <div class="text-[0.8125rem] opacity-70 truncate">{{ item.step }}</div>
+              <div class="text-[0.75rem] opacity-50 mt-0.5">
                 {{ formatTimestamp(item.started_at) }}
               </div>
             </button>
@@ -253,10 +254,10 @@ onBeforeUnmount(() => {
                   <div class="flex items-center gap-2 flex-wrap">
                     <span class="font-semibold text-sm">{{ detail.label }}</span>
                     <span
-                      class="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                      class="rounded-full px-2 py-0.5 text-[0.75rem] font-semibold"
                       :class="{
-                        'bg-sky-500/20 text-sky-300': detail.status === 'running',
-                        'bg-emerald-500/20 text-emerald-300': detail.status === 'success',
+                        'zm-badge-info': detail.status === 'running',
+                        'zm-badge-ok': detail.status === 'success',
                         'bg-rose-500/20 text-rose-300': detail.status === 'failed',
                       }"
                     >
@@ -298,7 +299,7 @@ onBeforeUnmount(() => {
 
               <div
                 v-if="detail.truncated"
-                class="text-[11px] opacity-65"
+                class="text-[0.8125rem] opacity-65"
               >
                 提示：输出超过 192 KB，仅保留最新内容。
               </div>

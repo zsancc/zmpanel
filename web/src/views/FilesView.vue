@@ -450,7 +450,7 @@ onMounted(() => loadDir())
             <tr
               v-for="item in entries"
               :key="item.path"
-              class="border-b hover:bg-white/5 transition-colors"
+              class="border-b zm-hover transition-colors"
               style="border-color: var(--zm-border)"
             >
               <td class="py-2 px-3">
@@ -461,7 +461,7 @@ onMounted(() => loadDir())
                   class="flex items-center gap-2 font-medium hover:underline cursor-pointer text-left"
                   @click="openEntry(item)"
                 >
-                  <Folder v-if="item.is_dir" class="h-4 w-4 shrink-0 text-amber-400" />
+                  <Folder v-if="item.is_dir" class="h-4 w-4 shrink-0" style="color: var(--zm-warning)" />
                   <File v-else class="h-4 w-4 shrink-0 opacity-70" />
                   <span>{{ item.name }}</span>
                 </button>
@@ -482,26 +482,26 @@ onMounted(() => loadDir())
               <td class="py-2 px-3 text-right space-x-1.5 whitespace-nowrap">
                 <button
                   v-if="!item.is_dir"
-                  class="zm-btn !py-1 !px-2 text-[11px]"
+                  class="zm-btn !py-1 !px-2 text-[0.8125rem]"
                   @click="openEditor(item.path)"
                 >
                   <Edit3 class="h-3 w-3" /> 编辑
                 </button>
                 <button
                   v-if="!item.is_dir && isArchiveName(item.name)"
-                  class="zm-btn !py-1 !px-2 text-[11px]"
+                  class="zm-btn !py-1 !px-2 text-[0.8125rem]"
                   @click="extractItem(item)"
                 >
                   解压
                 </button>
                 <button
                   v-if="!item.is_dir"
-                  class="zm-btn !py-1 !px-2 text-[11px]"
+                  class="zm-btn !py-1 !px-2 text-[0.8125rem]"
                   @click="downloadItem(item)"
                 >
                   <Download class="h-3 w-3" />
                 </button>
-                <button class="zm-btn !py-1 !px-2 text-[11px]" @click="renameItem(item)">
+                <button class="zm-btn !py-1 !px-2 text-[0.8125rem]" @click="renameItem(item)">
                   重命名
                 </button>
               </td>
@@ -525,7 +525,7 @@ onMounted(() => loadDir())
             <span class="font-mono text-xs font-semibold truncate">{{ editingPath }}</span>
             <span
               v-if="isDirty"
-              class="rounded px-1.5 py-0.5 text-[10px] font-semibold"
+              class="rounded px-1.5 py-0.5 text-[0.75rem] font-semibold"
               style="background: rgba(245, 158, 11, 0.16); color: var(--zm-warning)"
             >
               未保存
@@ -533,7 +533,7 @@ onMounted(() => loadDir())
           </div>
           <div class="flex items-center gap-2">
             <button class="zm-btn !py-1 !px-2.5 text-xs" @click="copyAllEditorContent">
-              <Check v-if="copySuccess" class="h-3.5 w-3.5 text-emerald-400" />
+              <Check v-if="copySuccess" class="h-3.5 w-3.5" style="color: var(--zm-badge-ok-fg)" />
               <Copy v-else class="h-3.5 w-3.5" />
               {{ copySuccess ? '已完整复制全文' : '完整复制全文' }}
             </button>
@@ -559,7 +559,7 @@ onMounted(() => loadDir())
           />
         </div>
         <div
-          class="px-4 py-1.5 text-[11px] flex items-center justify-between border-t"
+          class="px-4 py-1.5 text-[0.8125rem] flex items-center justify-between border-t"
           style="border-color: var(--zm-border); color: var(--zm-text-muted)"
         >
           <span>CodeMirror 6 内核 · 支持 Ctrl+F 查找替换 · Ctrl+A / Ctrl+C 全文无损复制</span>
@@ -596,8 +596,8 @@ onMounted(() => loadDir())
           >
             <div class="min-w-0">
               <div class="text-xs font-semibold truncate">{{ item.name }}</div>
-              <div class="text-[11px] font-mono truncate opacity-70">{{ item.original_path }}</div>
-              <div class="text-[10px] opacity-50 mt-0.5">{{ formatTimestamp(item.deleted_at) }}</div>
+              <div class="text-[0.8125rem] font-mono truncate opacity-70">{{ item.original_path }}</div>
+              <div class="text-[0.75rem] opacity-50 mt-0.5">{{ formatTimestamp(item.deleted_at) }}</div>
             </div>
             <button class="zm-btn !py-1 !px-2 text-xs shrink-0" @click="restoreTrash(item)">
               <RotateCcw class="h-3.5 w-3.5" /> 还原
